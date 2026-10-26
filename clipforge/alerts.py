@@ -19,6 +19,24 @@ def _last_sent(st, key: str) -> float:
         return 0.0
 
 
+def _payload(url: str, title: str, message: str) -> tuple[str, dict]:
+    """ntfy wants {topic, title, message}; everyone else wants {text}.
+
+    A topic URL like https://ntfy.sh/my-topic is the whole configuration: the
+    topic is the last path segment, and publish goes to the server root. ntfy
+    needs no account and no key, which is why it is the default suggestion.
+    """
+    from urllib.parse import urlparse
+    u = urlparse(url)
+    if u.netloc.endswith("ntfy.sh") or u.scheme == "ntfy":
+        topic = (u.path or "").strip("/").split("/")[-1]
+        root = f"{u.scheme or 'https'}://{u.netloc or 'ntfy.sh'}/"
+        body = {"topic": topic, "title": title[:120], "message": message[:1900],
+                "tags": ["robot"]}
+        return root, body
+    return url, {"text": f"**{title}**\n{message}"[:1900]}
+
+
 def notify(cfg: dict, st, key: str, title: str, message: str,
            min_interval: float = MIN_INTERVAL_S) -> bool:
     """POST one alert unless it was already sent recently. True = sent."""
@@ -29,7 +47,8 @@ def notify(cfg: dict, st, key: str, title: str, message: str,
         return False
     try:
         import requests
-        r = requests.post(url, json={"text": f"**{title}**\n{message}"[:1900]}, timeout=15)
+        target, body = _payload(url, title, message)
+        r = requests.post(target, json=body, timeout=15)
         r.raise_for_status()
     except Exception as e:
         print(f"[alerts] could not deliver '{title}': {type(e).__name__}: {e}")

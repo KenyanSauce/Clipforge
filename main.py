@@ -181,6 +181,20 @@ def ready_targets(cfg: dict) -> list[str]:
     return out
 
 
+def cmd_alert_test(cfg: dict) -> int:
+    """Send one real alert now, so "is the webhook right?" is answered."""
+    url = ((cfg.get("alerts") or {}).get("webhook_url") or "").strip()
+    if not url:
+        print("no alerts.webhook_url set — add one in the dashboard's Alerts card")
+        return 1
+    st = State(cfg["_paths"]["state"])
+    ok = alerts.notify(cfg, st, f"test:{time.time()}", "ClipForge test alert",
+                       "If you can read this on your phone, alerts work.", min_interval=0)
+    print("alert sent — check your phone" if ok else
+          "alert NOT sent — the endpoint refused it (see the line above)")
+    return 0 if ok else 1
+
+
 def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
              force: bool = False) -> int:
     ensure_dirs(cfg)
@@ -856,6 +870,13 @@ def main() -> int:
     se = sub.add_parser("service", help="start the dashboard at login and keep it alive "
                                          "(systemd / launchd / Task Scheduler — no agent needed)")
     se.add_argument("action", choices=["install", "uninstall", "status"])
+    dt = sub.add_parser("desktop", help="open ClipForge as a desktop window (tray-style app)")
+    dt.add_argument("--port", type=int, default=8787)
+    dt.add_argument("--install", action="store_true",
+                    help="add a menu/launcher entry + icon, then exit")
+    dt.add_argument("--config", default=None)
+    at = sub.add_parser("alert-test", help="send one alert now to check the webhook")
+    at.add_argument("--config", default=None)
     se.add_argument("--port", type=int, default=8787)
     se.add_argument("--host", default="127.0.0.1")
     se.add_argument("--every", type=float, default=0.0, metavar="HOURS",
@@ -871,6 +892,14 @@ def main() -> int:
     cfg = load_config(args.config) if hasattr(args, "config") and args.config else load_config()
     if args.cmd == "once":
         return cmd_once(cfg, args.limit, not args.no_post, args.max_posts, args.force)
+    if args.cmd == "alert-test":
+        return cmd_alert_test(cfg)
+    if args.cmd == "desktop":
+        from clipforge.desktop import install_launcher, run_desktop
+        if args.install:
+            return install_launcher()
+        return run_desktop(cfg, port=args.port,
+                           config_path=args.config)
     if args.cmd == "results":
         return cmd_results(cfg)
     if args.cmd == "post":

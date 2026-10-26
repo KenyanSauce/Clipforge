@@ -720,6 +720,35 @@ Whichever you choose: `python main.py doctor` is the first thing to run after an
 credential change, and the dashboard's **Needs attention** card is where failures
 surface.
 
+### The desktop app
+
+A real window instead of a browser tab, and a menu entry so it can be launched
+like any other app:
+
+```bash
+python main.py desktop            # opens the control room in its own window
+python main.py desktop --install  # adds ClipForge to the application menu
+```
+
+It is the same control room the browser shows (WebKitGTK via `pywebview`), so
+every feature works identically — sources, queue, approvals, scheduler, alerts.
+Two details that matter in daily use:
+
+- If the dashboard is already running (the systemd service usually is), the
+  window **attaches** to it. It starts no second server and no second scheduler —
+  two schedulers would mean two runs fighting over one `state.json`.
+- If nothing is running, it starts `main.py serve` itself, waits until it answers,
+  and stops it when you close the window. Closing the window never kills the
+  service-managed dashboard.
+
+The window needs `pip install -r requirements-desktop.txt` **and** the system
+GTK/WebKit stack (`webkit2gtk-4.1`, `gtk3`, `python-gobject`). On Arch with a venv
+that means PyGObject has to be visible inside the venv — either create it with
+`python -m venv --system-site-packages .venv`, or drop a one-line file
+`.venv/lib/python3.X/site-packages/_system_site.pth` containing
+`/usr/lib/python3.X/site-packages`. Without it, `desktop` falls back to opening
+your browser and says why.
+
 ### Reaching the dashboard from your phone — free, no server
 
 The dashboard is already a web app: it is the same page whether you open it on
@@ -778,8 +807,20 @@ quietly stops moving. Four things keep it alive:
   nothing has posted for 48 h, when disk is under 2 GB / 5 %, or when a token is
   about to expire. It prints to the journal and, if `alerts.webhook_url` is set,
   sends one message — rate limited to one per key per 6 hours, so a permanently
-  broken token cannot spam you. Add a webhook in the dashboard: any endpoint that
-  accepts `{"text": ...}` (Discord, Slack, ntfy, Zapier) works.
+  broken token cannot spam you.
+
+  The no-cost way to receive them is **ntfy**: install the app on the phone,
+  subscribe to a topic, and paste `https://ntfy.sh/<that-topic>` into the
+  dashboard's **alerts** field (or `alerts.webhook_url`). Any other endpoint that
+  accepts `{"text": ...}` — Discord, Slack, Google Chat, Zapier — also works; the
+  payload shape is chosen from the URL. Check it with:
+
+  ```bash
+  python main.py alert-test     # sends one real alert now
+  ```
+
+  Treat the topic name as the password: anyone who knows it can read and post to
+  it on the public ntfy.sh server.
 - **Housekeeping, every run:** source downloads that nothing queued needs are
   deleted (`storage.raw_keep_hours`, default 48 h), finished clips are compacted
   in state, and fully-posted files are removed after the preview window. A

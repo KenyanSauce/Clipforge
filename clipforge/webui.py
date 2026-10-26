@@ -946,7 +946,7 @@ function renderSetup(s, c){
     restore();
     document.getElementById('stock-block').innerHTML = stockBlock(s);
   }
-  const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.approve, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality]);
+  const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.approve, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality, c.alerts_webhook]);
   if(sig2 !== settingsSig){
     settingsSig = sig2;
     document.getElementById('settings-row').innerHTML = `
@@ -959,7 +959,9 @@ function renderSetup(s, c){
       <label class="empty"><input type="checkbox" ${checkbox('hook_enabled', c.hook.enabled)} onchange="chg('hook_enabled',this.checked)"> hook voice</label>
       <label class="empty"><input type="checkbox" ${checkbox('subs_enabled', c.subs_enabled)} onchange="chg('subs_enabled',this.checked)"> captions</label>
       <label class="empty"><input type="checkbox" ${checkbox('karaoke_enabled', c.karaoke)} onchange="chg('karaoke_enabled',this.checked)"> karaoke</label>
-      <label class="empty" title="Blocks silent, black, duplicate or blocklisted clips before they publish (override per clip in the queue)"><input type="checkbox" ${checkbox('quality_enabled', c.quality)} onchange="chg('quality_enabled',this.checked)"> quality gate</label>`;
+      <label class="empty" title="Blocks silent, black, duplicate or blocklisted clips before they publish (override per clip in the queue)"><input type="checkbox" ${checkbox('quality_enabled', c.quality)} onchange="chg('quality_enabled',this.checked)"> quality gate</label>
+      <label class="empty" title="Where failures and stalled runs are reported. any endpoint taking {&quot;text&quot;...}, or an ntfy topic like https://ntfy.sh/clipforge-yourname">alerts <input style="width:240px" placeholder="https://ntfy.sh/your-topic" value="${esc(dv('set_alerts')===''?(c.alerts_webhook||''):dv('set_alerts'))}" oninput="drafts['set_alerts']=this.value"></label>
+      <button class="ghost" onclick="testAlert()">send test</button>`;
   }
   syncSources(s);
 }
@@ -1108,12 +1110,21 @@ async function forgetCred(name){
   await post('/api/setup/creds', {clear: [name]});
   delete drafts[name]; refresh();
 }
+async function testAlert(){
+  const m = document.getElementById('cfgmsg');
+  m.textContent = 'sending…';
+  try{
+    const r = await post('/api/alerts/test', {});
+    m.innerHTML = r.sent ? '<span class="ok">sent — check your phone ✓</span>'
+                         : '<span class="err">'+esc(r.error||'not sent — save a webhook first')+'</span>';
+  }catch(e){ m.innerHTML = '<span class="err">'+esc(String(e))+'</span>'; }
+}
 async function saveSettings(){
   const m = document.getElementById('cfgmsg');
   const body = {};
   const txt = [['set_watermark','watermark'],['set_maxpd','max_per_day'],['set_cpr','clips_per_run'],
-               ['set_spacing','spacing_minutes'],['set_maxrun','max_per_run']];
-  txt.forEach(([d,k])=>{ if(dv(d)!==''){ body[k] = d==='set_watermark'?dv(d):Number(dv(d)); delete drafts[d]; } });
+               ['set_spacing','spacing_minutes'],['set_maxrun','max_per_run'],['set_alerts','alerts_webhook']];
+  txt.forEach(([d,k])=>{ if(dv(d)!==''){ body[k] = (d==='set_watermark'||d==='set_alerts')?dv(d):Number(dv(d)); delete drafts[d]; } });
   m.textContent = 'saving…';
   const r = await saveConfig(body);
   if(r.saved) m.innerHTML = '<span class="ok">saved ✓</span>';
@@ -1344,6 +1355,11 @@ def _save_config_updates(path: Path, body: dict) -> dict:
     try:
         if "watermark" in body:
             raw.setdefault("edit", {})["watermark"] = str(body["watermark"]).strip()
+        if "alerts_webhook" in body:
+            url = str(body["alerts_webhook"] or "").strip()
+            if url and not url.startswith("http"):
+                return {"saved": False, "error": "the alert webhook must be an http(s) URL"}
+            raw.setdefault("alerts", {})["webhook_url"] = url
         if "approve" in body:
             raw.setdefault("post", {})["approve"] = bool(body["approve"])
         if "max_per_day" in body:
@@ -1516,6 +1532,7 @@ def _state_payload(cfg: dict) -> dict:
         "karaoke": cfg.get("edit", {}).get("karaoke", {}).get("enabled", False),
         "approve": bool(cfg.get("post", {}).get("approve")),
         "watermark": cfg.get("edit", {}).get("watermark"),
+        "alerts_webhook": (cfg.get("alerts") or {}).get("webhook_url", ""),
         "genres": _genre_mix(cfg),
         "clips_per_run": cfg.get("fetch", {}).get("clips_per_run", 2),
         "stock_enabled": bool(cfg.get("sources", {}).get("stock", {}).get("enabled", False)),
@@ -1892,6 +1909,17 @@ class Handler(BaseHTTPRequestHandler):
                                "note": "a browser window should open to authorize — pick your YouTube account"})
         if self.path == "/api/setup/config":
             return self._json(_apply_config(self, self._read_json()))
+        if self.path == "/api/alerts/test":
+            url = ((self.cfg.get("alerts") or {}).get("webhook_url") or "").strip()
+            if not url:
+                return self._json({"sent": False, "error": "no webhook saved yet"}, 400)
+            from . import alerts as _alerts
+            from .state import State as _St
+            ok = _alerts.notify(self.cfg, _St(self.cfg["_paths"]["state"]),
+                                f"test:{time.time()}", "ClipForge test alert",
+                                "If you can read this on your phone, alerts work.",
+                                min_interval=0)
+            return self._json({"sent": bool(ok)})
         if self.path == "/api/sched/config":
             body = self._read_json()
             try:

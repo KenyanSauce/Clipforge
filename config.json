@@ -245,7 +245,7 @@
     "_comment": "recap = 7 longer cuts spread across the runtime (montage, no narration). Both are built by clipforge/formats.py with ffmpeg + free edge-tts."
   },
   "alerts": {
-    "webhook_url": "",
+    "webhook_url": "https://ntfy.sh/clipforge-ks-itutzw",
     "_comment": "Paste any JSON webhook that accepts {\"text\": ...} (Discord, Slack, Google Chat, ntfy, Zapier) and failed posts will notify you there — at most once per platform per 6 hours. Empty = no alerts."
   },
   "data_dir": "data"
