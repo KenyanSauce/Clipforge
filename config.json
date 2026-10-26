@@ -1,0 +1,252 @@
+{
+  "_comment": "Edit sources below. Add channel/page URLs that have told people it's OK to clip them (the 'please clip me' creators). Stock video is free-license and always safe.",
+  "sources": {
+    "whitelist": [
+      {
+        "url": "https://archive.org/details/CarnivalofSouls",
+        "genre": "movie",
+        "content_type": "promo",
+        "source_name": "Public domain (archive.org)",
+        "every": 24
+      },
+      {
+        "url": "https://archive.org/details/CarnivalofSouls",
+        "genre": "movie",
+        "content_type": "recap",
+        "source_name": "Public domain (archive.org)",
+        "every": 24
+      },
+      {
+        "url": "https://archive.org/details/Dragnet1951",
+        "genre": "auto",
+        "content_type": "episode",
+        "series": "Dragnet",
+        "source_name": "Public domain (archive.org)",
+        "pick": "random",
+        "every": 24
+      }
+    ],
+    "_comment_whitelist": "Any source you have the right to use: a channel that invites clipping, a studio/library playlist, or a single movie/episode. Per source you can set content_type (clip = best moments, promo = 'coming this Monday' teaser with trailer voice + card, recap = montage of the best beats, full = the whole upload, episode = one series episode), genre (movie, series, action, ted, sitcom…), series (label used for routing), source_name (the library you license from — used for caption credit) and every (poll interval in hours).",
+    "_example_source": {
+      "url": "https://www.youtube.com/playlist?list=...",
+      "genre": "movie",
+      "content_type": "promo",
+      "series": "",
+      "source_name": "streamex",
+      "every": 24
+    },
+    "stock": {
+      "enabled": false,
+      "_comment_stock": "Set PEXELS_API_KEY / PIXABAY_API_KEY env vars to enable. Free-license, zero copyright risk.",
+      "queries": [
+        "action",
+        "nature",
+        "sports",
+        "city night",
+        "animals"
+      ]
+    }
+  },
+  "fetch": {
+    "max_source_duration_seconds": 90,
+    "min_source_duration_seconds": 8,
+    "clips_per_run": 2,
+    "poll_every_h": 0,
+    "_comment_poll": "Per-source polling interval in hours (0 = every run). A whitelist entry can override with its own \"every\": N. Keeps you off a channel's rate-limits when running serve --every frequently."
+  },
+  "long_video_highlights": {
+    "enabled": true,
+    "max_per_video": 2,
+    "min_score": 0
+  },
+  "_comment_highlights": "When a whitelisted video exceeds max_source_duration_seconds, Whisper scores its best 30-60s moments and queues those for posting instead.",
+  "hook": {
+    "enabled": true,
+    "voice": "en-US-ChristopherNeural",
+    "_comment_voices": "Free edge-tts voices rotated per clip so consecutive posts do not sound identical. `voice` is only the fallback.",
+    "voices": [
+      "en-US-ChristopherNeural",
+      "en-US-AriaNeural",
+      "en-US-GuyNeural",
+      "en-GB-RyanNeural"
+    ],
+    "retention_text": "watch till the end",
+    "templates": [
+      "You won't guess what {about} just did…",
+      "This is why nobody talks about {about}…",
+      "Wait for it, it gets better…",
+      "You won't believe what happens at the end…",
+      "Almost nobody saw this coming…",
+      "This one lives rent free in my head…",
+      "The last ten seconds are the best part…",
+      "Watch this twice — you'll catch more…",
+      "Nobody expected that twist…",
+      "This should not have worked…"
+    ],
+    "_comment": "Hook = short voiceover + big text at the top to hook viewers; affinity words filled from the clip title/caption. A line is not reused until the whole pool has cycled. edge-tts is free, no key.",
+    "_comment_genre": "Optional per-genre hook pools. The pipeline picks the pool matching each source's genre (auto/ted/sitcom/action/news/celebrity); lines from these lists are skipped if used in the last 30 clips. {about} is filled from the clip title, preferring a name or place ('iShowSpeed', 'France').",
+    "genre_templates": {
+      "ted": [
+        "The part nobody tells you…",
+        "This changes how you think about {about}…",
+        "Most people get this backwards…",
+        "One idea worth stealing from this talk…",
+        "Here's what nobody explains out loud…",
+        "The uncomfortable truth in one minute…",
+        "This is the insight people miss…",
+        "Listen to the end — it reframes everything…"
+      ],
+      "sitcom": [
+        "Wait for the punchline…",
+        "This is the moment it all goes wrong…",
+        "The joke everyone quotes is in here…",
+        "Nobody saw this twist coming…",
+        "This is where it gets good…",
+        "The funniest thirty seconds you'll see today…",
+        "Watch his face at the end…",
+        "There is no way that was improvised…"
+      ],
+      "action": [
+        "Everything goes wrong in three… two…",
+        "You will not see this ending coming…",
+        "Wait for the impact…",
+        "This is how fast it happens…",
+        "The last second is the best one…",
+        "Watch it twice to catch all of it…",
+        "This clip does not slow down…",
+        "That should not be possible…"
+      ],
+      "news": [
+        "You won't believe what just happened in {about}…",
+        "This is what everyone is talking about…",
+        "The part the headlines left out…",
+        "Two minutes that explain the whole story…",
+        "Nobody expected this today…",
+        "Look closely — this is the moment it turned…",
+        "Watch what happens at the end of this…",
+        "This is spreading faster than the news…"
+      ],
+      "celebrity": [
+        "You would not believe what {about} just did…",
+        "{about} really said that out loud…",
+        "Wait for the reaction at the end…",
+        "This is the clip everyone is reposting…",
+        "Nobody on that stream expected this…",
+        "He did not just do that on camera…",
+        "The chat lost it when this happened…",
+        "Watch his face the second it lands…"
+      ]
+    }
+  },
+  "schedule": {
+    "every_h": 0,
+    "_comment": "Auto-pilot: while `serve` or `tray` is running, run the pipeline every N hours. 0 = off. Toggle it live in the dashboard Scheduler card; the setting is saved here."
+  },
+  "edit": {
+    "vertical": true,
+    "punch_zoom": true,
+    "grade": "",
+    "_comment_grade": "Color grade preset applied to the edit: '', 'warm', 'cool', 'pop', 'mono', 'cinema'. Manual re-cuts in the dashboard can pick their own per clip.",
+    "watermark": "@YourPage",
+    "subtitles": {
+      "enabled": false,
+      "_comment": "Requires: pip install -r requirements-subtitles.txt (uses faster-whisper, needs some CPU/RAM)"
+    },
+    "music": {
+      "path": "",
+      "volume": 0.15,
+      "_comment": "Optional background bed: set path to any mp3/wav file (loops under the video + voiceover). volume 0.0-1.0; 0.15 keeps it under the speech. Empty path = off."
+    },
+    "karaoke": {
+      "enabled": false,
+      "style": "pop",
+      "_comment": "Word-by-word highlight captions on highlight clips (Whisper word timestamps, karaoke fill). style 'pop' = big mid-screen lime pop-words (TikTok style); omit or use 'plain' for the classic bottom-bar look. Optional overrides: fontsize, margin_v, primary, secondary (ASS hex colours like &H0000F0FF)."
+    }
+  },
+  "post": {
+    "approve": false,
+    "max_per_day": 8,
+    "_comment_max": "Daily safety cap: at most this many successful platform posts per calendar day (your 5–10/day target lives here). Set 0 to disable the cap.",
+    "spacing_minutes": 20.0,
+    "_comment_spacing": "Release pacing for automatic runs (auto-pilot / CI): wait at least this many minutes after the last post before releasing more, so a backlog doesn't all drop at once. 0 = no gap. Manual 'Post approved now' ignores it.",
+    "max_per_run": 3,
+    "_comment_max_run": "How many queued clips one automatic run may release (0 = no cap). Both pacing knobs live in the dashboard Pipeline settings too.",
+    "_comment_approve": "Hold-for-approve: when true, nothing posts until you press ✅ on a clip in the dashboard, then 'Post approved now'. Recommended for your first week.",
+    "_comment_accounts": "max_per_day is per ACCOUNT: how many clips this platform may publish on one calendar day (UTC). 1-10 is a healthy range, 0 = no per-account limit. The cap above still applies across all accounts combined.",
+    "tiktok": {
+      "enabled": false,
+      "max_per_day": 3,
+      "caption_max": 2000
+    },
+    "youtube": {
+      "enabled": false,
+      "max_per_day": 3
+    },
+    "instagram": {
+      "enabled": false,
+      "max_per_day": 3
+    },
+    "facebook": {
+      "enabled": false,
+      "max_per_day": 3
+    }
+  },
+  "caption": {
+    "enabled": true,
+    "emoji": true,
+    "credit": "via {source}",
+    "_comment_credit": "Attribution added to captions when a source has a source_name (e.g. 'via streamex'). Empty = no credit line.",
+    "_comment": "Per-platform captions: each network gets its own length, hashtag count and CTA instead of one shared line. Set disabled to fall back to the old 'title #fyp #Shorts #reels'. Tags/CTAs rotate per clip and stay stable if a post is retried.",
+    "_comment_tags": "niche_tags are sampled per clip (TikTok 4, IG 8, YouTube 1, Facebook 2 including the always-on tags). Per-network overrides: hashtags {tiktok: 5}, max_chars {youtube: 80}.",
+    "niche_tags": [
+      "#clips",
+      "#viral",
+      "#trending",
+      "#mustwatch",
+      "#highlights",
+      "#foryou",
+      "#shorts",
+      "#reels",
+      "#watchtillend",
+      "#storytime"
+    ]
+  },
+  "quality": {
+    "enabled": true,
+    "min_seconds": 5,
+    "max_seconds": 180,
+    "min_mean_volume_db": -45.0,
+    "max_black_ratio": 0.5,
+    "duplicate_distance": 6,
+    "block_words": [
+      "leaked",
+      "nude",
+      "porn",
+      "onlyfans",
+      "sex tape"
+    ],
+    "_comment": "Pre-publish gate. Anything that fails stays queued (never silently dropped) and shows a blocked chip in the dashboard with a 'Post anyway' override. duplicate_distance = how close (hamming bits) a frame hash may be to an ALREADY POSTED clip before it counts as a re-upload; lower = stricter. Set enabled false to publish without checks."
+  },
+  "storage": {
+    "keep_hours": 24,
+    "raw_keep_hours": 48,
+    "_comment": "Finished videos stay previewable in the dashboard for this many hours after their last successful post, then their files are auto-deleted to save disk (state + metrics history are kept; rows show 'expired'). raw_keep_hours: downloaded source videos are deleted after this long unless a queued clip still needs them — this is the big disk saver on a months-long run."
+  },
+  "formats": {
+    "promo": {
+      "ctas": [
+        "Coming this Monday — don't miss it",
+        "Premieres this week — set a reminder",
+        "You will not want to miss this one",
+        "Only on stream — this Monday"
+      ],
+      "_comment": "Card text on promo teasers, rotated per clip. A promo = 3 quick cuts + hook + trailer voice-over + this card."
+    },
+    "_comment": "recap = 7 longer cuts spread across the runtime (montage, no narration). Both are built by clipforge/formats.py with ffmpeg + free edge-tts."
+  },
+  "alerts": {
+    "webhook_url": "",
+    "_comment": "Paste any JSON webhook that accepts {\"text\": ...} (Discord, Slack, Google Chat, ntfy, Zapier) and failed posts will notify you there — at most once per platform per 6 hours. Empty = no alerts."
+  },
+  "data_dir": "data"
+}

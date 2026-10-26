@@ -1,0 +1,2 @@
+faster-whisper>=1.1.0
+av>=14,<19  # pyav 19 dropped the decode API faster-whisper uses

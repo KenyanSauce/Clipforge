@@ -1,0 +1,1952 @@
+"""Glassmorphism control room for ClipForge.
+
+python main.py serve                # http://localhost:8787
+python main.py serve --every 6      # also auto-run the pipeline every 6 h
+
+Zero dependencies: Python's stdlib http.server serves one static dark-glass
+page that reads pipeline state live, streams clip previews, deletes unwanted
+clips, triggers runs, and (optionally) houses the built-in scheduler that the
+system-tray app also drives. Nothing posts without poster tokens.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+PROJECT = Path(__file__).resolve().parent.parent
+
+# --- accounts & setup (GUI linking) ------------------------------------------
+# Which credentials each platform needs; youtube is file-based (client_secret
+# + OAuth token in secrets/) so it has its own connect flow.
+_PLATFORMS = {
+    "tiktok":    {"label": "TikTok",    "creds": ["TIKTOK_ACCESS_TOKEN"]},
+    "youtube":   {"label": "YouTube",   "creds": []},
+    "instagram": {"label": "Instagram", "creds": ["IG_PAGE_ID", "IG_PAGE_TOKEN",
+                                                           "IG_PUBLIC_VIDEOS_BASE_URL"]},
+    "facebook":  {"label": "Facebook",  "creds": ["FB_PAGE_ID", "FB_PAGE_TOKEN"]},
+}
+
+
+def _yt_files():
+    from .creds import store_path
+    sec = Path(os.environ.get("GOOGLE_CLIENT_SECRETS_FILE",
+                              str(store_path().parent / "client_secret.json")))
+    tok = Path(os.environ.get("YOUTUBE_TOKEN_FILE", "secrets/token_youtube.json"))
+    return sec, tok
+
+# --- shared run/process registry --------------------------------------------
+_SCHED = {"every_h": 0.0, "paused": False, "next": 0.0, "wake": threading.Event()}
+_WAKEMUT = threading.Lock()
+
+
+def _open_log(path: Path):
+    """Open a run log, rotating it first if it grew past ~400 KB (keep tail)."""
+    try:
+        if path.exists() and path.stat().st_size > 400_000:
+            tail = path.read_text(errors="replace")[-200_000:]
+            path.write_text(f"\n[log rotated {time.strftime('%F %T')} — kept last 200 KB]\n{tail}")
+    except OSError:
+        pass
+    return open(path, "a")
+
+
+def _spawn(name: str, cfg: dict) -> dict:
+    """Start a background CLI run (once/doctor/post/results) with a viewable log."""
+    if name not in ("once", "doctor", "post", "results"):
+        return {"started": False, "error": "unknown command"}
+    p = Handler.procs.get(name)
+    if p is not None and p.poll() is None:
+        return {"started": False, "error": f"{name} is already running"}
+    logdir = Path(cfg["_paths"]["out"]).parent
+    logdir.mkdir(parents=True, exist_ok=True)
+    logf = _open_log(logdir / f"{name}.log")
+    logf.write(f"\n===== run started {time.strftime('%F %T')} =====\n")
+    logf.flush()
+    proc = subprocess.Popen(
+        [sys.executable, str(PROJECT / "main.py"), name],
+        stdout=logf, stderr=subprocess.STDOUT,
+        start_new_session=True, cwd=str(PROJECT),
+    )
+    logf.close()  # child inherits its own descriptor; parent must not leak
+    Handler.procs[name] = proc
+    if name == "once":  # scheduler marks us running right after a manual kick
+        with _WAKEMUT:
+            if _SCHED["every_h"] > 0:
+                _SCHED["next"] = time.time() + _SCHED["every_h"] * 3600
+            _SCHED["wake"].set()
+    return {"started": True, "log": f"/logs/{name}.log"}
+
+
+def _scheduler_loop(cfg: dict) -> None:
+    while True:
+        with _WAKEMUT:
+            # read live so the dashboard can change the interval / off-switch
+            every_h = float(_SCHED.get("every_h") or 0)
+            if not _SCHED["paused"] and every_h > 0:
+                target = _SCHED.get("next") or time.time() + every_h * 3600
+                _SCHED["next"] = target
+            else:
+                target = None  # paused/off: park until woken
+            wake = _SCHED["wake"]
+        if target is None:
+            wake.wait()
+            wake.clear()
+            continue
+        delay = max(0.0, target - time.time())
+        if wake.wait(timeout=delay):
+            # A manual run, pause or resume woke us. Clear the event so the
+            # next wait actually times out on the timer, else we hot-spin and
+            # the timer can never expire again (bug: scheduled runs died and
+            # the thread burned ~30% CPU). paused/target are re-read next loop.
+            wake.clear()
+            continue
+        # timer expired and not paused -> run
+        p = Handler.procs.get("once")
+        if p is not None and p.poll() is None:
+            time.sleep(30)  # still running; recheck soon
+            continue
+        print(f"[scheduler] starting scheduled 'once' run", flush=True)
+        with _WAKEMUT:
+            _SCHED["next"] = time.time() + every_h * 3600
+        _spawn("once", cfg)
+
+
+_GLANG = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ClipForge — Control Room</title>
+<style>
+  :root{
+    --glass: rgba(255,255,255,.06);
+    --glass-hi: rgba(255,255,255,.12);
+    --line: rgba(255,255,255,.14);
+    --txt: #eef1ff;
+    --dim: #9aa3c7;
+    --good: #6cf2b1;
+    --warn: #ffd166;
+    --bad: #ff7a8a;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    color:var(--txt); min-height:100vh; padding:28px 22px 60px;
+    background:
+      radial-gradient(1200px 700px at 85% -10%, #3c2a6e66, transparent 60%),
+      radial-gradient(900px 600px at -10% 20%, #12325e88, transparent 55%),
+      radial-gradient(800px 800px at 60% 110%, #0d4a3d66, transparent 60%),
+      #0a0b14;
+    background-attachment: fixed;
+  }
+  .wrap{max-width:1080px;margin:0 auto}
+  header{display:flex;align-items:center;gap:14px;margin-bottom:26px}
+  .logo{
+    width:44px;height:44px;border-radius:14px;display:grid;place-items:center;
+    background:linear-gradient(135deg,#8b8cff,#4cc9f0);font-size:22px;
+    box-shadow:0 8px 32px #4cc9f033;
+  }
+  h1{font-size:22px;font-weight:650;letter-spacing:.2px}
+  h1 span{color:var(--dim);font-weight:400}
+  .pill{font-size:12px;color:var(--dim);border:1px solid var(--line);
+    padding:5px 12px;border-radius:999px;background:var(--glass)}
+  .grid{display:grid;gap:16px}
+  .card{
+    background:var(--glass);border:1px solid var(--line);border-radius:20px;
+    padding:20px 22px; backdrop-filter:blur(18px) saturate(140%);
+    -webkit-backdrop-filter:blur(18px) saturate(140%);
+    box-shadow:0 10px 40px #00000055, inset 0 1px 0 #ffffff14;
+    transition:border-color .2s;
+  }
+  .card:hover{border-color:var(--glass-hi)}
+  .card h2{font-size:13px;text-transform:uppercase;letter-spacing:1.4px;
+    color:var(--dim);margin-bottom:14px;font-weight:600}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px}
+  .stat{background:var(--glass);border:1px solid var(--line);border-radius:16px;padding:14px}
+  .stat b{font-size:26px;font-weight:700;display:block}
+  .stat span{font-size:11.5px;color:var(--dim)}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th{color:var(--dim);text-align:left;font-size:11px;letter-spacing:1px;
+    text-transform:uppercase;padding:8px 10px;border-bottom:1px solid var(--line)}
+  td{padding:9px 10px;border-bottom:1px solid #ffffff08;vertical-align:top}
+  tr:hover td{background:#ffffff06}
+  .mono{font-family:ui-monospace,'SF Mono',Menlo,monospace;font-size:12px;color:var(--dim)}
+  .chip{display:inline-block;font-size:10.5px;padding:3px 9px;border-radius:999px;
+    margin:1px 3px 1px 0;border:1px solid var(--line)}
+  .chip.return{color:var(--good);border-color:#6cf2b155;background:#6cf2b118}
+  .chip.warn{color:var(--warn);border-color:#ffd16655;background:#ffd16614}
+  .chip.dim{color:var(--dim)}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  button{
+    font:inherit;font-size:13.5px;font-weight:600;color:var(--txt);cursor:pointer;
+    padding:10px 18px;border-radius:12px;border:1px solid var(--glass-hi);
+    background:var(--glass); backdrop-filter:blur(10px);
+    transition:all .15s;
+  }
+  button:hover{background:var(--glass-hi);transform:translateY(-1px)}
+  button:active{transform:translateY(0)}
+  button.icon{padding:4px 10px;font-size:14px;border-radius:9px}
+  button.danger:hover{background:#ff7a8a22;border-color:#ff7a8a66;color:var(--bad)}
+  button.primary{
+    background:linear-gradient(135deg,#6d6dff,#4cc9f0);border:none;color:#081018;
+    box-shadow:0 6px 24px #4cc9f044;
+  }
+  button:disabled{opacity:.45;cursor:wait;transform:none}
+  .msg{font-size:12.5px;color:var(--dim);margin-top:10px;min-height:16px;flex:1}
+  .ok{color:var(--good)} .err{color:var(--bad)}
+  .empty{color:var(--dim);font-size:13px;padding:8px 2px}
+  .gauge{height:8px;border-radius:8px;background:#ffffff12;overflow:hidden;margin-top:8px}
+  .gauge i{display:block;height:100%;border-radius:8px;
+    background:linear-gradient(90deg,#6cf2b1,#4cc9f0)}
+  a{color:#8fb7ff;text-decoration:none} a:hover{text-decoration:underline}
+  input,select{
+    background:rgba(255,255,255,.07);border:1px solid var(--line);color:var(--txt);
+    border-radius:10px;padding:8px 10px;font:inherit;
+  }
+  .strip{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px}
+  .strip img{height:84px;width:150px;object-fit:cover;border-radius:10px;cursor:pointer;
+    border:1px solid var(--line);background:#0004}
+  .strip img:hover{border-color:var(--glass-hi)}
+  textarea{
+    background:rgba(255,255,255,.07);border:1px solid var(--line);color:var(--txt);
+    border-radius:10px;padding:8px 10px;font:inherit;font-size:12px;
+    font-family:ui-monospace,Menlo,monospace;width:100%;min-height:80px;
+  }
+  details{
+    border:1px solid var(--line);border-radius:14px;padding:2px 16px;
+    margin:8px 0;background:rgba(255,255,255,.03);
+  }
+  details summary{cursor:pointer;display:flex;align-items:center;gap:8px;padding:9px 0;
+    font-weight:600;list-style:none}
+  details summary::-webkit-details-marker{display:none}
+  details summary:after{content:'▸';margin-left:auto;color:var(--dim);transition:transform .15s}
+  details[open] summary:after{transform:rotate(90deg)}
+  .frow{display:grid;grid-template-columns:minmax(150px,230px) 1fr;gap:8px;align-items:center;margin:6px 0}
+  .frow input{width:100%}
+  .fieldname{font-size:12px;color:var(--dim)}
+  .howto{font-size:12.5px;color:var(--dim);margin:8px 0 4px;line-height:1.55}
+  .callout{border:1px solid #4cc9f055;background:rgba(76,201,240,.09);border-radius:14px;
+    padding:12px 16px;font-size:13.5px;margin-bottom:12px}
+  .platchips{display:flex;gap:6px;flex-wrap:wrap}
+  details.acct{background:rgba(255,255,255,.02);border-radius:10px;padding:0 12px;margin:6px 0}
+  details.acct summary{font-size:12.5px;padding:7px 0}
+  .fctl{display:flex;flex:1;align-items:center;gap:4px;min-width:0}
+  .fctl input,.fctl textarea{flex:1;min-width:0}
+  .forget{font-size:10px;color:var(--dim);cursor:pointer;margin-left:7px}
+  .forget:hover{color:var(--bad)}
+  .srcrow{display:grid;grid-template-columns:1fr 88px 92px 110px 100px 58px 28px;gap:8px;margin:6px 0;align-items:center}
+  .srcrow input,.srcrow select{width:100%}
+  .srcword{font-size:11px;color:var(--dim);letter-spacing:.5px}
+  @media (max-width:900px){.srcrow{grid-template-columns:1fr 90px 90px;row-gap:4px}}
+  .acctfilters{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-top:8px}
+  .acctfilters input{width:100%}
+  label.empty{display:flex;align-items:center;gap:7px}
+  dialog{
+    background:#0d0f1ce6;border:1px solid var(--line);border-radius:20px;
+    color:var(--txt);padding:18px;max-width:min(92vw,480px);
+    backdrop-filter:blur(20px);
+  }
+  dialog::backdrop{background:#000a;backdrop-filter:blur(4px)}
+  dialog video{width:100%;border-radius:14px;background:#000}
+  footer{margin-top:26px;font-size:11.5px;color:#69708f;text-align:center}
+  @media (max-width:640px){td:nth-child(4),th:nth-child(4){display:none}}
+</style></head>
+<body><div class="wrap">
+  <header>
+    <div class="logo">🎬</div>
+    <h1>ClipForge <span>control room</span></h1>
+    <div class="pill" id="tick">live</div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Setup &amp; accounts <span id="setup-sum" style="float:right;text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
+      <div id="setup-banner"></div>
+      <div id="plat-rows"></div>
+      <div id="stock-block"></div>
+      <div style="margin-top:18px;border-top:1px solid var(--line);padding-top:14px">
+        <h2 style="margin-bottom:8px">Sources — channels you're allowed to clip</h2>
+        <div id="sources"></div>
+        <div class="row" style="margin-top:10px">
+          <button onclick="addSourceRow()">＋ Add source</button>
+          <button class="primary" onclick="saveSources()">Save sources</button>
+          <span class="msg" id="srcmsg"></span>
+        </div>
+      </div>
+      <div style="margin-top:18px;border-top:1px solid var(--line);padding-top:14px">
+        <h2 style="margin-bottom:8px">Pipeline settings</h2>
+        <div class="row" id="settings-row"></div>
+        <div class="row" style="margin-top:10px">
+          <button class="primary" onclick="saveSettings()">Save settings</button>
+          <span class="msg" id="cfgmsg"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Pipeline</h2>
+      <div class="row">
+        <button class="primary" id="b-once" onclick="run('once')">Run once now</button>
+        <button onclick="run('doctor')">Run doctor</button>
+        <button id="b-post" onclick="run('post')">Post approved now</button>
+        <button id="b-results" onclick="run('results')">Collect results</button>
+        <button onclick="showPlan()" title="which clip goes to which page, what is held by caps, which sources are due — nothing is posted">Preview next run</button>
+        <span class="msg" id="runmsg"></span>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <input id="paste-url" placeholder="Paste a video URL to pull & edit right now (skips the whitelist)" style="flex:1;min-width:230px">
+        <button onclick="pullUrl()">⬇ Pull & edit</button>
+      </div>
+      <textarea id="planout" readonly style="display:none;margin-top:10px;min-height:150px"
+                title="preview of the next run — read only"></textarea>
+    </div>
+
+    <div class="card">
+      <h2>Previews</h2>
+      <div class="strip" id="strip"></div>
+    </div>
+
+    <div class="card">
+      <h2>Scheduler</h2>
+      <div class="row" id="sched"></div>
+    </div>
+
+    <div class="card">
+      <h2>Queue overview</h2>
+      <div class="stats" id="stats"></div>
+    </div>
+
+    <div class="card">
+      <h2>System health</h2>
+      <div id="health"></div>
+    </div>
+
+    <div class="card" id="attention-card" style="display:none">
+      <h2>Needs attention</h2>
+      <div id="attention"></div>
+    </div>
+
+    <div class="card">
+      <h2>What's working <span id="learn-sum" style="float:right;text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
+      <div id="insights"></div>
+    </div>
+
+    <div class="card">
+      <h2>Clips</h2>
+      <div id="queue"></div>
+    </div>
+
+    <div class="card">
+      <h2>Config snapshot</h2>
+      <div id="cfg"></div>
+    </div>
+  </div>
+
+  <dialog id="cut">
+    <h3 style="margin-bottom:12px;font-size:14px">Manual re-cut — <span id="cut-key" class="mono"></span></h3>
+    <div style="display:grid;gap:9px">
+      <label class="empty">Trim start (seconds into the source)</label>
+      <input id="cut-start" type="number" min="0" step="0.5" value="0">
+      <label class="empty">Length (seconds, 5–180)</label>
+      <input id="cut-dur" type="number" min="5" max="180" step="1" value="45">
+      <label class="empty">Color grade</label>
+      <select id="cut-grade">
+        <option value="">None</option><option value="warm">Warm</option>
+        <option value="cool">Cool</option><option value="pop">Pop</option>
+        <option value="mono">Mono</option><option value="cinema">Cinematic</option>
+      </select>
+      <label class="empty"><input type="checkbox" id="cut-zoom" checked> punch-zoom motion</label>
+      <div class="row" style="margin-top:6px">
+        <button class="primary" id="b-cut" onclick="saveRecut()">Save re-cut</button>
+        <button class="icon" onclick="document.getElementById('cut').close()">Cancel</button>
+        <span class="msg" id="cutmsg" style="flex:1"></span>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="vid">
+    <div class="row" style="margin-bottom:10px">
+      <b id="vid-title" style="flex:1"></b>
+      <button class="icon danger" onclick="delClip()" id="b-del">🗑 Delete</button>
+      <button class="icon" onclick="document.getElementById('vid').close()">✕</button>
+    </div>
+    <video id="vid-el" controls autoplay></video>
+    <div class="msg" id="viddata"></div>
+  </dialog>
+
+  <footer>ClipForge — free autopost pipeline · state: data/state.json · nothing here posts without tokens (doctor validates them)</footer>
+</div>
+<script>
+const fmtChips = (posted, links={}) => Object.entries(posted||{}).map(([k,v]) => {
+  const u = (links||{})[k];
+  const cls = `chip ${v?'return':'warn'}`;
+  const lbl = `${k} ${v?'✓':'…'}`;
+  return (u && /^https?:/.test(u))
+    ? `<a class="${cls}" href="${esc(u)}" target="_blank" rel="noopener" title="open the published post">${lbl} ↗</a>`
+    : `<span class="${cls}">${lbl}</span>`;
+}).join('');
+
+async function refresh(){
+  try{
+    const s = await (await fetch('/api/state')).json();
+    document.getElementById('tick').textContent = 'live · ' + new Date(s.time).toLocaleTimeString();
+    // scheduler card (auto-pilot: on/off + interval, persisted in config)
+    const sc = s.scheduler;
+    const schedEl = document.getElementById('sched');
+    if(!schedEl.contains(document.activeElement)){  // don't wipe a half-typed interval
+      schedEl.innerHTML = sc.every_h
+        ? `<span class="chip return">auto-pilot · every ${sc.every_h}h</span>
+           <span class="chip ${sc.paused?'warn':'dim'}">${sc.paused?'paused':'armed'}</span>
+           <span class="chip dim">next: ${sc.next_in||'—'}</span>
+           <button class="icon" onclick="sched('${sc.paused?'resume':'pause'}')">${sc.paused?'Resume':'Pause'}</button>
+           <label class="empty">every <input id="sched-h" type="number" min="1" max="168" step="1" value="${sc.every_h}" style="width:64px"> h</label>
+           <button class="icon" onclick="schedCfg()">Apply</button>
+           <button class="icon danger" onclick="schedOff()">Turn off</button>`
+        : `<span class="chip dim">auto-pilot off</span>
+           <label class="empty">every <input id="sched-h" type="number" min="1" max="168" step="1" value="6" style="width:64px"> h</label>
+           <button class="icon" onclick="schedCfg()">Turn on</button>
+           <span class="empty">runs the pipeline on a timer while this server stays open</span>`;
+    }
+    // stats
+    const st = s.stats;
+    document.getElementById('stats').innerHTML = `
+      <div class="stat"><b>${st.clips}</b><span>clips in state</span></div>
+      <div class="stat"><b>${st.edited}</b><span>rendered & queued</span></div>
+      <div class="stat"><b>${st.posted}</b><span>fully posted</span></div>
+      <div class="stat"><b>${st.pending}</b><span>pending posts</span></div>
+      <div class="stat"><b>${st.views.toLocaleString()}</b><span>views tracked</span></div>
+      <div class="stat"><b>${st.with_results}</b><span>with results</span></div>
+      ${s.max_per_day ? `<div class="stat"><b>${st.posted_today}/${s.max_per_day}</b><span>posted today (cap)</span></div>` : ''}`;
+    // config (needed by the queue renderer below — declare first)
+    const c = s.config;
+    // queue table (sorted by results in the backend)
+    const q = s.queue;
+    allClips = q;  // preview()/editClip() look clips up here
+    const approveMode = c.approve;
+    // previews gallery (rendered, not-yet-expired clips)
+    const avail = q.filter(r=>!r.expired);
+    document.getElementById('strip').innerHTML = avail.length
+      ? avail.map(r=>r.thumb
+          ? `<img src="/api/thumb/${encodeURIComponent(r.key)}" loading="lazy" onclick="preview('${r.key}')" title="${esc(r.title||r.key)}">`
+          : `<button class="icon" onclick="preview('${r.key}')" title="${esc(r.title||r.key)}">▶</button>`).join('')
+      : `<span class="empty">No previews yet — run <b>once</b> or paste a URL above.</span>`;
+    document.getElementById('queue').innerHTML = q.length ? `
+      <table><tr><th></th><th>Clip</th><th>Title</th><th>Results</th><th>Platforms</th><th></th></tr>
+      ${q.map(r=>`<tr>
+        <td>${r.thumb&&!r.expired
+          ? `<img src="/api/thumb/${encodeURIComponent(r.key)}" loading="lazy" style="width:64px;height:38px;object-fit:cover;border-radius:6px;cursor:pointer" onclick="preview('${r.key}')" title="Preview">`
+          : (r.expired?'—':`<button class="icon" onclick="preview('${r.key}')" title="Preview">▶</button>`)}</td>
+        <td class="mono">${st.winners&&st.winners[0]===r.key?'⭐ ':''}${r.key.replace(/^yt:/,'')}</td>
+        <td>${esc(r.title||'—')}${r.expired?' <span class="chip dim">expired</span>':''}</td>
+        <td>${r.views ? `<b>${r.views.toLocaleString()}</b> views${r.likes?` · ${r.likes} ♥`:''}`
+                     : (fmtChips(r.posted).match(/✓/)?'awaiting collect':'—')}</td>
+        <td>${fmtChips(r.posted, r.links)}${approveMode && !r.done ? `<span class="chip ${r.approved?'return':'warn'}">${r.approved?'approved':'needs ✓'}</span>` : ''}${r.gate_ok===false ? `<span class="chip ${r.gate_override?'dim':'warn'}" title="${esc((r.gate_reasons||[]).join(' · '))}">${r.gate_override?'gate overridden':'gate blocked'}</span>` : ''}</td>
+        <td>${approveMode && !r.done && !r.approved
+          ? `<button class="icon" onclick="approve('${r.key}');" title="Approve for posting">✅</button>` : ''}
+           ${r.gate_ok===false && !r.gate_override ? `<button class="icon" onclick="gateOverride('${r.key}',true)" title="Quality gate blocked this clip — post it anyway">⚠</button>` : ''}
+           ${r.views&&!r.expired ? `<button class="icon" onclick="reclip('${r.key}')" title="Winner! Cut more from this source">⏭</button>` : ''}
+           ${!r.expired ? `<button class="icon" onclick="editClip('${r.key}')" title="Manual edit: trim + effects">✂</button>` : ''}
+           <button class="icon danger" onclick="askDel('${r.key}')" title="Delete clip">🗑</button></td>
+      </tr>`).join('')}</table>
+      ${st.winners.length ? `<div class="empty">⭐ top performer${st.winners.length>1?'s':''}: ${st.winners.join(', ')} — ⏭ re-clips the source for more</div>` : ''}
+      ${approveMode ? `<div class="empty">Hold-for-approve is ON: nothing posts until you hit ✅, then <b>Post approved now</b>.</div>` : ''}`
+      : `<div class="empty">Nothing queued yet — run <b>once</b>, or add whitelist entries to config.json.</div>`;
+    // config (c already declared above)
+    const wl = c.whitelist.map(w=>`<span class="chip dim">${typeof w==='string'?w:w.url}</span>`).join(' ');
+    document.getElementById('cfg').innerHTML = `
+      <table><tr><th>Key</th><th>Value</th></tr>
+      <tr><td>whitelist</td><td>${wl||'<span class="empty">empty</span>'}</td></tr>
+      <tr><td>targets</td><td>${c.targets.map(t=>`<span class="chip dim">${t}</span>`).join(' ')}</td></tr>
+      <tr><td>highlights</td><td>${c.highlights.enabled ? `top ${c.highlights.max_per_video} / video, min score ${c.highlights.min_score}` : 'off'}</td></tr>
+      <tr><td>hook</td><td>${c.hook.enabled ? `voice ${esc(c.hook.voice||'default')} · “${esc((c.hook.templates[0]||'').replace('{about}','…'))}”` : 'off'}</td></tr>
+      <tr><td>music</td><td>${esc(c.music||'—')}</td></tr>
+      <tr><td>karaoke</td><td>${c.karaoke?'on':'off'}</td></tr>
+      <tr><td>captions</td><td>${c.subs_enabled?'on':'off'}</td></tr>
+      <tr><td>stock clips</td><td>${c.stock_enabled?'on':'off'}</td></tr>
+      <tr><td>watermark</td><td>${esc(c.watermark||'—')}</td></tr>
+      <tr><td>genre mix</td><td>${c.genres}</td></tr>
+      <tr><td>posting cap</td><td>${s.max_per_day} posts/day across all accounts</td></tr>
+      <tr><td>per-account caps</td><td>${capsRow(s)}</td></tr>
+      <tr><td>post captions</td><td>${c.caption ? 'per-platform length, tags + CTA' : 'one shared line'}</td></tr>
+      <tr><td>quality gate</td><td>${c.quality ? 'on — blocks silent / black / duplicate / blocklisted clips' : 'off — everything that renders gets posted'}</td></tr>
+      <tr><td>release pacing</td><td>${c.spacing_minutes>0
+        ? `one batch every ${c.spacing_minutes} min · max ${c.max_per_run||'unlimited'} per auto run`
+        : 'off — automatic runs release everything at once'}</td></tr>
+      <tr><td>preview retention</td><td>files deleted ${s.keep_hours}h after their last post</td></tr></table>
+      <div class="gauge"><i style="width:${Math.round(100*st.posted/Math.max(1,q.length))}%"></i></div>`;
+    // system health: is it still posting, is it about to run out of disk, is
+    // anything expiring — the three things that matter on a months-long run
+    const h = s.health || {};
+    const ago = (h.last_post_h === null || h.last_post_h === undefined) ? 'never'
+              : (h.last_post_h < 1 ? 'under an hour ago' : `${h.last_post_h}h ago`);
+    document.getElementById('health').innerHTML = `
+      <div class="stats">
+        <div class="stat"><b>${ago}</b><span>since last successful post</span></div>
+        <div class="stat"><b>${h.disk_free_gb ?? '—'} GB</b><span>disk free (${h.disk_free_pct ?? 0}%)</span></div>
+        <div class="stat"><b>${h.pending ?? 0}</b><span>waiting to post</span></div>
+        <div class="stat"><b>${Object.keys(h.failed||{}).length}</b><span>failed posts</span></div>
+        <div class="stat"><b>${h.state_mb ?? 0} MB</b><span>state · ${h.raw_mb ?? 0} MB raw sources</span></div>
+      </div>
+      ${(h.token_warnings||[]).length ? `<div class="callout">⚠ ${h.token_warnings.map(esc).join(' · ')}</div>` : ''}
+      ${(h.blocked||[]).length ? `<div class="empty">${h.blocked.length} clip(s) held by the quality gate — see Needs attention below.</div>` : ''}
+      ${(!h.state_backup) ? `<div class="empty">No state backup yet — it is created on the next successful save.</div>` : ''}`;
+    // needs attention: gate-blocked clips and failed posts, with one-click fixes
+    const att = [];
+    q.forEach(r=>{
+      if(r.gate_ok === false && !r.gate_override)
+        att.push(`<div class="row"><span class="chip warn">blocked</span><b class="mono">${esc(r.key)}</b>
+          <span class="empty" style="flex:1">${esc((r.gate_reasons||[]).join(' · '))}</span>
+          <button class="icon" onclick="gateOverride('${r.key}',true)">Post anyway</button></div>`);
+      Object.entries(r.errors||{}).forEach(([p,m])=>att.push(
+        `<div class="row"><span class="chip warn">${esc(p)} failed</span><b class="mono">${esc(r.key)}</b>
+         <span class="empty" style="flex:1">${esc(m)}</span>
+         <button class="icon" onclick="run('post')">Retry</button></div>`));
+    });
+    document.getElementById('attention-card').style.display = att.length ? '' : 'none';
+    document.getElementById('attention').innerHTML = att.join('');
+    // what's working: hooks ranked by views/day (the learning loop)
+    const ins = s.insights || {hooks:[], samples:0, templates:0, learning:false};
+    document.getElementById('learn-sum').textContent = ins.learning
+      ? `learning from ${ins.samples} measured post${ins.samples===1?'':'s'}`
+      : 'no hook data yet';
+    document.getElementById('insights').innerHTML = (ins.hooks && ins.hooks.length)
+      ? `<table><tr><th>Hook</th><th>Measured / posted</th><th>Views/day</th></tr>
+         ${ins.hooks.map(h=>`<tr><td>“${esc(h.sample)}”</td><td>${h.measured}/${h.posts}</td>
+           <td>${h.measured ? h.per_day.toLocaleString() : '—'}</td></tr>`).join('')}</table>
+         <div class="empty">Proven hooks are picked more often — but never to zero chance, so new lines keep getting tested.</div>`
+      : `<div class="empty">Hook data builds up as clips post: each clip records the opener it used. After <b>Collect results</b> brings views back, the winners get weighted up automatically.</div>`;
+    // which page is actually earning views — the routing question, answered
+    const pages = s.pages || [];
+    if(pages.length){
+      document.getElementById('insights').innerHTML +=
+        `<table style="margin-top:10px"><tr><th>Page</th><th>Clips</th><th>Views</th><th>Avg</th></tr>
+         ${pages.map(p=>`<tr><td>${esc(p.page)}</td><td>${p.posts}</td>
+           <td>${p.views.toLocaleString()}</td><td>${p.avg.toLocaleString()}</td></tr>`).join('')}</table>
+         <div class="empty">Views per page, counted from the account that actually published each clip.</div>`;
+    }
+    renderSetup(s, c);
+    lastState = s;
+  }catch(e){
+    // surface render/fetch failures instead of a silent "offline" pill
+    const t = document.getElementById('tick');
+    t.textContent = 'offline'; t.title = String(e);
+    console.error('dashboard refresh failed', e);
+  }
+}
+let curKey = null;
+let allClips = [];
+async function preview(key){
+  const r = allClips.find(c=>c.key===key); if(!r) return;
+  curKey = key;
+  document.getElementById('vid-title').textContent = r.title || key;
+  const el = document.getElementById('vid-el');
+  el.src = '/api/clip/' + encodeURIComponent(key);
+  document.getElementById('viddata').textContent = 'pushed ' + (r.edited||'').split('/').pop();
+  document.getElementById('vid').showModal();
+  setTimeout(refresh, 400);
+}
+async function gateOverride(key, val){
+  try{
+    const r = await (await fetch('/api/clip/' + encodeURIComponent(key) + '/override',
+      {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({value: val})})).json();
+    if(r.error) alert(r.error);
+  }catch(e){ alert(String(e)); }
+  refresh();
+}
+async function askDel(key){ curKey = key; delClip(); }
+async function delClip(){
+  if(!curKey) return;
+  document.getElementById('b-del').disabled = true;
+  try{
+    const r = await (await fetch('/api/clip/' + encodeURIComponent(curKey), {method:'DELETE'})).json();
+    if(!r.deleted) alert(r.error || 'delete failed');
+  }catch(e){ alert(String(e)); }
+  document.getElementById('b-del').disabled = false;
+  document.getElementById('vid-el').pause();
+  document.getElementById('vid').close();
+  document.getElementById('vid-el').src = '';
+  refresh();
+}
+async function sched(what){
+  await fetch('/api/sched/' + what, {method:'POST'}); refresh();
+}
+async function schedCfg(){
+  const el = document.getElementById('sched-h');
+  const h = parseFloat(el && el.value);
+  if(!(h >= 1)){ alert('pick an interval in hours (1-168)'); return; }
+  const r = await (await fetch('/api/sched/config', {method:'POST', headers:{'Content-Type':'application/json'},
+                     body: JSON.stringify({every_h:h})})).json();
+  if(r.error) alert(r.error);
+  else if(r.warning) alert('auto-pilot is on for this session, but saving config failed: ' + r.warning);
+  refresh();
+}
+async function schedOff(){
+  const r = await (await fetch('/api/sched/config', {method:'POST', headers:{'Content-Type':'application/json'},
+                     body: JSON.stringify({every_h:0})})).json();
+  if(r.error) alert(r.error);
+  refresh();
+}
+async function approve(key){
+  const r = await (await fetch('/api/clip/' + encodeURIComponent(key) + '/approve', {method:'POST'})).json();
+  if(r.error) alert(r.error); refresh();
+}
+async function reclip(key){
+  const r = await (await fetch('/api/reclip/' + encodeURIComponent(key), {method:'POST'})).json();
+  const m = document.getElementById('runmsg');
+  if(r.error) m.innerHTML = '<span class="err">'+esc(r.error)+'</span>';
+  else if(r.started) m.innerHTML = '<span class="ok">⏭ re-clip started</span> — <a href="/logs/reclip.log" target="_blank">watch log</a>';
+  refresh();
+}
+const esc = s => String(s).replace(/[&<>"]/g, m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));
+async function run(what){
+  const b = what==='once'?document.getElementById('b-once'):event.target;
+  const m = document.getElementById('runmsg');
+  b.disabled = true; m.textContent = 'starting ' + what + '…';
+  try{
+    const r = await (await fetch('/api/run/'+what, {method:'POST'})).json();
+    m.innerHTML = r.started
+      ? `<span class="ok">✔ ${what} started in background</span> — <a href="/logs/${what}.log" target="_blank">watch log</a>`
+      : `<span class="err">${esc(r.error||'failed to start')}</span>`;
+  }catch(e){ m.innerHTML = '<span class="err">'+esc(String(e))+'</span>'; }
+  b.disabled = false; setTimeout(refresh, 1500);
+}
+async function showPlan(){
+  const out = document.getElementById('planout');
+  out.style.display = '';
+  out.value = 'thinking…';
+  try{
+    const r = await (await fetch('/api/plan')).json();
+    out.value = r.text || r.error || 'no preview available';
+  }catch(e){ out.value = String(e); }
+}
+async function pullUrl(){
+  const u = document.getElementById('paste-url').value.trim();
+  const m = document.getElementById('runmsg');
+  if(!u){ m.innerHTML = '<span class="err">paste a URL first</span>'; return; }
+  m.textContent = 'pulling…';
+  try{
+    const r = await (await fetch('/api/pull', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({url:u})})).json();
+    m.innerHTML = r.started
+      ? '<span class="ok">⬇ pull started — previews appear when done</span> — <a href="/logs/pull.log" target="_blank">watch log</a>'
+      : '<span class="err">'+esc(r.error||'failed')+'</span>';
+  }catch(e){ m.innerHTML = '<span class="err">'+esc(String(e))+'</span>'; }
+  setTimeout(refresh, 1500);
+}
+let cutKey = null;
+function editClip(key){
+  const r = allClips.find(c=>c.key===key); if(!r) return;
+  cutKey = key;
+  document.getElementById('cut-key').textContent = key;
+  document.getElementById('cutmsg').textContent = '';
+  document.getElementById('cut').showModal();
+}
+async function saveRecut(){
+  if(!cutKey) return;
+  const b = document.getElementById('b-cut');
+  const m = document.getElementById('cutmsg');
+  b.disabled = true; m.textContent = 'starting re-cut…';
+  const body = {start: parseFloat(document.getElementById('cut-start').value)||0,
+                dur: parseFloat(document.getElementById('cut-dur').value)||45,
+                grade: document.getElementById('cut-grade').value,
+                zoom: document.getElementById('cut-zoom').checked};
+  try{
+    const r = await (await fetch('/api/clip/' + encodeURIComponent(cutKey) + '/recut', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)})).json();
+    if(r.started){
+      m.innerHTML = '<span class="ok">✂ re-cut started — preview updates when done</span> — <a href="/logs/recut.log" target="_blank">watch log</a>';
+      setTimeout(()=>{ document.getElementById('cut').close(); refresh(); }, 1200);
+    } else {
+      m.innerHTML = '<span class="err">'+esc(r.error||'failed')+'</span>';
+    }
+  }catch(e){ m.innerHTML = '<span class="err">'+esc(String(e))+'</span>'; }
+  b.disabled = false;
+}
+// ==================== Setup & accounts (GUI linking) ====================
+const HOWTO = {
+  tiktok: [
+    'Free developer account at <a href="https://developers.tiktok.com" target="_blank">developers.tiktok.com</a> → create an app.',
+    'Add the <b>Content Posting API</b> product and request the <b>video.publish</b> scope.',
+    'Generate an access token (long-lived) and paste it below, then Validate.'],
+  youtube: [
+    'Free Google Cloud project → <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank">enable YouTube Data API v3</a>.',
+    'OAuth consent screen → External → add your own Google account as a test user.',
+    'Credentials → create an <b>OAuth client ID of type “Desktop app”</b> → download the JSON.',
+    'Paste that JSON below, <b>Save secret</b>, then hit <b>Connect YouTube</b> — a browser window opens to authorize. Free quota ≈ 6 uploads/day.'],
+  instagram: [
+    'Your IG account must be <b>Creator/Business</b> and linked to a Facebook Page (Meta Business Suite → Settings → Linked accounts).',
+    'Free app at <a href="https://developers.facebook.com" target="_blank">developers.facebook.com</a> → add the <b>Instagram Graph API</b> product.',
+    'Graph API Explorer → generate a long-lived <b>Page access token</b> for the page hosting the IG account.',
+    'Reels need the finished video at a public HTTPS URL — host on any free static host (Cloudflare R2, Netlify Drop) and set the base URL. No token = no IG posts.'],
+  facebook: [
+    'Free app at <a href="https://developers.facebook.com" target="_blank">developers.facebook.com</a> (type: Business).',
+    'Graph API Explorer → generate a user token with <b>pages_show_list</b> + <b>pages_manage_posts</b>.',
+    'Call <b>/me/accounts</b> with it — each row gives your numeric <b>Page ID</b> and that page’s own <b>Page token</b>. Paste both here.'],
+  stock: [
+    'Free keys: <a href="https://www.pexels.com/api/" target="_blank">pexels.com/api</a> and <a href="https://pixabay.com/api/docs/" target="_blank">pixabay.com/api</a>.',
+    'Free-license stock video — safe to post, no copyright risk. Works even with an empty sources list.'],
+};
+const CREDF = {
+  tiktok: [['TIKTOK_ACCESS_TOKEN','TikTok access token','password'],
+           ['TIKTOK_REFRESH_TOKEN','Refresh token (optional — keeps the 24h login alive)','password']],
+  instagram: [
+    ['IG_PAGE_ID','Page / account ID (numeric, same as the FB page)','text'],
+    ['IG_PAGE_TOKEN','Instagram long-lived Page token','password'],
+    ['IG_PUBLIC_VIDEOS_BASE_URL','Public base URL that hosts finished clips','text']],
+  facebook: [
+    ['FB_PAGE_ID','Facebook Page ID (numeric)','text'],
+    ['FB_PAGE_TOKEN','Facebook long-lived Page token','password']],
+};
+const STOCKF = [
+  ['PEXELS_API_KEY','Pexels API key','password'],
+  ['PIXABAY_API_KEY','Pixabay API key (optional)','password']];
+const PLICON = {tiktok:'🎵',youtube:'▶️',instagram:'📸',facebook:'👥'};
+const PLLBL = {tiktok:'TikTok',youtube:'YouTube Shorts',instagram:'Instagram Reels',facebook:'Facebook Page'};
+let lastState = null;
+const drafts = {}, platOn = {}, checkDraft = {};
+let credsSig = '', settingsSig = '', srcRows = null, srcServerJson = null, srcDirty = false;
+
+const dv = n => drafts[n] === undefined ? '' : drafts[n];
+const post = async (u, b) => (await fetch(u, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(b||{})})).json();
+
+function credField(c, name, label, type){
+  const info = (c.creds||{})[name]||{};
+  const fromEnv = !!info.from_env;
+  const note = name==='IG_PUBLIC_VIDEOS_BASE_URL' ? '<br><span style="font-size:10px">needed for real IG Reels</span>' : '';
+  const ph = fromEnv
+    ? 'set by an environment variable (it wins over anything saved here)'
+    : (info.set&&info.hint ? 'saved '+esc(info.hint)+' — leave empty to keep' : 'not set');
+  const tail = fromEnv
+    ? '<span class="chip dim" title="an env var supplies this value — the dashboard cannot change it">env</span>'
+    : (info.set ? `<a class="forget" onclick="forgetCred('${name}')" title="remove the saved value">forget</a>` : '');
+  return `<div class="frow">
+    <span class="fieldname">${esc(label)}${note}</span>
+    <span class="fctl">
+      <input type="${type}" autocomplete="off" placeholder="${ph}"
+             oninput="drafts['${name}']=this.value" value="${esc(dv(name))}">
+      ${tail}
+    </span></div>`;
+}
+function platChips(key, p){
+  const chips = [];
+  chips.push(p.connected ? '<span class="chip return">credentials saved</span>'
+                          : '<span class="chip warn">not connected</span>');
+  chips.push(p.enabled ? '<span class="chip return">in pipeline</span>' : '<span class="chip dim">off</span>');
+  if((p.account_count||1) > 1) chips.push(`<span class="chip dim">${p.account_count} accounts</span>`);
+  if(p.missing.length) chips.push(`<span class="chip warn">missing: ${esc(p.missing.join(', '))}</span>`);
+  return `<span class="platchips">${chips.join('')}</span>`;
+}
+const platMsg = {};  // key -> {html, cls}; survives the card re-render after a save
+function msgHTML(key){
+  const m = platMsg[key];
+  return m ? `<span class="${m.cls||''}">${m.html}</span>` : '';
+}
+function setMsg(key, html, cls=''){
+  platMsg[key] = {html, cls};
+  const el = document.getElementById('val-' + key);
+  if(el) el.innerHTML = msgHTML(key);
+}
+function saveBtns(key, extra=''){
+  return `<div class="row" style="margin-top:10px">
+    ${extra}
+    <button onclick="savePlatform('${key}')">Save account</button>
+    <button onclick="validatePlat('${key}')">Validate</button>
+    <span class="msg" id="val-${key}">${msgHTML(key)}</span></div>`;
+}
+const adk = (id, name) => `acct:${id}:${name}`;
+const acctMsg = {};
+function acctMsgHTML(id){ const m = acctMsg[id]; return m ? `<span class="${m.cls||''}">${m.html}</span>` : ''; }
+function setAcctMsg(id, html, cls=''){
+  acctMsg[id] = {html, cls};
+  const el = document.getElementById('amsg-' + id);
+  if(el) el.innerHTML = acctMsgHTML(id);
+}
+function acctCredField(key, a, name, label, type){
+  const k = adk(a.id, name);
+  const missing = (a.missing||[]).includes(name);
+  const ph = missing ? 'not set' : 'saved — leave empty to keep';
+  return `<div class="frow">
+    <span class="fieldname">${esc(label)}</span>
+    <span class="fctl">
+      <input type="${type}" autocomplete="off" placeholder="${ph}" value="${esc(dv(k))}" oninput="drafts['${k}']=this.value">
+    </span></div>`;
+}
+function tokenChip(a){
+  const t = a.token || {};
+  if(!t.can_refresh && t.expires_in_h === null) return '<span class="chip dim">token age unknown</span>';
+  if(t.can_refresh){
+    const left = t.expires_in_h === null ? 'renews automatically'
+               : (t.unit === 'days' ? `token ${Math.max(0, Math.round(t.expires_in_days))}d left`
+                                    : `token ${Math.max(0, Math.round(t.expires_in_h))}h left`);
+    return `<span class="chip ${t.stale?'warn':'return'}">${left}</span>`;
+  }
+  return '';
+}
+function appKeyRow(s, names, label, hint, buttonLabel){
+  return `<div class="row" style="margin-top:8px">
+    ${names.map(n=>`<label class="empty">${esc(n.replace(/_/g,' ').toLowerCase())}
+      <input style="width:150px" value="${esc(dv(n))}" placeholder="${(s.creds[n]||{}).set?'saved — leave empty to keep':'not set'}" oninput="drafts['${n}']=this.value"></label>`).join('')}
+    <button onclick="saveAppKeys(${JSON.stringify(names).replace(/"/g,'&quot;')})">${esc(buttonLabel)}</button>
+    <span class="empty">${hint}</span>
+  </div>`;
+}
+function acctChips(a){
+  const chips = [a.ready ? '<span class="chip return">ready</span>'
+                         : `<span class="chip warn">missing: ${esc(a.missing.join(', '))}</span>`];
+  chips.push(`<span class="chip ${a.max_per_day && a.posted_today>=a.max_per_day ? 'warn':'dim'}">${a.posted_today}/${a.max_per_day||'∞'} today</span>`);
+  chips.push(tokenChip(a));
+  if(!a.enabled) chips.push('<span class="chip dim">off</span>');
+  if(a.is_default) chips.push('<span class="chip dim">primary</span>');
+  return `<span class="platchips">${chips.join('')}</span>`;
+}
+function acctBlock(key, a, s){
+  const fields = (CREDF[key]||[]).map(f=>acctCredField(key, a, f[0], f[1], f[2])).join('');
+  const yt = key === 'youtube'
+    ? `<div class="row" style="margin-top:8px">
+         <button class="primary" onclick="ytConnect('${a.id}')">Connect this channel →</button>
+         <span class="empty">opens Google sign-in and saves a token for <b>${esc(a.label)}</b></span>
+       </div>
+       <div class="row" style="margin-top:6px">
+         <button onclick="validateAcct('${key}','${a.id}')">Validate</button>
+         ${a.is_default?'':`<button class="icon danger" onclick="delAcct('${key}','${a.id}')">Remove</button>`}
+         <span class="msg" id="amsg-${a.id}">${acctMsgHTML(a.id)}</span>
+       </div>` : '';
+  return `<details class="acct"><summary>👤 ${esc(a.label)} ${acctChips(a)}</summary>
+    ${fields}${yt}
+    <div class="row" style="margin-top:10px">
+      <label class="empty">posts/day
+        <input style="width:56px" type="number" min="0" max="10" value="${a.max_per_day}"
+               onchange="acctSet('${key}','${a.id}',{max_per_day:this.value})"
+               title="max clips this account publishes per day (0 = no limit)"></label>
+      <label class="empty"><input type="checkbox" ${a.enabled?'checked':''} onchange="acctSet('${key}','${a.id}',{enabled:this.checked})"> use in pipeline</label>
+      ${a.token && a.token.can_refresh ? `<button onclick="refreshAcct('${key}','${a.id}')" title="mint a new access token now">Refresh token</button>` : ''}
+      ${key === 'youtube' ? '' : `<button onclick="saveAcct('${key}','${a.id}')">Save account</button>
+      <button onclick="validateAcct('${key}','${a.id}')">Validate</button>
+      ${a.is_default?'':`<button class="icon danger" onclick="delAcct('${key}','${a.id}')">Remove</button>`}
+      <span class="msg" id="amsg-${a.id}">${acctMsgHTML(a.id)}</span>`}
+    </div>
+    <div class="acctfilters">
+      <label class="empty">only genres
+        <input value="${esc((((a.accepts||{}).genres)||[]).join(', '))}" placeholder="any"
+               onchange="acctAccepts('${key}','${a.id}','genres',this.value)"></label>
+      <label class="empty">only formats
+        <input value="${esc((((a.accepts||{}).types)||[]).join(', '))}" placeholder="any"
+               onchange="acctAccepts('${key}','${a.id}','types',this.value)"></label>
+      <label class="empty">only series
+        <input value="${esc((((a.accepts||{}).series)||[]).join(', '))}" placeholder="any"
+               onchange="acctAccepts('${key}','${a.id}','series',this.value)"></label>
+      <label class="empty">only from
+        <input value="${esc((((a.accepts||{}).sources)||[]).join(', '))}" placeholder="any source / library"
+               title="match the source's library name (source_name) — e.g. Streamex, iShowSpeed"
+               onchange="acctAccepts('${key}','${a.id}','sources',this.value)"></label>
+    </div>
+    <div class="empty" style="margin-top:4px">Empty = accepts everything. Set these to give each page its own lane — e.g. a page for movie promos from one studio, another for sitcom clips, another for news.</div>
+  </details>`;
+}
+function platBlock(s,key){
+  const p = s.platforms[key];
+  const n = p.account_count || 1;
+  return `<details><summary>${PLICON[key]} ${PLLBL[key]} ${platChips(key,p)}</summary>
+    <div class="howto"><ol>${HOWTO[key].map(x=>`<li>${x}</li>`).join('')}</ol></div>
+    <div class="empty" style="margin:6px 0">Each account publishes a <b>different</b> clip — the same video is never posted twice on one platform. New clips go to the account with the fewest posts today.</div>
+    ${(p.accounts||[]).map(a=>acctBlock(key, a, s)).join('')}
+    ${key === 'tiktok' ? appKeyRow(s, ['TIKTOK_CLIENT_KEY','TIKTOK_CLIENT_SECRET'], 'tiktok',
+        'shared by all accounts — lets the 24h access token renew itself', 'Save app keys') : ''}
+    ${(key === 'facebook' || key === 'instagram') ? appKeyRow(s,
+        ['META_APP_ID','META_APP_SECRET','META_USER_TOKEN'], 'meta',
+        'shared Meta app + a user token — renews page tokens before their 60-day expiry', 'Save Meta keys') : ''}
+    <div class="row" style="margin-top:10px">
+      <label class="empty"><input type="checkbox" ${(key in platOn)?(platOn[key]?'checked':''):(p.enabled?'checked':'')} onchange="chgPlat('${key}',this.checked)"> include in pipeline runs</label>
+      <button onclick="addAcct('${key}')" ${n>=10?'disabled':''}>+ Add account (${n}/10)</button>
+    </div>
+  </details>`;
+}
+function ytBlock(s){
+  const p = s.platforms.youtube;
+  const hasSecret = !p.missing.includes('client_secret.json');
+  return `<details><summary>${PLICON.youtube} ${PLLBL.youtube} ${platChips('youtube',p)}</summary>
+    <div class="howto"><ol>${HOWTO.youtube.map(x=>`<li>${x}</li>`).join('')}</ol></div>
+    <div class="frow">
+      <span class="fieldname">client_secret.json — one OAuth Desktop client shared by all your channels</span>
+      <span class="fctl">
+        <textarea id="yt-secret" placeholder="${hasSecret ? '✓ already saved — leave empty to keep it' : 'e.g. { "installed": { "client_id": … } }'}" oninput="drafts['_ytsecret']=this.value">${esc(dv('_ytsecret'))}</textarea>
+      </span></div>
+    <div class="row" style="margin-top:10px">
+      <button onclick="saveYtSecret()">Save secret</button>
+      <span class="empty">then use <b>Connect this channel</b> inside each account below — one token per channel</span>
+    </div>
+    ${(p.accounts||[]).map(a=>acctBlock('youtube', a, s)).join('')}
+    <div class="row" style="margin-top:10px">
+      <label class="empty"><input type="checkbox" ${('youtube' in platOn)?(platOn['youtube']?'checked':''):(p.enabled?'checked':'')} onchange="chgPlat('youtube',this.checked)"> include in pipeline runs</label>
+      <button onclick="addAcct('youtube')" ${(p.account_count||1)>=10?'disabled':''}>+ Add channel (${p.account_count||1}/10)</button>
+      <a class="forget" href="/logs/ytauth.log" target="_blank">auth log</a>
+    </div>
+  </details>`;
+}
+function stockBlock(s){
+  const conn = ['PEXELS_API_KEY','PIXABAY_API_KEY'].some(n=>(s.creds[n]||{}).set);
+  return `<details><summary>🎞 Free stock library (Pexels / Pixabay) ${platChips('stock',{connected:conn,enabled:s.config.stock_enabled,missing:[]})}</summary>
+    <div class="howto"><ol>${HOWTO.stock.map(x=>`<li>${x}</li>`).join('')}</ol></div>
+    ${STOCKF.map(f=>credField(s, f[0], f[1], f[2])).join('')}
+    <div class="row" style="margin-top:10px">
+      <label class="empty"><input type="checkbox" ${checkbox('stock_enabled', s.config.stock_enabled)} onchange="chg('stock_enabled',this.checked)"> use stock clips when sources are quiet</label>
+      ${saveBtns('stock')}
+    </div>
+  </details>`;
+}
+ function checkbox(k, serverVal){ return ((k in checkDraft) ? checkDraft[k] : !!serverVal) ? 'checked':''; }
+// don't re-render the setup card while a field is being typed into, or the
+// half-typed value (and the open <details>) disappears under the user
+function setupBusy(){
+  const el = document.activeElement;
+  const card = document.getElementById('plat-rows');
+  return !!(el && card && card.contains(el) && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'));
+}
+function keepOpen(el){
+  const state = Array.from(el.querySelectorAll('details')).map(d=>d.open);
+  return () => el.querySelectorAll('details').forEach((d,i)=>{ if(state[i] !== undefined) d.open = state[i]; });
+}
+function capsRow(s){
+  const parts = [];
+  ['tiktok','youtube','instagram','facebook'].forEach(k=>{
+    if(!s.platforms[k].enabled) return;
+    (s.platforms[k].accounts||[]).forEach(a=>{
+      if(!a.enabled) return;
+      parts.push(`${PLLBL[k]} · ${a.label} ${a.posted_today}/${a.max_per_day||'∞'}`);
+    });
+  });
+  return parts.length ? parts.join(' &middot; ') : '<span class="empty">none enabled</span>';
+}
+function renderSetup(s, c){
+  const keys = ['tiktok','youtube','instagram','facebook'];
+  const on = keys.filter(k=>s.platforms[k].enabled).length;
+  const ready = keys.reduce((n,k)=>n + (s.platforms[k].accounts||[]).filter(a=>a.ready).length, 0);
+  document.getElementById('setup-sum').textContent =
+    `${ready} account${ready===1?'':'s'} ready · ${on}/4 platforms in pipeline`;
+  // banner: now = new Date(); not needed here
+  renderBanner(s);
+  const sig = JSON.stringify([s.creds, s.platforms]);
+  if(sig !== credsSig && !setupBusy()){
+    credsSig = sig;
+    const rows = document.getElementById('plat-rows');
+    const restore = keepOpen(rows);
+    rows.innerHTML =
+      ['tiktok','instagram','facebook'].map(k=>platBlock(s,k)).join('') + ytBlock(s);
+    restore();
+    document.getElementById('stock-block').innerHTML = stockBlock(s);
+  }
+  const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.approve, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality]);
+  if(sig2 !== settingsSig){
+    settingsSig = sig2;
+    document.getElementById('settings-row').innerHTML = `
+      <label class="empty">watermark <input style="width:130px" value="${esc(dv('set_watermark')===''?(c.watermark||''):dv('set_watermark'))}" oninput="drafts['set_watermark']=this.value"></label>
+      <label class="empty">posts/day cap <input style="width:64px" type="number" min="0" max="100" value="${dv('set_maxpd')===''?s.max_per_day:dv('set_maxpd')}" oninput="drafts['set_maxpd']=this.value"></label>
+      <label class="empty">clips/run <input style="width:58px" type="number" min="1" max="10" value="${dv('set_cpr')===''?c.clips_per_run:dv('set_cpr')}" oninput="drafts['set_cpr']=this.value"></label>
+      <label class="empty">min gap <input style="width:64px" type="number" min="0" max="1440" value="${dv('set_spacing')===''?c.spacing_minutes:dv('set_spacing')}" oninput="drafts['set_spacing']=this.value"></label>
+      <label class="empty">max/run <input style="width:58px" type="number" min="0" max="20" value="${dv('set_maxrun')===''?c.max_per_run:dv('set_maxrun')}" oninput="drafts['set_maxrun']=this.value"></label>
+      <label class="empty"><input type="checkbox" ${checkbox('approve', c.approve)} onchange="chg('approve',this.checked)"> hold-for-approve</label>
+      <label class="empty"><input type="checkbox" ${checkbox('hook_enabled', c.hook.enabled)} onchange="chg('hook_enabled',this.checked)"> hook voice</label>
+      <label class="empty"><input type="checkbox" ${checkbox('subs_enabled', c.subs_enabled)} onchange="chg('subs_enabled',this.checked)"> captions</label>
+      <label class="empty"><input type="checkbox" ${checkbox('karaoke_enabled', c.karaoke)} onchange="chg('karaoke_enabled',this.checked)"> karaoke</label>
+      <label class="empty" title="Blocks silent, black, duplicate or blocklisted clips before they publish (override per clip in the queue)"><input type="checkbox" ${checkbox('quality_enabled', c.quality)} onchange="chg('quality_enabled',this.checked)"> quality gate</label>`;
+  }
+  syncSources(s);
+}
+function renderBanner(s){
+  const keys = ['tiktok','youtube','instagram','facebook'];
+  const anyOn = keys.some(k=>s.platforms[k].enabled);
+  const conn = keys.filter(k=>s.platforms[k].connected);
+  const sources = (s.config.whitelist||[]).length;
+  let msg = '';
+  if(!anyOn) msg = conn.length
+    ? `✅ ${conn.map(k=>PLLBL[k]).join(', ')} connected — flip <b>include in pipeline runs</b> on for at least one platform below, then press <b>Run once now</b>. Nothing posts until a platform is switched on.`
+    : '🚀 <b>Three-step setup:</b> ① connect an account below · ② add at least one <b>source</b> that lets you clip it · ③ press <b>Run once now</b>. Nothing posts until a platform is switched on below.';
+  else if(!sources) msg = 'Almost there — add a clip-friendly source below (a channel that allows clipping), then hit <b>Run once now</b>.';
+  else {
+    const notReady = ['tiktok','youtube','instagram','facebook'].filter(k=>s.platforms[k].enabled && !s.platforms[k].ready);
+    if(notReady.length) msg = 'Enabled but missing credentials: <b>' + notReady.map(k=>PLLBL[k]).join(', ') + '</b> — finish the fields below or turn those off.';
+  }
+  document.getElementById('setup-banner').innerHTML = msg ? `<div class="callout">${msg}</div>` : '';
+}
+
+// -------- handlers --------
+async function chg(k, val){
+  checkDraft[k] = val;
+  const r = await saveConfig({[k]: val});
+  if(r.error) alert(r.error);
+  delete checkDraft[k];
+  refresh();
+}
+async function chgPlat(key, val){
+  platOn[key] = val;
+  const r = await saveConfig({platforms: {[key]: val}});
+  if(r.error) alert(r.error);
+  delete platOn[key];
+  refresh();
+}
+async function saveConfig(body){
+  try{ return await post('/api/setup/config', body); }
+  catch(e){ return {error: String(e)}; }
+}
+async function savePlatform(key){
+  const fields = (CREDF[key] || STOCKF).map(f=>f[0]);  // stock uses STOCKF
+  const values = {};
+  fields.forEach(n=>{ if(dv(n)!=='') values[n] = dv(n); });
+  setMsg(key, 'saving…');
+  const r = await post('/api/setup/creds', {values});
+  if(r.saved){ setMsg(key, 'saved ✓ hit Validate, then toggle “include in pipeline runs”', 'ok'); fields.forEach(n=>delete drafts[n]); }
+  else setMsg(key, esc(r.error||'save failed'), 'err');
+  refresh();
+}
+async function saveYtSecret(){
+  if(dv('_ytsecret')===''){ setAcctMsg('default','paste the client_secret.json contents first','err'); return; }
+  setAcctMsg('default', 'saving…');
+  const r = await post('/api/setup/creds', {values: {GOOGLE_CLIENT_SECRETS_DATA: dv('_ytsecret')}});
+  if(r.saved){ setAcctMsg('default','client_secret saved ✓ now click <b>Connect this channel</b>','ok'); drafts['_ytsecret']=''; }
+  else setAcctMsg('default', esc(r.error||'save failed'), 'err');
+  refresh();
+}
+async function ytConnect(id){
+  const who = id || 'default';
+  setAcctMsg(who, 'opening Google authorization…');
+  const r = await post('/api/setup/youtube/connect', id ? {account:id} : {});
+  if(r.started) setAcctMsg(who, `browser window should open — pick that channel — <a href="${r.log}" target="_blank">auth log</a>`, 'ok');
+  else setAcctMsg(who, esc(r.error||'failed'), 'err');
+  refresh();
+}
+// -------- multi-account management --------
+async function addAcct(key){
+  const label = prompt(`Name this ${PLLBL[key]} account (e.g. "Main", "Sports clips")`);
+  if(label === null) return;
+  const r = await post('/api/accounts/add', {platform:key, label});
+  if(!r.ok) alert(r.error || 'could not add the account');
+  refresh();
+}
+async function delAcct(key, id){
+  if(!confirm('Remove this account and its saved credentials? Clips it already posted stay in your history.')) return;
+  const r = await post('/api/accounts/delete', {platform:key, id});
+  if(!r.ok) alert(r.error || 'could not remove it');
+  refresh();
+}
+async function acctSet(key, id, fields){
+  const r = await post('/api/accounts/update', {platform:key, id, ...fields});
+  if(!r.ok) alert(r.error || 'could not save that');
+  refresh();
+}
+async function saveAcct(key, id){
+  const values = {};
+  (CREDF[key]||[]).forEach(f=>{ const v = dv(adk(id, f[0])); if(v !== '') values[f[0]] = v; });
+  if(!Object.keys(values).length){ setAcctMsg(id, 'type a value first', 'err'); return; }
+  setAcctMsg(id, 'saving…');
+  try{
+    const r = await post('/api/accounts/creds', {platform:key, id, values});
+    if(r.ok){
+      setAcctMsg(id, r.missing.length ? 'saved ✓ still missing: ' + esc(r.missing.join(', ')) : 'saved ✓ ready to post',
+                 r.missing.length ? '' : 'ok');
+      (CREDF[key]||[]).forEach(f=>delete drafts[adk(id, f[0])]);
+    } else setAcctMsg(id, esc(r.error||'failed'), 'err');
+  }catch(e){ setAcctMsg(id, esc(String(e)), 'err'); }
+  refresh();
+}
+async function acctAccepts(key, id, field, value){
+  const a = ((lastState.platforms[key]||{}).accounts||[]).find(x=>x.id===id) || {};
+  const accepts = Object.assign({}, a.accepts||{});
+  const list = (value||'').split(',').map(s=>s.trim()).filter(Boolean);
+  if(list.length) accepts[field] = list; else delete accepts[field];
+  const r = await post('/api/accounts/update', {platform:key, id, accepts});
+  if(!r.ok) alert(r.error || 'could not save the routing filter');
+  refresh();
+}
+async function refreshAcct(key, id){
+  setAcctMsg(id, 'refreshing…');
+  try{
+    const r = await post('/api/accounts/refresh', {platform:key, id});
+    setAcctMsg(id, (r.ok?'✓ ':'✗ ') + esc(r.msg||''), r.ok?'ok':'err');
+  }catch(e){ setAcctMsg(id, esc(String(e)), 'err'); }
+  refresh();
+}
+async function saveAppKeys(names){
+  const values = {};
+  (names||[]).forEach(n=>{ if(dv(n)!=='') values[n]=dv(n); });
+  if(!Object.keys(values).length){ setAcctMsg('default','type the keys first','err'); return; }
+  try{
+    const r = await post('/api/setup/creds', {values});
+    if(r.saved){ setAcctMsg('default','app keys saved ✓ tokens can now renew themselves','ok');
+      Object.keys(values).forEach(n=>delete drafts[n]); }
+    else setAcctMsg('default', esc(r.error||'save failed'), 'err');
+  }catch(e){ setAcctMsg('default', esc(String(e)), 'err'); }
+  refresh();
+}
+async function validateAcct(key, id){
+  setAcctMsg(id, 'checking…');
+  try{
+    const r = await post('/api/setup/validate', {platform:key, account:id});
+    setAcctMsg(id, esc(r.msg||'') + (r.ok===true?' ✓':''), r.ok===true?'ok':(r.ok===false?'err':''));
+  }catch(e){ setAcctMsg(id, esc(String(e)), 'err'); }
+  refresh();
+}
+async function validatePlat(key){
+  setMsg(key, 'checking…');
+  try{
+    const r = await post('/api/setup/validate', {platform: key});
+    setMsg(key, esc(r.msg||'') + (r.ok===true?' ✓':''), r.ok===true?'ok':(r.ok===false?'err':''));
+  }catch(e){ setMsg(key, esc(String(e)), 'err'); }
+  refresh();
+}
+async function forgetCred(name){
+  await post('/api/setup/creds', {clear: [name]});
+  delete drafts[name]; refresh();
+}
+async function saveSettings(){
+  const m = document.getElementById('cfgmsg');
+  const body = {};
+  const txt = [['set_watermark','watermark'],['set_maxpd','max_per_day'],['set_cpr','clips_per_run'],
+               ['set_spacing','spacing_minutes'],['set_maxrun','max_per_run']];
+  txt.forEach(([d,k])=>{ if(dv(d)!==''){ body[k] = d==='set_watermark'?dv(d):Number(dv(d)); delete drafts[d]; } });
+  m.textContent = 'saving…';
+  const r = await saveConfig(body);
+  if(r.saved) m.innerHTML = '<span class="ok">saved ✓</span>';
+  else m.innerHTML = '<span class="err">'+esc(r.error||'save failed')+'</span>';
+  refresh();
+}
+const GENRES = ['auto','movie','series','ted','sitcom','action','comedy','sports','news','celebrity'];
+const CTYPES = ['clip','promo','recap','full','episode'];
+const PICKS = ['latest','random'];
+function normEntry(w){
+  return typeof w==='string'
+    ? {url:w.trim(), genre:'auto', content_type:'clip', series:'', source_name:'', pick:'latest', full_episode:false, every:0}
+    : {url:(w.url||'').trim(), genre:w.genre||'auto',
+       content_type:w.content_type||((w.full_episode)?'full':'clip'),
+       series:w.series||'', source_name:w.source_name||'', pick:w.pick||'latest',
+       full_episode:!!w.full_episode, every:+w.every||0};
+}
+function syncSources(s){
+  const sj = JSON.stringify(s.config.whitelist);
+  if(srcRows===null || (!srcDirty && sj!==srcServerJson)){
+    srcServerJson = sj;
+    srcRows = (s.config.whitelist||[]).map(normEntry);
+    renderSources();
+  }
+}
+function renderSources(){
+  const el = document.getElementById('sources');
+  if(!srcRows.length){
+    el.innerHTML = '<span class="empty">No sources yet. Add a channel that invites clipping, a studio/library playlist, or a single movie/episode URL (any yt-dlp link, or <b>ytsearch3:topic</b>).</span>';
+    return;
+  }
+  el.innerHTML = `<div class="srcrow srcword"><span>URL (yt-dlp link or ytsearchN:query)</span><span>genre</span><span>format</span><span>series</span><span>library</span><span>pick</span><span>poll h</span><span></span></div>` +
+    srcRows.map((r,i)=>`<div class="srcrow">
+      <input placeholder="https://www.youtube.com/@Creator" value="${esc(r.url)}" oninput="srcRows[${i}].url=this.value;srcDirty=true">
+      <select onchange="srcRows[${i}].genre=this.value;srcDirty=true" title="content genre — accounts can filter by it">${GENRES.map(g=>`<option ${r.genre===g?'selected':''}>${g}</option>`).join('')}</select>
+      <select onchange="srcRows[${i}].content_type=this.value;srcDirty=true" title="clip = best moments · promo = coming-soon teaser · recap = montage · full = whole upload · episode = one episode">${CTYPES.map(c=>`<option ${r.content_type===c?'selected':''}>${c}</option>`).join('')}</select>
+      <input placeholder="e.g. Season 2" value="${esc(r.series)}" oninput="srcRows[${i}].series=this.value;srcDirty=true" title="series label (accounts can target it)">
+      <input placeholder="e.g. streamex" value="${esc(r.source_name)}" oninput="srcRows[${i}].source_name=this.value;srcDirty=true" title="library/studio this footage comes from — credited in captions">
+      <select onchange="srcRows[${i}].pick=this.value;srcDirty=true" title="latest = newest upload (creator channels) · random = a different unseen video each run (back catalogues)">${PICKS.map(p=>`<option ${r.pick===p?'selected':''}>${p}</option>`).join('')}</select>
+      <input type="number" min="0" step="1" value="${r.every||0}" oninput="srcRows[${i}].every=parseFloat(this.value)||0;srcDirty=true" title="min hours between polls of this source">
+      <button class="icon danger" onclick="delSourceRow(${i})">✕</button>
+    </div>`).join('');
+}
+function addSourceRow(){ srcRows.push({url:'',genre:'auto',content_type:'clip',series:'',source_name:'',pick:'latest',full_episode:false,every:0}); srcDirty=true; renderSources(); }
+function delSourceRow(i){ srcRows.splice(i,1); srcDirty=true; renderSources(); }
+async function saveSources(){
+  const m = document.getElementById('srcmsg');
+  m.textContent = 'saving…';
+  const r = await saveConfig({whitelist: srcRows});
+  if(r.saved){ m.innerHTML = '<span class="ok">sources saved ✓</span>'; srcDirty=false; srcRows=null; if(lastState) syncSources(lastState); }
+  else m.innerHTML = '<span class="err">'+esc(r.error||'save failed')+'</span>';
+  refresh();
+}
+
+refresh(); setInterval(refresh, 5000);
+</script></body></html>"""
+
+
+def _plan_text(cfg: dict) -> str:
+    """`main.py plan` as text for the dashboard's Preview button (read-only)."""
+    from .plan import run as run_plan
+    lines: list[str] = []
+    try:
+        run_plan(cfg, out=lines.append)
+    except Exception as e:  # a preview must never take the dashboard down
+        lines.append(f"could not build the preview: {type(e).__name__}: {e}")
+    return "\n".join(lines)
+
+
+def _platform_status(cfg: dict, posted_today: dict | None = None) -> dict:
+    """Per-platform readiness plus every account on that platform.
+
+    `posted_today` is {platform: {account_id: posts today}} so each account row
+    can show 2/3 used. Platform-level fields describe the primary account, which
+    is what the old single-account dashboard used.
+    """
+    from . import accounts
+    out = {}
+    for plat in _PLATFORMS:
+        pc = (cfg.get("post", {}) or {}).get(plat)
+        pc = pc if isinstance(pc, dict) else {}
+        enabled = bool(pc.get("enabled"))
+        default_cap = max(0, int(pc.get("max_per_day", 0) or 0))
+        rows = accounts.status(plat, (posted_today or {}).get(plat), default_cap)
+        if plat == "youtube":
+            sec, _tok = _yt_files()
+            if not sec.exists():
+                for r in rows:
+                    if "client_secret.json" not in r["missing"]:
+                        r["missing"].append("client_secret.json")
+                    r["ready"] = False
+        ready_rows = [r for r in rows if r["ready"]]
+        shown = ready_rows[0] if ready_rows else (rows[0] if rows
+                                                  else {"missing": ["no account configured"]})
+        # connected = some account can actually post, independent of the
+        # pipeline toggle — so the card can show "saved, switched off".
+        out[plat] = {"enabled": enabled,
+                     "missing": shown["missing"],
+                     "connected": bool(ready_rows),
+                     "ready": enabled and any(r["ready"] and r["enabled"] for r in rows),
+                     "max_per_day": default_cap,
+                     "posted_today": sum(r["posted_today"] for r in rows),
+                     "account_count": len(rows),
+                     "accounts": rows}
+    return out
+
+
+def _validate_platform(plat: str, account_id: str | None = None) -> dict:
+    """Live-check saved credentials (same checks as doctor).
+
+    `account_id` validates one specific account on a multi-account platform;
+    without it the primary account is checked, as before.
+    """
+    import requests
+    from . import accounts as _accounts
+    from .creds import get as _base_cred
+
+    def _cred(name: str):
+        if account_id:
+            return _accounts.resolved(plat, {"id": account_id}).get(name) or None
+        return _base_cred(name)
+
+    def _err(msg):
+        return {"ok": False, "msg": msg}
+    if plat == "tiktok":
+        tok = _cred("TIKTOK_ACCESS_TOKEN")
+        if not tok:
+            return _err("no TikTok token saved yet")
+        r = requests.get("https://open.tiktokapis.com/v2/user/info/?fields=open_id",
+                         headers={"Authorization": f"Bearer {tok}"}, timeout=20)
+        return {"ok": r.ok, "msg": "token VALID" if r.ok else f"token REJECTED (HTTP {r.status_code})"}
+    if plat in ("instagram", "facebook"):
+        id_env = "IG_PAGE_ID" if plat == "instagram" else "FB_PAGE_ID"
+        tok_env = "IG_PAGE_TOKEN" if plat == "instagram" else "FB_PAGE_TOKEN"
+        pid, t = _cred(id_env), _cred(tok_env)
+        if not (pid and t):
+            return _err(f"missing {' / '.join(m for m in (id_env, tok_env) if not _cred(m))}")
+        r = requests.get(f"https://graph.facebook.com/v21.0/{pid}",
+                         params={"fields": "id", "access_token": t}, timeout=20)
+        return {"ok": r.ok, "msg": "token VALID" if r.ok else f"token REJECTED (HTTP {r.status_code})"}
+    if plat == "stock":
+        reports = []
+        pk = _cred("PEXELS_API_KEY")
+        if pk:
+            r = requests.get("https://api.pexels.com/videos/search",
+                             params={"query": "nature", "per_page": 1},
+                             headers={"Authorization": pk}, timeout=20)
+            reports.append("pexels VALID" if r.ok else f"pexels REJECTED ({r.status_code})")
+        xk = _cred("PIXABAY_API_KEY")
+        if xk:
+            r = requests.get("https://pixabay.com/api/videos/",
+                             params={"key": xk, "q": "nature", "per_page": 1}, timeout=20)
+            reports.append("pixabay VALID" if r.ok else f"pixabay REJECTED ({r.status_code})")
+        if not reports:
+            return _err("no stock API keys saved yet")
+        return {"ok": all("VALID" in x for x in reports), "msg": ", ".join(reports)}
+    if plat == "youtube":
+        sec, tok = _yt_files()
+        if account_id:
+            tok = _accounts.token_file_for(account_id)
+        if not sec.exists():
+            return _err("save your client_secret.json first (paste it above)")
+        if not tok.exists():
+            return {"ok": None, "msg": "client_secret saved — click Connect YouTube to authorize"}
+        try:
+            data = json.loads(tok.read_text())
+        except Exception:
+            return _err("token file unreadable — connect again")
+        if not (data.get("refresh_token") or data.get("token")):
+            return _err("token file has no token — connect again")
+        try:  # real live check, one quota unit — same call doctor makes
+            from .posters import youtube as _yt
+            _yt._service(str(tok)).videos().list(part="id", chart="mostPopular",
+                                                 maxResults=1).execute()
+            return {"ok": True, "msg": "OAuth token VALID (1 quota unit used)"}
+        except ImportError:
+            return {"ok": None, "msg": "token saved — install the Google client to live-check: pip install -r requirements-posters.txt"}
+        except Exception as e:
+            return _err(f"token REJECTED ({type(e).__name__}) — connect again")
+    return _err(f"unknown platform {plat}")
+
+
+def _save_credentials(body: dict) -> dict:
+    """GUI account linking: save one or many named credentials.
+
+    GOOGLE_CLIENT_SECRETS_DATA is special: the pasted client_secret.json is
+    validated and written to secrets/client_secret.json, not stored raw."""
+    from .creds import KNOWN, set_many
+    values = body.get("values") or {}
+    clear = [n for n in (body.get("clear") or []) if n]
+    if not values and not clear:
+        return {"saved": False, "error": "nothing to save — type at least one value first"}
+    data: dict = {}
+    for name, value in values.items():
+        if name not in KNOWN:
+            return {"saved": False, "error": f"unknown credential {name}"}
+        value = (value or "").strip()
+        if not value:
+            continue
+        if name == "GOOGLE_CLIENT_SECRETS_DATA":
+            try:
+                parsed = json.loads(value)
+            except json.JSONDecodeError:
+                return {"saved": False, "error": "that is not valid client_secret JSON"}
+            if "installed" not in parsed and "web" not in parsed:
+                return {"saved": False, "error": "not a Google OAuth client file (needs 'installed' section)"}
+            sec, _ = _yt_files()
+            sec.parent.mkdir(parents=True, exist_ok=True)
+            sec.write_text(json.dumps(parsed, indent=2))
+            try:
+                os.chmod(sec, 0o600)
+            except OSError:
+                pass
+            continue
+        data[name] = value
+    set_many(data, clear_empty=False)  # empty field = keep what's saved; clear button removes
+    if clear:
+        set_many({name: "" for name in clear}, clear_empty=True)
+    return {"saved": True}
+
+
+def _save_config_updates(path: Path, body: dict) -> dict:
+    """GUI settings: write setup changes back into config.json (comments kept)."""
+    try:
+        raw = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {"saved": False, "error": f"config file missing: {path}"}
+    try:
+        if "watermark" in body:
+            raw.setdefault("edit", {})["watermark"] = str(body["watermark"]).strip()
+        if "approve" in body:
+            raw.setdefault("post", {})["approve"] = bool(body["approve"])
+        if "max_per_day" in body:
+            v = int(body["max_per_day"])
+            if not 0 <= v <= 100:
+                return {"saved": False, "error": "daily cap must be 0-100 (0 = uncapped)"}
+            raw.setdefault("post", {})["max_per_day"] = v
+        if "clips_per_run" in body:
+            v = int(body["clips_per_run"])
+            if not 1 <= v <= 10:
+                return {"saved": False, "error": "clips per run must be 1-10"}
+            raw.setdefault("fetch", {})["clips_per_run"] = v
+        if "schedule_every_h" in body:
+            v = float(body["schedule_every_h"])
+            if not 0 <= v <= 168:
+                return {"saved": False, "error": "auto-pilot interval must be 0-168 hours"}
+            raw.setdefault("schedule", {})["every_h"] = v
+        if "spacing_minutes" in body:
+            v = float(body["spacing_minutes"])
+            if not 0 <= v <= 1440:
+                return {"saved": False, "error": "min gap must be 0-1440 minutes"}
+            raw.setdefault("post", {})["spacing_minutes"] = v
+        if "max_per_run" in body:
+            v = int(body["max_per_run"])
+            if not 0 <= v <= 20:
+                return {"saved": False, "error": "max per run must be 0-20 (0 = no cap)"}
+            raw.setdefault("post", {})["max_per_run"] = v
+        if "quality_enabled" in body:
+            raw.setdefault("quality", {})["enabled"] = bool(body["quality_enabled"])
+        if "stock_enabled" in body:
+            raw.setdefault("sources", {}).setdefault("stock", {})["enabled"] = bool(body["stock_enabled"])
+        for flag, where in (("hook_enabled", raw.setdefault("hook", {})),
+                            ("subs_enabled", raw.setdefault("edit", {}).setdefault("subtitles", {})),
+                            ("karaoke_enabled", raw.setdefault("edit", {}).setdefault("karaoke", {}))):
+            if flag in body:
+                where["enabled"] = bool(body[flag])
+        if "platforms" in body:  # {tiktok: true} or {tiktok: {max_per_day: 4}}
+            post = raw.setdefault("post", {})
+            for plat, val in (body["platforms"] or {}).items():
+                if plat not in _PLATFORMS or not isinstance(post.get(plat), dict):
+                    continue
+                if isinstance(val, dict):
+                    if "enabled" in val:
+                        post[plat]["enabled"] = bool(val["enabled"])
+                    if "max_per_day" in val:
+                        n = int(val["max_per_day"])
+                        if not 0 <= n <= 10:
+                            return {"saved": False,
+                                    "error": "posts per day must be 0-10 (0 = no limit for that account)"}
+                        post[plat]["max_per_day"] = n
+                else:
+                    post[plat]["enabled"] = bool(val)
+        if "whitelist" in body:
+            entries = []
+            for item in body["whitelist"] or []:
+                if isinstance(item, str):
+                    item = {"url": item.strip()}
+                url = (item.get("url") or "").strip()
+                if not url:
+                    continue
+                if not (url.startswith("http") or url.startswith("ytsearch")):
+                    return {"saved": False, "error": f"source must be an http(s) URL or ytsearch — got {url}"}
+                e: dict = {"url": url}
+                if item.get("genre") and item["genre"] != "auto":
+                    e["genre"] = str(item["genre"]).strip()
+                ctype = str(item.get("content_type") or "").strip().lower()
+                if ctype and ctype not in ("clip", "promo", "recap", "full", "episode"):
+                    return {"saved": False, "error": f"unknown content_type {ctype} (use clip/promo/recap/full/episode)"}
+                if ctype and ctype != "clip":
+                    e["content_type"] = ctype
+                for field in ("series", "source_name"):
+                    v = str(item.get(field) or "").strip()
+                    if v:
+                        e[field] = v[:60]
+                pick = str(item.get("pick") or "").strip().lower()
+                if pick and pick not in ("latest", "random"):
+                    return {"saved": False, "error": f"unknown pick {pick} (use latest or random)"}
+                if pick == "random":
+                    e["pick"] = "random"
+                if item.get("full_episode"):
+                    e["full_episode"] = True
+                try:
+                    every = float(item.get("every") or 0)
+                except (TypeError, ValueError):
+                    every = 0
+                if every > 0:
+                    e["every"] = every
+                entries.append(e)
+            raw.setdefault("sources", {})["whitelist"] = entries
+        path.write_text(json.dumps(raw, indent=2))
+    except (KeyError, TypeError, ValueError) as e:
+        return {"saved": False, "error": f"could not apply: {e}"}
+    return {"saved": True}
+
+
+def _apply_config(handler, body: dict) -> dict:
+    """Persist GUI settings via _save_config_updates, then hot-reload Handler.cfg."""
+    res = _save_config_updates(handler.config_path or Path("config.json"), body)
+    if res.get("saved"):
+        try:
+            from .config import load_config
+            Handler.cfg = load_config(str(handler.config_path))
+        except Exception as e:
+            res["reload"] = f"config reloaded with error: {e}"
+    return res
+
+
+def _state_payload(cfg: dict) -> dict:
+    from .state import State
+    st = State(cfg["_paths"]["state"])
+    targets = [p for p, on in cfg.get("post", {}).items()
+               if isinstance(on, dict) and on.get("enabled")]
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    posted_today: dict[str, int] = {}
+    posted_today_acct: dict[str, dict[str, int]] = {}
+    for v in st.d.values():
+        who = v.get("posted_account") or {}
+        for plat, stamp in (v.get("posted_at") or {}).items():
+            if not str(stamp).startswith(today):
+                continue
+            posted_today[plat] = posted_today.get(plat, 0) + 1
+            per = posted_today_acct.setdefault(plat, {})
+            aid = who.get(plat) or "default"
+            per[aid] = per.get(aid, 0) + 1
+    keys = list(st.d.keys())
+    queue = []
+    global ALLCLIPS
+    for k in keys:
+        if k.startswith("_"):  # _poll:* / bookkeeping entries are not clips
+            continue
+        v = st.d[k]
+        if not v.get("edited"):
+            continue
+        posted = v.get("posted", {})
+        metrics = v.get("metrics") or {}
+        views = sum(int(m.get("views", 0) or 0) for m in metrics.values())
+        likes = sum(int(m.get("likes", 0) or 0) for m in metrics.values())
+        queue.append({
+            "key": k, "title": v.get("title", ""), "edited": v.get("edited", ""),
+            "posted": {t: posted.get(t) for t in targets} if targets else posted,
+            "done": bool(targets) and all(posted.get(t) for t in targets),
+            "views": views, "likes": likes,
+            "links": v.get("links") or {},
+            "metrics_at": v.get("metrics_at", ""),
+            "approved": bool(v.get("approved")),
+            "thumb": bool(v.get("thumb")),
+            "expired": not Path(v.get("edited", "")).exists(),
+            "gate_ok": (v.get("gate") or {}).get("ok"),
+            "gate_reasons": (v.get("gate") or {}).get("reasons") or [],
+            "gate_override": bool(v.get("gate_override")),
+            "errors": v.get("post_errors") or {},
+        })
+    queue.sort(key=lambda r: -r["views"])
+    ALLCLIPS = queue
+    with _WAKEMUT:
+        sched = {
+            "every_h": _SCHED["every_h"],
+            "paused": _SCHED["paused"],
+            "next_in": ("" if not _SCHED["next"] or _SCHED["paused"] else
+                        f"{max(0, int((_SCHED['next'] - time.time()) // 60))} min"),
+        }
+    cfgpub = {
+        "whitelist": cfg.get("sources", {}).get("whitelist", []),
+        "targets": targets,
+        "highlights": cfg.get("long_video_highlights", {}),
+        "hook": cfg.get("hook", {}),
+        "music": cfg.get("edit", {}).get("music", {}).get("path") if cfg.get("edit", {}).get("music") else None,
+        "karaoke": cfg.get("edit", {}).get("karaoke", {}).get("enabled", False),
+        "approve": bool(cfg.get("post", {}).get("approve")),
+        "watermark": cfg.get("edit", {}).get("watermark"),
+        "genres": _genre_mix(cfg),
+        "clips_per_run": cfg.get("fetch", {}).get("clips_per_run", 2),
+        "stock_enabled": bool(cfg.get("sources", {}).get("stock", {}).get("enabled", False)),
+        "subs_enabled": bool(cfg.get("edit", {}).get("subtitles", {}).get("enabled", False)),
+        "spacing_minutes": float((cfg.get("post") or {}).get("spacing_minutes", 0) or 0),
+        "max_per_run": int((cfg.get("post") or {}).get("max_per_run", 0) or 0),
+        "caption": bool((cfg.get("caption") or {}).get("enabled", True)),
+        "quality": bool((cfg.get("quality") or {}).get("enabled", True)),
+    }
+    payload = {
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "stats": {
+            "clips": sum(1 for k2 in st.d if not k2.startswith("_")),
+            "edited": len(queue),
+            "posted": sum(1 for q in queue if q["done"]),
+            "pending": sum(1 for q in queue if not q["done"]),
+            "views": sum(q["views"] for q in queue),
+            "with_results": sum(1 for q in queue if q["views"]),
+            "winners": [q["key"] for q in queue[:3] if q["views"]],
+            "posted_today": sum(posted_today.values()),
+            "posted_today_platforms": posted_today,
+            "posted_today_accounts": posted_today_acct,
+        },
+        "queue": queue,
+        "scheduler": sched,
+        "config": cfgpub,
+        "max_per_day": int(cfg.get("post", {}).get("max_per_day", 8)),
+        "keep_hours": float((cfg.get("storage") or {}).get("keep_hours", 24)),
+    }
+    from .creds import masked_snapshot
+    from . import learn
+    payload["creds"] = masked_snapshot()
+    payload["platforms"] = _platform_status(cfg, posted_today_acct)
+    payload["insights"] = learn.summary(st)  # which hooks are earning views
+    from . import metrics as _metrics
+    payload["pages"] = _metrics.page_summary(st)  # which page earns the views
+    from . import health
+    payload["health"] = health.snapshot(cfg, st, targets)
+    return payload
+
+
+ALLCLIPS: list = []
+
+
+def _genre_mix(cfg: dict) -> str:
+    from .state import State
+    from collections import Counter
+    st = State(cfg["_paths"]["state"])
+    counts = Counter(v.get("genre", "auto") for k, v in st.d.items() if not k.startswith("_"))
+    return ", ".join(f"{g}×{n}" for g, n in counts.most_common()) or "none yet"
+
+
+class Handler(BaseHTTPRequestHandler):
+    cfg: dict = {}
+    procs: dict = {}
+
+    def log_message(self, *a):  # silence request spam
+        pass
+
+    def _send(self, code: int, body: str, ctype: str, extra: dict | None = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")  # dashboard must always be current
+        self.send_header("Content-Length", str(len(body.encode())))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def _json(self, payload: dict, code: int = 200) -> None:
+        self._send(code, json.dumps(payload), "application/json")
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            return self._send(200, _GLANG, "text/html; charset=utf-8")
+        if self.path == "/api/plan":
+            return self._json({"text": _plan_text(self.cfg)})
+        if self.path == "/api/state":
+            try:
+                return self._json(_state_payload(self.cfg))
+            except Exception as e:
+                return self._json({"error": str(e)}, 500)
+        if self.path.startswith("/api/thumb/"):
+            return self._stream_small("thumb", "image/jpeg")
+        if self.path.startswith("/api/clip/"):
+            return self._stream_clip()
+        if self.path.startswith("/logs/"):
+            name = Path(self.path).name  # no traversal
+            if name.rsplit(".", 1)[-1] != "log" or not name[:-4].isalnum():
+                return self._json({"error": "log not found"}, 404)  # only our own *.log files
+            p = Path(self.cfg["_paths"]["out"]).parent / f"{name}"
+            body = p.read_text(errors="replace")[-20000:] if p.exists() else "log not created yet"
+            return self._send(200, f"<pre style='white-space:pre-wrap;background:#0a0b14;color:#cfe;padding:20px'>{body}</pre>", "text/html; charset=utf-8")
+        return self._json({"error": "not found"}, 404)
+
+    def _stream_small(self, field: str, ctype: str):
+        """Serve a small state-referenced file (thumb, ...) without Range logic."""
+        from urllib.parse import unquote
+        from .state import State
+        key = unquote(self.path[len("/api/" + field + "/"):])
+        st = State(self.cfg["_paths"]["state"])
+        f = st.d.get(key, {}).get(field)
+        if not f or not Path(f).exists():
+            return self._send(404, "no " + field, "text/plain")
+        body = Path(f).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "max-age=300")
+        self.end_headers()
+        self.wfile.write(body)
+
+    # --- clip streaming with Range support (video seeking) -------------------
+    def _stream_clip(self):
+        from urllib.parse import unquote
+        from .state import State
+        key = unquote(self.path[len("/api/clip/"):])
+        st = State(self.cfg["_paths"]["state"])
+        f = st.d.get(key, {}).get("edited")
+        if not f or not Path(f).exists():
+            return self._json({"error": "clip file not found"}, 404)
+        path, size = Path(f), Path(f).stat().st_size
+        rng = self.headers.get("Range", "")
+        start, end = 0, size - 1
+        code = 200
+        if rng.startswith("bytes="):
+            try:
+                s, e = rng[6:].split("-", 1)
+                start = int(s) if s else 0
+                end = int(e) if e else size - 1
+                end = min(end, size - 1)
+                code = 206
+            except ValueError:
+                return self._json({"error": "bad range"}, 400)
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")  # re-cuts replace files in place
+        self.send_header("Content-Length", str(length))
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        with path.open("rb") as fh:
+            fh.seek(start)
+            left = length
+            while left > 0:
+                chunk = fh.read(min(65536, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
+    config_path: Path | None = None
+
+    def _read_json(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            return json.loads(self.rfile.read(n) or b"{}")
+        except json.JSONDecodeError:
+            return {}
+
+    def do_DELETE(self):
+        if not self.path.startswith("/api/clip/"):
+            return self._json({"error": "not found"}, 404)
+        from urllib.parse import unquote
+        from .state import State
+        key = unquote(self.path[len("/api/clip/"):])
+        st = State(self.cfg["_paths"]["state"])
+        item = st.d.get(key)
+        if not item:
+            return self._json({"error": "unknown clip"}, 404)
+        removed = 0
+        for fkey in ("edited", "path"):
+            f = item.get(fkey)
+            if f and Path(f).exists():
+                Path(f).unlink()
+                removed += 1
+        st.d.pop(key, None)
+        st._save()
+        return self._json({"deleted": True, "files": removed, "key": key})
+
+    def do_POST(self):
+        if self.path.startswith("/api/clip/") and self.path.endswith("/approve"):
+            from urllib.parse import unquote
+            from .state import State
+            key = unquote(self.path[len("/api/clip/"):-len("/approve")])
+            st = State(self.cfg["_paths"]["state"])
+            if key not in st.d:
+                return self._json({"error": "unknown clip"}, 404)
+            st.set_approved(key, True)
+            return self._json({"approved": True, "key": key})
+        if self.path.startswith("/api/reclip/"):
+            from urllib.parse import unquote
+            key = unquote(self.path[len("/api/reclip/"):])
+            from .state import State
+            st = State(self.cfg["_paths"]["state"])
+            base = key.split("#", 1)[0]
+            if base not in st.d or not st.d[base].get("source_url"):
+                return self._json({"error": "no source_url recorded; cannot re-clip"}, 404)
+            proc = Handler.procs.get("reclip")
+            if proc is not None and proc.poll() is None:
+                return self._json({"started": False, "error": "a reclip is already running"})
+            logf = _open_log(Path(self.cfg["_paths"]["out"]).parent / "reclip.log")
+            logf.write(f"\n===== reclip {key} {time.strftime('%F %T')} =====\n")
+            logf.flush()
+            p = subprocess.Popen(
+                [sys.executable, str(PROJECT / "main.py"), "reclip", key],
+                stdout=logf, stderr=subprocess.STDOUT,
+                start_new_session=True, cwd=str(PROJECT))
+            Handler.procs["reclip"] = p
+            logf.close()
+            return self._json({"started": True, "key": key, "log": "/logs/reclip.log"})
+        if self.path == "/api/pull":
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            url = (body.get("url") or "").strip()
+            if not url.startswith("http"):
+                return self._json({"started": False, "error": "paste a video URL"}, 400)
+            proc = Handler.procs.get("pull")
+            if proc is not None and proc.poll() is None:
+                return self._json({"started": False, "error": "a pull is already running"})
+            logf = _open_log(Path(self.cfg["_paths"]["out"]).parent / "pull.log")
+            logf.write(f"\n===== pull {time.strftime('%F %T')} {url} =====\n")
+            logf.flush()
+            p = subprocess.Popen([sys.executable, str(PROJECT / "main.py"), "pull", url],
+                                 stdout=logf, stderr=subprocess.STDOUT,
+                                 start_new_session=True, cwd=str(PROJECT))
+            Handler.procs["pull"] = p
+            logf.close()
+            return self._json({"started": True, "log": "/logs/pull.log"})
+        if self.path.startswith("/api/clip/") and self.path.endswith("/override"):
+            from urllib.parse import unquote
+            from .state import State
+            key = unquote(self.path[len("/api/clip/"):-len("/override")])
+            body = self._read_json()
+            st = State(self.cfg["_paths"]["state"])
+            if key not in st.d:
+                return self._json({"error": f"unknown clip {key}"}, 404)
+            allow = bool(body.get("value", True))
+            st.set_meta(key, gate_override=allow)
+            if not allow:  # re-run the checks from scratch on the next post
+                st.d[key].pop("gate", None)
+                st._save()
+            return self._json({"ok": True, "key": key, "override": allow})
+        if self.path.startswith("/api/clip/") and self.path.endswith("/recut"):
+            from urllib.parse import unquote
+            from .state import State
+            key = unquote(self.path[len("/api/clip/"):-len("/recut")])
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            try:
+                start = float(body.get("start") or 0.0)
+                dur = float(body.get("dur") or 45.0)
+            except (TypeError, ValueError):
+                return self._json({"started": False, "error": "start/length must be numbers"}, 400)
+            grade = str(body.get("grade") or "")
+            zoom = bool(body.get("zoom", True))
+            if start < 0 or not 5 <= dur <= 180:
+                return self._json({"started": False, "error": "pick a trim: start ≥ 0, length 5–180s"}, 400)
+            if grade not in ("", "warm", "cool", "pop", "mono", "cinema"):
+                return self._json({"started": False, "error": "unknown grade"}, 400)
+            st = State(self.cfg["_paths"]["state"])
+            if key not in st.d:
+                return self._json({"error": "unknown clip"}, 404)
+            proc = Handler.procs.get("recut")
+            if proc is not None and proc.poll() is None:
+                return self._json({"started": False, "error": "a re-cut is already running"})
+            logf = _open_log(Path(self.cfg["_paths"]["out"]).parent / "recut.log")
+            logf.write(f"\n===== recut {key} start={start} dur={dur} grade={grade} =====\n")
+            logf.flush()
+            cmd = [sys.executable, str(PROJECT / "main.py"), "recut", key,
+                   "--start", str(start), "--dur", str(dur)]
+            if grade:
+                cmd += ["--grade", grade]
+            if not zoom:
+                cmd.append("--no-zoom")
+            p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
+                                 start_new_session=True, cwd=str(PROJECT))
+            Handler.procs["recut"] = p
+            logf.close()
+            return self._json({"started": True, "key": key, "log": "/logs/recut.log"})
+        if self.path == "/api/setup/creds":
+            return self._json(_save_credentials(self._read_json()))
+        if self.path == "/api/setup/validate":
+            body = self._read_json()
+            plat = (body.get("platform") or "").strip()
+            if plat not in (*_PLATFORMS, "stock"):
+                return self._json({"ok": False, "msg": f"unknown platform {plat}"}, 400)
+            try:
+                return self._json(_validate_platform(plat, (body.get("account") or "").strip() or None))
+            except Exception as e:
+                return self._json({"ok": False, "msg": f"{type(e).__name__}: {e}"}, 200)
+        if self.path == "/api/accounts/add":
+            body = self._read_json()
+            plat = (body.get("platform") or "").strip()
+            if plat not in _PLATFORMS:
+                return self._json({"ok": False, "error": f"unknown platform {plat}"}, 400)
+            try:
+                from . import accounts as _accounts
+                rec = _accounts.add(plat, (body.get("label") or "").strip())
+            except ValueError as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            return self._json({"ok": True, "account": rec})
+        if self.path == "/api/accounts/update":
+            body = self._read_json()
+            plat = (body.get("platform") or "").strip()
+            aid = (body.get("id") or "").strip()
+            fields = {k: body[k] for k in ("label", "enabled", "max_per_day", "accepts")
+                      if k in body}
+            try:
+                from . import accounts as _accounts
+                rec = _accounts.update(plat, aid, **fields)
+            except (ValueError, TypeError) as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            return self._json({"ok": True, "account": rec})
+        if self.path == "/api/accounts/delete":
+            body = self._read_json()
+            try:
+                from . import accounts as _accounts
+                _accounts.remove((body.get("platform") or "").strip(), (body.get("id") or "").strip())
+            except ValueError as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            return self._json({"ok": True})
+        if self.path == "/api/accounts/creds":
+            body = self._read_json()
+            plat = (body.get("platform") or "").strip()
+            aid = (body.get("id") or "").strip()
+            if plat not in _PLATFORMS or not aid:
+                return self._json({"ok": False, "error": "platform and account id are required"}, 400)
+            from . import accounts as _accounts
+            if _accounts.missing(plat, {"id": aid}) and not body.get("values"):
+                return self._json({"ok": False, "error": "nothing to save"}, 400)
+            _accounts.set_creds(plat, aid, body.get("values") or {})
+            if body.get("clear"):
+                _accounts.clear_creds(plat, aid, [n for n in body["clear"] if n])
+            return self._json({"ok": True, "missing": _accounts.missing(plat, {"id": aid})})
+        if self.path == "/api/accounts/refresh":
+            body = self._read_json()
+            plat = (body.get("platform") or "").strip()
+            aid = (body.get("id") or "").strip() or None
+            from . import tokens
+            ok, msg = tokens.refresh(plat, aid)
+            return self._json({"ok": ok, "msg": msg})
+        if self.path == "/api/setup/youtube/connect":
+            sec, tok = _yt_files()
+            if not sec.exists():
+                return self._json({"started": False,
+                                   "error": "paste your client_secret.json above and save first"}, 400)
+            try:
+                import google_auth_oauthlib  # noqa: F401
+                import googleapiclient  # noqa: F401
+            except ImportError:
+                return self._json({"started": False, "error": "YouTube needs the Google client — "
+                                   "pip install -r requirements-posters.txt, then try again"}, 400)
+            proc = Handler.procs.get("ytauth")
+            if proc is not None and proc.poll() is None:
+                return self._json({"started": False, "error": "an authorization window is already open"})
+            body = self._read_json()
+            aid = (body.get("account") or "").strip()
+            logf = _open_log(Path(self.cfg["_paths"]["out"]).parent / "ytauth.log")
+            logf.write(f"\n===== youtube connect {aid or 'primary'} {time.strftime('%F %T')} =====\n")
+            logf.flush()
+            cmd = [sys.executable, str(PROJECT / "main.py"), "youtube-auth"]
+            if aid:
+                from . import accounts as _accounts
+                cmd += ["--token-file", str(_accounts.token_file_for(aid))]
+            p = subprocess.Popen(
+                cmd, stdout=logf, stderr=subprocess.STDOUT,
+                start_new_session=True, cwd=str(PROJECT))
+            Handler.procs["ytauth"] = p
+            logf.close()
+            return self._json({"started": True, "log": "/logs/ytauth.log",
+                               "note": "a browser window should open to authorize — pick your YouTube account"})
+        if self.path == "/api/setup/config":
+            return self._json(_apply_config(self, self._read_json()))
+        if self.path == "/api/sched/config":
+            body = self._read_json()
+            try:
+                every = float(body.get("every_h"))
+            except (TypeError, ValueError):
+                return self._json({"error": "every_h must be a number of hours"}, 400)
+            if not 0 <= every <= 168:
+                return self._json({"error": "interval must be 0-168 hours (0 = off)"}, 400)
+            res = _apply_config(self, {"schedule_every_h": every})
+            with _WAKEMUT:
+                _SCHED["every_h"] = every
+                _SCHED["paused"] = False
+                _SCHED["next"] = time.time() + every * 3600 if every else 0.0
+                _SCHED["wake"].set()
+            return self._json({"every_h": every, "paused": False,
+                               "saved": bool(res.get("saved")),
+                               "warning": None if res.get("saved") else res.get("error")})
+        if self.path == "/api/sched/pause":
+            with _WAKEMUT:
+                _SCHED["paused"] = True
+                _SCHED["wake"].set()
+            return self._json({"paused": True})
+        if self.path == "/api/sched/resume":
+            with _WAKEMUT:
+                _SCHED["paused"] = False
+                if _SCHED["every_h"]:
+                    # re-arm the timer instead of firing an instant catch-up run
+                    _SCHED["next"] = time.time() + _SCHED["every_h"] * 3600
+                _SCHED["wake"].set()
+            return self._json({"paused": False, "next_in": _SCHED["every_h"]})
+        if not self.path.startswith("/api/run/"):
+            return self._json({"error": "not found"}, 404)
+        what = self.path.rsplit("/", 1)[-1]
+        return self._json(_spawn(what, self.cfg))
+
+
+def _retention_loop(cfg: dict) -> None:
+    """Keep posted videos previewable for storage.keep_hours, then delete files.
+
+    Runs housekeeping on its own — runs/posts do it too, but this catches clips
+    even if the pipeline is idle for days."""
+    from .state import State, sweep_retention
+    while True:
+        time.sleep(1800)
+        try:
+            removed = sweep_retention(cfg, State(cfg["_paths"]["state"]))
+            if removed:
+                print(f"[retention] removed {removed} file(s) past the preview window", flush=True)
+        except Exception as e:
+            print(f"[retention] sweep skipped: {e}", flush=True)
+
+
+def serve(cfg: dict, host: str = "127.0.0.1", port: int = 8787,
+          every_h: float = 0.0, config_path: str | None = None) -> None:
+    Handler.cfg = cfg
+    Handler.config_path = Path(config_path or os.environ.get("CLIPFORGE_CONFIG", "config.json"))
+    threading.Thread(target=_retention_loop, args=(cfg,), daemon=True).start()
+    # Auto-pilot setting persists in config["schedule"]["every_h"] so a
+    # dashboard toggle survives a restart; --every still wins when given.
+    persisted = float((cfg.get("schedule") or {}).get("every_h") or 0)
+    _SCHED["every_h"] = float(every_h or persisted)
+    threading.Thread(target=_scheduler_loop, args=(cfg,), daemon=True).start()
+    if _SCHED["every_h"]:
+        print(f"auto-pilot armed: 'once' every {_SCHED['every_h']:g} h "
+              "(pause/change it in the dashboard)", flush=True)
+    srv = ThreadingHTTPServer((host, port), Handler)
+    print(f"ClipForge dashboard → http://{host}:{port}  (Ctrl+C to stop)", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nbye")

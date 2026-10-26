@@ -1,0 +1,607 @@
+"""Highlight mode: score transcript windows and cut the best virality clips.
+
+Pure heuristics (regex + keyword lists), no LLM, no API keys, no PyTorch.
+Works on a local MP4 or a yt-dlp URL. Meant for single-core-tiny model runs;
+faster-whisper tiny/int8 keeps RAM well under 2GB.
+"""
+import re
+import subprocess
+import textwrap
+from pathlib import Path
+from shutil import which
+
+# --- heuristic vocabularies --------------------------------------------------
+QUESTION = re.compile(r"\b(how|why|what|when|which|who|where)\b", re.I)
+QUESTION_MARK = re.compile(r"\?")
+EMOTION = re.compile(
+    r"\b(insane|crazy|amazing|wild|worst|best|scary|shocking|secret|mistake|"
+    r"love|hate|fear|never|always|huge|perfect|banned|illegal|destroyed)\b", re.I)
+LAUGH = re.compile(r"\[(laughs|laughter)\]|(\bhaha+\b)|(\blol\b)", re.I)
+OPENERS = (
+    "here's the thing", "the best", "you need to", "most people", "nobody tells you",
+    "the biggest", "one of the", "i wish", "sounds crazy", "believe it or not",
+    "the truth is", "listen", "actually", "surprising",
+)
+STRONG_STOP = re.compile(r"[.!?]\s*$")
+
+MAX_CLIP_SECONDS = 60
+MIN_CLIP_SECONDS = 30
+
+
+# --- audio field analysis (no ML, pure ffmpeg metadata) ----------------------
+def laughter_peaks(src: str, floor_rise_db: float = 0.0) -> list[dict]:
+    """Sustained broadband RMS spikes = audience laughter / loud reactions.
+    Returns [{start, end, gain_db, mean_rms}] sorted by length.
+    """
+    if not which("ffmpeg"):
+        return []
+    cmd = ["ffmpeg", "-v", "error", "-i", src, "-af",
+           "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
+           "-f", "null", "-"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    cur_time, rms_series = 0.0, []
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        m_pts = re.search(r"pts_time:([0-9.]+)", line)
+        if m_pts:
+            try:
+                cur_time = float(m_pts.group(1))
+            except ValueError:
+                pass
+            continue
+        if "Overall.RMS_level=" in line:
+            try:
+                rms_series.append((cur_time, float(line.split("=", 1)[1])))
+            except (ValueError, IndexError):
+                pass
+    if not rms_series:
+        return []
+    # smooth RMS (0.5 s window) so bursts read as continuous episodes;
+    # adaptive threshold: floor + max(3 dB, 35% of observed dynamic range)
+    frames = [(t, v) for t, v in rms_series if v == v]
+    if not frames:
+        return []
+    win = max(1, int(0.5 / max(1e-6, frames[len(frames)//2][0])))
+    sm = []
+    for i, (t, v) in enumerate(frames):
+        lo = max(0, i - win)
+        sm.append((t, sum(x[1] for x in frames[lo:i + win + 1]) / (i + win + 1 - lo)))
+    fl = sorted(v for _, v in sm)
+    floor, hi = fl[len(fl) // 5], fl[int(len(fl) * 0.95)]
+    floor_rise_db = max(3.0, 0.35 * (hi - floor)) or 3.0
+    baseline_tv = [(t, v, floor) for t, v in sm]
+
+    runs, cur = [], None
+    for t, v, flv in baseline_tv:
+        if v > flv + floor_rise_db:
+            if cur is None:
+                cur = [t, t, v]
+            else:
+                cur[1] = t
+                cur[2] = max(cur[2], v)
+        else:
+            if cur is not None and cur[1] - cur[0] >= 1.2:
+                runs.append({"start": cur[0], "end": cur[1],
+                             "len": cur[1] - cur[0] + 0.25})
+            cur = None
+    if cur is not None and cur[1] - cur[0] >= 1.2:
+        runs.append({"start": cur[0], "end": cur[1], "len": cur[1] - cur[0] + 0.25})
+    runs.sort(key=lambda x: -x["len"])
+    return runs
+
+
+def split_sentences(segments) -> list[dict]:
+    """Flatten whisper segments into sentence records with timing (and optional word timings)."""
+    sents = []
+    for seg in segments:
+        words = [w for w in (getattr(seg, "words", None) or [])]
+        # equal-share the segment window across its sentences (pieces share seg.start/end)
+        pieces = [p.strip() for p in re.split(r"(?<=[.!?])\s+", seg.text.strip()) if p.strip()]
+        if not pieces:
+            continue
+        seg_n = len(pieces)
+        span = max(0.3, seg.end - seg.start)
+        piece_dur = span / seg_n
+        stride = (len(words) / seg_n) if words else 0.0
+        for k, piece in enumerate(pieces):
+            pw = words[int(k * stride):int((k + 1) * stride)] if words else []
+            sents.append({
+                "text": piece,
+                "start": seg.start + k * piece_dur,
+                "end": seg.end if seg_n == 1 else min(seg.end, seg.start + (k + 1) * piece_dur),
+                "words": len(piece.split()),
+                "wts": [(w.word.strip(), w.start, w.end) for w in pw],
+            })
+    # spread segment duration across its sentences for pace estimation
+    for i, s in enumerate(sents):
+        next_start = sents[i + 1]["start"] if i + 1 < len(sents) else s["end"]
+        s["dur"] = max(0.6, next_start - s["start"] if next_start > s["start"] else s["dur"] if "dur" in s else 1.0)
+    return sents
+
+
+STORYWORD = re.compile(
+    r"\b(story|imagine|listen|dream|believe|vision|mission|discovered|\bwhen I was|\bone day|\bturns out)\b", re.I)
+
+# --- news clips: a report is worth posting when it is specific and current ---
+# "someone said something" is not a story; "police confirmed 3 arrests today" is.
+NEWS_URGENT = re.compile(
+    r"\b(breaking|just in|confirmed|officially?|announced|live|today|tonight|this morning|"
+    r"moments ago|right now|latest|developing|update[sd]?|new footage)\b", re.I)
+NEWS_INSTITUTION = re.compile(
+    r"\b(police|officers?|court|judge|jury|government|ministers?|president|parliament|"
+    r"senate|mayor|army|military|soldiers?|prosecutors?|spokesperson|authorit(?:y|ies)|"
+    r"election|vote|protest(?:s|ers)?|strike|border|refugees?|hospital|fire(?:fighters)?|"
+    r"flood|earthquake|storm|crash|emergency|rescue|arrest(?:ed|s)?|charged|banned|ruling|"
+    r"investigation|sanctions?|treaty|summit|parliament|congress|senate)\b", re.I)
+NEWS_FIGURE = re.compile(
+    r"\b\d[\d,.]*\s*(?:people|dead|killed|injured|missing|percent|victims|arrests|years|"
+    r"kilomet(?:er|re)s?|miles|homes|jobs|tonnes|ton)\b|\b\d{1,3}(?:,\d{3})+\b|"
+    r"\b(?:dozens|hundreds|thousands|millions|billions)\b|\d+%", re.I)
+NEWS_ATTRIBUTION = re.compile(r'"[^"]{12,}"|\b(?:said|told|according to|claimed|denied|admitted|warned)\b', re.I)
+# filler and channel business: the opposite of news
+NEWS_FILLER = re.compile(
+    r"\b(like and subscribe|smash that|link in (?:the )?description|thanks? for watching|"
+    r"welcome back|in today's video|let me know in the comments|guys|anyway)\b", re.I)
+
+
+# --- celebrity clips: reactions, not narration -----------------------------
+# A streamer moment is worth posting when something actually happens to them:
+# a reaction, a shouted line, a clip-the-chat beat — not the intro.
+CELEB_REACTION = re.compile(
+    r"\b(no way|what (?:just|did|is|was)|are you serious|oh my god|oh my gosh|bro+|yo+|let'?s go|"
+    r"stop|wait|look|chat|clip that|he (?:actually|really)|she (?:actually|really)|"
+    r"did you see|insane|crazy|unbelievable|unreal|huh|nope|impossible|called it|"
+    r"i can'?t|no shot|what happened)\b", re.I)
+CELEB_FILLER = re.compile(
+    r"\b(like and subscribe|smash that|link in (?:the )?description|thanks? for watching|"
+    r"welcome back|in today'?s video|sponsor(?:ed)?|merch|let me know in the comments|guys)\b",
+    re.I)
+CELEB_ENERGY = re.compile(r"[!?]{1,}")
+
+
+def celebrity_bonus(text: str) -> float:
+    """How much this window sounds like a reaction rather than a monologue.
+
+    Reaction phrases and shouty punctuation add, punchy sentence length adds a
+    little, and intro/plug talk subtracts. Caps stop one repeated "bro" from
+    carrying a clip.
+    """
+    sc = 0.0
+    sc += min(3.0, 1.0 * len({m.lower() for m in CELEB_REACTION.findall(text)}))
+    sc += min(1.5, 0.5 * len(CELEB_ENERGY.findall(text)))
+    pieces = [p for p in re.split(r"(?<=[.!?])\s+", text) if p.strip()]
+    words = len(text.split())
+    if pieces and words / len(pieces) <= 12:
+        sc += 1.0  # short, fast delivery reads as live reaction
+    sc -= min(3.0, 1.5 * len(CELEB_FILLER.findall(text)))
+    return round(sc, 2)
+
+
+def news_bonus(text: str) -> float:
+    """How much this window reads like an actual report rather than chatter.
+
+    Specific beats vague: urgency words, named institutions, hard numbers and
+    attributed speech add; filler and channel business subtract. The caps keep
+    one repetitive phrase from dominating a window.
+    """
+    sc = 0.0
+    sc += min(2.0, 1.0 * len(NEWS_URGENT.findall(text)))
+    sc += min(3.0, 1.0 * len({m.lower() for m in NEWS_INSTITUTION.findall(text)}))
+    sc += min(2.5, 1.25 * len(NEWS_FIGURE.findall(text)))
+    if NEWS_ATTRIBUTION.search(text):
+        sc += 1.5
+    sc -= min(3.0, 1.5 * len(NEWS_FILLER.findall(text)))
+    return round(sc, 2)
+
+
+def score_window(sents: list[dict], pace_avg: float) -> float:
+    text = " ".join(s["text"] for s in sents)
+    dur = max(1.0, sents[-1]["end"] - sents[0]["start"])
+    sc = 0.0
+    if QUESTION.search(sents[0]["text"]):
+        sc += 2
+    sc += min(1, len(QUESTION_MARK.findall(text)) * 0.5)
+    sc += min(3, len(EMOTION.findall(text)))
+    if LAUGH.search(text):
+        sc += 2
+    opening = " ".join(text.split()[:4]).lower()
+    if any(opening.startswith(o) or o in opening for o in OPENERS):
+        sc += 2
+    pace = sum(s["words"] for s in sents) / dur
+    if pace_avg and pace > 1.25 * pace_avg:
+        sc += 1.5  # fast energy spike
+    elif pace_avg and pace < 0.75 * pace_avg:
+        sc += 0.5  # slow dramatic moment
+    sc += min(1.5, text.count("!") * 0.5)
+    # genre bonuses attached by _genre_windows (laughter/scene-cut density)
+    sc += sum(s.get("_laugh", 0) for s in sents)
+    sc += sum(s.get("_cuts", 0) for s in sents)
+    if sents and sents[0].get("_news"):
+        sc += news_bonus(text)  # whole-window score: counting per sentence would reward length
+    if sents and sents[0].get("_celeb"):
+        sc += celebrity_bonus(text)
+    # storytelling / insight markers (TED-ish)
+    sc += min(2.5, 1.25 * len(STORYWORD.findall(text)))
+    # prefer clean starts/ends on sentence boundaries
+    sc += 0.5 if STRONG_STOP.search(sents[-1]["text"]) else 0
+    return round(sc, 2)
+
+
+def find_windows(sents: list[dict]) -> tuple[list[list[dict]], float]:
+    """Greedy 30-60 s windows anchored to sentence boundaries."""
+    total_words = sum(s["words"] for s in sents)
+    total_dur = max(1.0, sents[-1]["end"] - sents[0]["start"]) if sents else 1.0
+    pace_avg = total_words / total_dur
+
+    windows, i = [], 0
+    while i < len(sents):
+        j = i
+        while j < len(sents) and sents[j]["end"] - sents[i]["start"] < MIN_CLIP_SECONDS:
+            j += 1
+        # extend to first sentence-end within the 60s cap
+        while j < len(sents) and sents[j]["end"] - sents[i]["start"] <= MAX_CLIP_SECONDS:
+            if STRONG_STOP.search(sents[j]["text"]) and sents[j]["end"] - sents[i]["start"] >= MIN_CLIP_SECONDS:
+                break
+            j += 1
+        if j < len(sents) and sents[j]["end"] - sents[i]["start"] <= MAX_CLIP_SECONDS:
+            j += 1
+        if j <= i:
+            # oversized single sentence (>= MAX): cap it to one item and always
+            # advance i — guarantees termination. Encoding length is bounded
+            # downstream by dur = min(MAX_CLIP_SECONDS, end - start).
+            j = min(i + 1, len(sents))
+        windows.append(sents[i:j])
+        i = j
+    return windows, round(pace_avg, 2)
+
+
+def _write_caption(text: str, path: Path) -> None:
+    lines = textwrap.wrap(text, width=34)[:3]
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _karaoke_ass(sents: list[dict], path: Path, style: dict | None = None) -> bool:
+    """Write word-by-word karaoke captions (ASS) for the clip window.
+    Returns True if there was timed word data to work with.
+
+    style options (edit.karaoke):
+      "pop": big mid-screen POP-word style  fontsize/pos/colour overrides
+      any of fontsize, margin_v, primary, secondary as hex ASS colour strings
+    """
+    style = style or {}
+    pop = style.get("style") == "pop"
+    fontsize = int(style.get("fontsize", 76 if pop else 64))
+    margin_v = int(style.get("margin_v", 420 if pop else 180))
+    primary = style.get("primary", "&H0000F0FF" if pop else "&H0005F5FF")  # lime pop
+    secondary = style.get("secondary", "&H01FFFFFF")
+    header = ("".join(_KASS_HEADER.splitlines(True)[:4]) +
+              f"\n[V4+ Styles]\n"
+              f"Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+              f"Style: K,DejaVu Sans,{fontsize},{primary},{secondary},&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,5,3,2,40,40,{margin_v},1\n"
+              "\n[Events]\n"
+              "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+    rows = []
+    for s in sents:
+        wts = s.get("wts") or []
+        if not wts:
+            continue
+        t0 = wts[0][1]
+        t1 = max(wts[-1][2], s["end"])
+        text = "".join(f"{{\\k{max(1, round((e - t0) * 100))}}}{w.strip()} "
+                       for w, _ts, e in wts).strip()
+        rows.append(f"Dialogue: 0,{_ass_t(t0)},{_ass_t(t1)},K,,0,0,0,,{text}")
+    if not rows:
+        return False
+    path.write_text(header + "\n" + "\n".join(rows) + "\n", encoding="utf-8")
+    return True
+
+
+def _ass_t(t: float) -> str:
+    h = int(t // 3600)
+    m = int(t % 3600 // 60)
+    s = t % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+_KASS_HEADER = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: K,DejaVu Sans,64,&H0005F5FF,&H01FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,4,2,2,60,60,180,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+
+def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
+             hook_text: str | None = None, vo_path: str | None = None,
+             retention: str | None = None, music: dict | None = None,
+             ass_karaoke: dict | None = None, effects: dict | None = None) -> tuple[bool, str]:
+    if which("ffmpeg") is None:
+        return False, "ffmpeg not installed"
+    capfile = Path(out).with_suffix(".txt")
+    ass_file = Path(out).with_suffix(".ass")
+    use_karaoke = False
+    if ass_karaoke:
+        off = float(ass_karaoke.get("offset", 0.0))
+        shifted = [{
+            "end": s.get("end", 0.0) - off,
+            "wts": [(w, max(0.0, ts - off), e - off)
+                    for w, ts, e in (s.get("wts") or []) if e > off],
+        } for s in ass_karaoke.get("sents", [])]
+        shifted = [s for s in shifted if s["wts"]]
+        if shifted:
+            use_karaoke = _karaoke_ass(shifted, ass_file,
+                                       style=ass_karaoke.get("style") or {})
+    vf = [
+        "crop=ih*9/16:ih", "scale=1080:1920",
+    ]
+    if use_karaoke:
+        vf.append("subtitles=" + ass_file.as_posix())
+    else:
+        _write_caption(caption, capfile)
+        vf.append(
+            "drawtext=textfile='" + capfile.as_posix() + "':fontcolor=white:fontsize=48:"
+            "expansion=none:line_spacing=14:box=1:boxcolor=black@0.45:boxborderw=16:"
+            "x=(w-text_w)/2:y=h-th-h/6",
+        )
+    if hook_text:
+        hookfile = Path(out).with_suffix(".hooktxt")
+        hookfile.write_text("\n".join(textwrap.wrap(hook_text, width=26)[:3]), encoding="utf-8")
+        vf.append("drawtext=textfile='" + hookfile.as_posix() + "':fontcolor=white:fontsize=40:"
+                  "expansion=none:line_spacing=12:box=1:boxcolor=black@0.55:boxborderw=14:"
+                  "x=(w-text_w)/2:y=96")
+    if retention:
+        retfile = Path(out).with_suffix(".rettxt")
+        retfile.write_text(retention, encoding="utf-8")
+        vf.append("drawtext=textfile='" + retfile.as_posix() + "':fontcolor=white@0.65:"
+                  "fontsize=24:expansion=none:x=28:y=h-44")
+    # textfile path may contain filter-special chars; escape only those for ffmpeg,
+    # expansion=none keeps the raw file text so text itself needs no escaping
+    # (zoom/grade filters are appended unescaped: their : and , are graph syntax)
+    esc = [v for v in vf if v.startswith(("drawtext", "subtitles"))]
+    plain = [v for v in vf if not v.startswith(("drawtext", "subtitles"))]
+    fx = effects or {}
+    if fx:
+        from .edit import grade_filter
+        g = grade_filter(fx.get("grade") or "")
+        if g:
+            plain.append(g)
+        if fx.get("zoom"):
+            plain.append("zoompan=z='min(1+0.08*on/450,1.08)':"
+                         "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=30")
+    vf = plain + [v.replace(":", "\\:").replace("'", "\\'") for v in esc]
+
+    extra = ["-i", vo_path] if vo_path else []
+    from .edit import music_input, src_has_audio
+    m_extra, m_vol, m_idx = None, 0.0, -1
+    if music and music.get("path"):
+        got = music_input({"music": music})
+        if got:
+            m_extra, m_vol = got
+            m_idx = 2 if vo_path else 1
+    if m_extra:
+        extra += m_extra
+    cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}",
+           "-i", src] + extra
+    if vo_path or m_extra:
+        has_audio = src_has_audio(src)
+        parts = ["[0:v]" + ",".join(vf) + "[v]"]
+        labels = []
+        if has_audio:
+            parts.append("[0:a]volume=0.8[a0]")
+            labels.append("[a0]")
+        if vo_path:
+            parts.append("[1:a]adelay=350|350,volume=1.2[a1]")
+            labels.append("[a1]")
+        if m_extra:
+            parts.append(f"[{m_idx}:a]volume={m_vol}[am]")
+            labels.append("[am]")
+        if len(labels) == 1:
+            parts.append(f"{labels[0]}anull[a]")
+            amap = "[a]"
+        else:
+            finite = has_audio or bool(vo_path)
+            parts.append("".join(labels)
+                         + f"amix=inputs={len(labels)}:duration={'first' if finite else 'longest'}[a]")
+            amap = "[a]"
+        cmd += ["-filter_complex", ";".join(parts), "-map", "[v]", "-map", amap]
+        if m_extra and not has_audio and not vo_path:
+            cmd += ["-shortest"]  # endless music loop is trimmed by the video
+    else:
+        cmd += ["-vf", ",".join(vf)]
+    cmd += [
+        "-c:v", "libx264", "-preset", "veryfast", "-b:v", "2600k",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+        "-movflags", "+faststart", out,
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    for f in (capfile, ass_file, Path(out).with_suffix(".hooktxt"), Path(out).with_suffix(".rettxt")):
+        try:
+            f.unlink()
+        except OSError:
+            pass
+    if r.returncode != 0:
+        return False, r.stderr[-400:]
+    return True, ""
+
+
+def scene_cuts(src: str, threshold: float = 0.35) -> list[float]:
+    """Timestamps of hard scene changes — density = action/excitement proxy."""
+    if not which("ffmpeg"):
+        return []
+    cmd = ["ffmpeg", "-v", "error", "-i", src, "-filter_complex",
+           f"select='gt(scene,{threshold})',metadata=print:key=lavfi.scene_score:file=-",
+           "-an", "-f", "null", "-"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    cuts = []
+    for line in (r.stdout or "").splitlines():
+        m = re.search(r"pts_time:([0-9.]+)", line)
+        if m:
+            try:
+                cuts.append(float(m.group(1)))
+            except ValueError:
+                pass
+    return cuts
+
+
+def _genre_windows(sents: list[dict], genre: str, src: str) -> tuple[list[list[dict]], str]:
+    """Genre-aware window generation + scoring note."""
+    general_windows, pace_avg = find_windows(sents)
+    notes: dict = {}
+    if genre == "sitcom":
+        laughs = laughter_peaks(src)
+        if laughs:
+            # anchor a joke window right before every laughter burst
+            for l in laughs[:6]:
+                anchor = max(0.0, l["start"] - 22.0)
+                anchored = [s for s in sents if s["start"] >= anchor and s["end"] <= l["end"] + 1.0]
+                if anchored and len(anchored) > 1:
+                    anchored[0]["start"] = max(anchor, anchored[0]["start"])
+                    anchored[-1]["end"] = min(l["end"] + 1.0, anchored[-1]["end"])
+                    general_windows.append(anchored)
+                    # score laughter directly (louder/longer laughter = funnier)
+                    for s in anchored:
+                        s["_laugh"] = min(20.0, l["len"] * 2.0)
+            notes["genre"] = "sitcom"
+    elif genre == "ted":
+        notes["genre"] = "ted"
+    elif genre == "news":
+        notes["genre"] = "news"
+        for w in general_windows:
+            for s in w:
+                s["_news"] = 1  # score_window then applies news_bonus to the window
+    elif genre == "celebrity":
+        notes["genre"] = "celebrity"
+        # deliberately no audio bonus here: a loudness rise is just as common in
+        # a shouted plug as in a real reaction (testing on spoken audio found
+        # peaks on almost every sentence), so the transcript decides
+        for w in general_windows:
+            for s in w:
+                s["_celeb"] = 1
+    elif genre == "action":
+        cuts = scene_cuts(src)
+        notes["cuts"] = len(cuts)
+        if cuts and general_windows:
+            for w in general_windows:
+                cuts_in = sum(1 for c in cuts if w[0]["start"] <= c <= w[-1]["end"])
+                dur = max(1.0, w[-1]["end"] - w[0]["start"])
+                for s in w:
+                    s["_cuts"] = cuts_in / dur * 60.0 * 2.0  # cuts/min scaled
+    else:  # auto/fastest path
+        laughs = laughter_peaks(src)
+        for l in laughs[:3]:
+            for w in general_windows:
+                if w[0]["start"] <= l["start"] <= w[-1]["end"]:
+                    for s in w:
+                        s["_laugh"] = min(10.0, l["len"])
+    return general_windows, pace_avg
+
+
+def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
+                    min_score: float = 0.0, hook_cfg: dict | None = None,
+                    source_title: str = "", genre: str = "auto",
+                    music: dict | None = None,
+                    karaoke_cfg: dict | None = None,
+                    recent_hooks: list[str] | None = None,
+                    hook_weights: dict[str, float] | None = None) -> list[dict]:
+    """Full highlight pass on one local file. Returns summary rows.
+
+    `recent_hooks` is the channel's recently used hook history so the clips
+    from one batch (and one run) do not repeat the same line; `hook_weights`
+    biases the picks toward openers that have earned views before."""
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        print("faster-whisper missing — pip install -r requirements-subtitles.txt")
+        return []
+
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    # gracefully bail on sources with no audio stream (e.g. pure-feed edits)
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a",
+                        "-show_entries", "stream=codec_type", "-of", "csv=p=0", src],
+                       capture_output=True, text=True)
+    if not (r.stdout or "").strip():
+        print("No audio stream in source — transcript scoring skipped.")
+        return []
+    want_karaoke = bool(karaoke_cfg and karaoke_cfg.get("enabled"))
+    model = WhisperModel("tiny", device="cpu", compute_type="int8")
+    segments, _info = model.transcribe(src, vad_filter=True,
+                                       word_timestamps=want_karaoke)
+    sents = split_sentences(list(segments))
+    if len(sents) < 3:
+        print("Not enough speech detected for highlight splitting.")
+        return []
+
+    windows, pace_avg = _genre_windows(sents, genre, src)
+    scored = sorted(
+        [{"sents": w, "score": score_window(w, pace_avg)} for w in windows],
+        key=lambda x: -x["score"],
+    )
+
+    results = []
+    taken: list[tuple[float, float]] = []
+    n = 0
+    recent = [h for h in (recent_hooks or []) if h]
+    last_voice = None
+    for item in scored:
+        if n >= max_clips or item["score"] < min_score:
+            break
+        sents = item["sents"]
+        start, end = sents[0]["start"], sents[-1]["end"]
+        dur = min(MAX_CLIP_SECONDS, end - start)
+        clip_end = start + dur
+        # overlap dedupe: skip windows that share >40% of their span with an
+        # already-selected clip (e.g. a 30s window and a 60s window covering it)
+        if any(min(clip_end, t1) - max(start, t0) > 0.4 * (clip_end - start)
+               for t0, t1 in taken):
+            continue
+        taken.append((start, clip_end))
+        n += 1
+        out = str(Path(out_dir) / f"clip_{n:02d}.mp4")
+        hook_text = vo = hook_ret = None
+        picked: dict = {}
+        if hook_cfg and hook_cfg.get("enabled"):
+            from . import hook as H
+            hook_ret = hook_cfg.get("retention_text")
+            hook_text = H.make_hook(H.templates_for(hook_cfg, genre), title=source_title,
+                                    first_text=sents[0]["text"], recent=recent,
+                                    genre=genre, weights=hook_weights, record=picked)
+            recent.append(hook_text)
+            last_voice = H.pick_voice(H.voices_for(hook_cfg), last_voice)
+            vo = H.synth(hook_text, str(Path(out).with_suffix(".vo.mp3")),
+                         last_voice)
+        ok, err = cut_clip(src, start, dur, sents[0]["text"], out,
+                           hook_text=hook_text, vo_path=vo, retention=hook_ret,
+                           music=music,
+                           ass_karaoke=({"sents": sents, "offset": start,
+                                         "style": karaoke_cfg} if want_karaoke else None))
+        try:
+            if vo:
+                Path(vo).unlink()
+        except OSError:
+            pass
+        if not ok:
+            print(f"clip_{n:02d}: FAILED ({err})")
+            n -= 1
+            continue
+        results.append({
+            "clip": out, "score": item["score"],
+            "start": round(start, 1), "duration": round(dur, 1),
+            "text": sents[0]["text"][:70],
+            "hook": hook_text, "hook_template": picked.get("template"),
+            "voice": last_voice,
+        })
+    return results
+
+
+def print_summary(rows: list[dict]) -> None:
+    print(f"\n{len(rows)} clips written:")
+    for r in rows:
+        print(f"  {Path(r['clip']).name}  {r['duration']}s  score={r['score']}  \"{r['text']}\u2026\"")
+    if not rows:
+        print("  (none met the score threshold)")

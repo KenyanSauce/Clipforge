@@ -1,0 +1,194 @@
+"""`main.py doctor` — verify deps and every poster credential before a live run."""
+import os
+from collections import Counter
+from pathlib import Path
+from shutil import which
+
+import requests
+
+
+def _routing_gaps(row: dict, entries: list[dict]) -> list[str]:
+    """Why an account can never receive a clip from these sources.
+
+    A page that only takes movie promos is silent forever if no source produces
+    promos — the most confusing kind of "it just stopped posting".
+    """
+    rule = row.get("accepts") or {}
+    produced = {
+        "types": {str(e.get("content_type") or "clip") for e in entries},
+        "genres": {str(e.get("genre") or "auto") for e in entries},
+        "series": {str(e.get("series") or "") for e in entries if e.get("series")},
+        "sources": {str(e.get("source_name") or "") for e in entries if e.get("source_name")},
+    }
+    gaps = []
+    for field in ("types", "genres", "series", "sources"):
+        wanted = [str(w) for w in (rule.get(field) or []) if str(w).strip()]
+        if not wanted:
+            continue
+        avail = {v.lower() for v in produced[field] if v}
+        if not (avail & {w.lower() for w in wanted}):
+            gaps.append(f"{field} {'/'.join(wanted)} — no source produces that")
+    return gaps
+
+
+def run_doctor() -> int:
+    print("=== ClipForge doctor ===")
+
+    print("\n[system]")
+    print(f"  ffmpeg:         {'OK' if which('ffmpeg') else 'MISSING (winget install Gyan.FFmpeg / apt install ffmpeg)'}")
+    try:
+        import yt_dlp
+        print(f"  yt-dlp:         OK ({yt_dlp.version.__version__})")
+    except ImportError:
+        print("  yt-dlp:         MISSING (pip install -r requirements.txt)")
+    try:
+        import faster_whisper  # noqa: F401
+        print("  faster-whisper: OK (subtitles + highlight mode enabled)")
+    except ImportError:
+        print("  faster-whisper: not installed (optional: pip install -r requirements-subtitles.txt)")
+    try:
+        import googleapiclient  # noqa: F401
+        print("  google client:  OK")
+    except ImportError:
+        print("  google client:  not installed (optional, YouTube posting: pip install -r requirements-posters.txt)")
+
+    from . import accounts as _accounts
+
+    print("\n[accounts]")
+    for plat in ("tiktok", "youtube", "instagram", "facebook"):
+        rows = _accounts.status(plat)
+        ready = [r for r in rows if r["ready"] and r["enabled"]]
+        def _line(r):
+            out = r["label"]
+            if not r["ready"]:
+                out += f" (missing {', '.join(r['missing'])})"
+            t = r.get("token") or {}
+            if t.get("can_refresh"):
+                left = t.get("expires_in_h")
+                out += f" [token {'~' + str(int(left)) + 'h left' if left is not None else 'age unknown, will renew'}"
+                out += ", stale]" if t.get("stale") else "]"
+            return out
+        detail = ", ".join(_line(r) for r in rows)
+        print(f"  {plat:<10} {len(rows)} account(s), {len(ready)} ready — {detail}")
+
+    print("\n[posters]")
+
+    tiktok = _accounts.usable("tiktok", _accounts.accounts("tiktok"))
+    if not tiktok:
+        print("  tiktok:         no ready account -> poster will skip (add one in Setup & accounts)")
+    else:
+        tok = _accounts.resolved("tiktok", tiktok[0])["TIKTOK_ACCESS_TOKEN"]
+        r = requests.get(
+            "https://open.tiktokapis.com/v2/user/info/?fields=open_id",
+            headers={"Authorization": f"Bearer {tok}"}, timeout=20)
+        label = tiktok[0].get("label") or tiktok[0]["id"]
+        print(f"  tiktok:         {label}: {'token VALID' if r.ok else f'TOKEN REJECTED (HTTP {r.status_code})'}"
+              f" ({len(tiktok)} ready account(s))")
+
+    sec = Path(os.environ.get("GOOGLE_CLIENT_SECRETS_FILE", "secrets/client_secret.json"))
+    tok_y = _accounts.default_token_file()
+    if not sec.exists() or not tok_y.exists():
+        print("  youtube:        missing client_secret/token file -> dashboard Setup & accounts (paste JSON, Connect this channel) or `python main.py youtube-auth`")
+    else:
+        try:
+            from clipforge.posters.youtube import _service
+            _service().videos().list(part="id", chart="mostPopular", maxResults=1).execute()
+            print("  youtube:        primary channel credentials VALID (1 quota unit used)")
+        except Exception as e:
+            print(f"  youtube:        CREDENTIALS FAIL ({type(e).__name__})")
+
+    def _meta(label, id_env, tok_env):
+        rows = _accounts.usable(label, _accounts.accounts(label))
+        if not rows:
+            print(f"  {label:<15} no ready account (needs {id_env} + {tok_env}) -> poster will skip")
+            return
+        vals = _accounts.resolved(label, rows[0])
+        pid, t = vals.get(id_env), vals.get(tok_env)
+        r = requests.get(f"https://graph.facebook.com/v21.0/{pid}",
+                         params={"fields": "id", "access_token": t}, timeout=20)
+        who = rows[0].get("label") or rows[0]["id"]
+        print(f"  {label:<15} {who}: {'token VALID' if r.ok else f'TOKEN REJECTED (HTTP {r.status_code})'}"
+              f" ({len(rows)} ready account(s))")
+
+    _meta("instagram", "IG_PAGE_ID", "IG_PAGE_TOKEN")
+    _meta("facebook", "FB_PAGE_ID", "FB_PAGE_TOKEN")
+
+    print("\n[config]")
+    try:
+        from .config import load_config
+        cfg = load_config()
+        warn = 0
+        post = cfg.get("post", {})
+        max_day = post.get("max_per_day", 8)
+        if not (isinstance(max_day, (int, float)) and max_day >= 0):
+            print(f"  max_per_day:   INVALID ({max_day!r} — must be a number ≥ 0; 0 = uncapped)")
+            warn += 1
+        else:
+            print(f"  post cap:      OK ({int(max_day)} posts/day{' — UNCAPPED' if not max_day else ''})")
+        keep_h = (cfg.get("storage") or {}).get("keep_hours", 24)
+        if not (isinstance(keep_h, (int, float)) and keep_h > 0):
+            print(f"  keep_hours:    INVALID ({keep_h!r} — must be > 0)")
+            warn += 1
+        else:
+            print(f"  retention:     OK ({keep_h:g}h preview window after posting)")
+        grade = (cfg.get("edit") or {}).get("grade", "")
+        if grade not in ("", "warm", "cool", "pop", "mono", "cinema"):
+            print(f"  edit.grade:    UNKNOWN PRESET ('{grade}' — use warm/cool/pop/mono/cinema)")
+            warn += 1
+        else:
+            print(f"  edit.grade:    OK ('{grade or 'none'}')")
+        music = ((cfg.get("edit") or {}).get("music") or {}).get("path", "")
+        if music and not Path(str(music)).expanduser().exists():
+            print(f"  edit.music:    FILE NOT FOUND ({music} — music bed will be skipped)")
+            warn += 1
+        else:
+            print(f"  music bed:     {'OK (' + str(music) + ')' if music else 'off (no path set)'}")
+        wl = (cfg.get("sources") or {}).get("whitelist", [])
+        entries: list[dict] = []
+        if not wl:
+            print("  whitelist:     EMPTY — runs will find nothing (add clip-friendly channels)")
+            warn += 1
+        else:
+            print(f"  whitelist:     OK ({len(wl)} source(s))")
+            from .fetch import _normalize_source
+            entries = [_normalize_source(w) for w in wl]
+            mix = Counter(e["content_type"] for e in entries)
+            libs = sorted({e["source_name"] for e in entries if e.get("source_name")})
+            picks = sum(1 for e in entries if e.get("pick") == "random")
+            print("  source mix:    " + ", ".join(f"{n} {t}" for t, n in sorted(mix.items()))
+                  + (f" · libraries: {', '.join(libs)}" if libs else "")
+                  + (f" · {picks} random" if picks else ""))
+            routed = []
+            for plat in ("tiktok", "youtube", "instagram", "facebook"):
+                for row in _accounts.status(plat):
+                    if not row.get("enabled") or not row.get("accepts"):
+                        continue
+                    lanes = ", ".join(f"{k}={'/'.join(v)}" for k, v in row["accepts"].items())
+                    routed.append(f"{plat}/{row['label']} ({lanes})")
+            if routed:
+                print("  pages:         " + " · ".join(routed))
+                for row in [r for p in ("tiktok", "youtube", "instagram", "facebook")
+                            for r in _accounts.status(p) if r.get("enabled") and r.get("accepts")]:
+                    for gap in _routing_gaps(row, entries):
+                        print(f"  ⚠ {row['label']} can never post: {gap}")
+                        warn += 1
+        enabled = [p for p, pc in post.items() if isinstance(pc, dict) and pc.get("enabled")]
+        if not enabled:
+            print("  posters:       none enabled — nothing will publish")
+            warn += 1
+        else:
+            print(f"  posters:       {', '.join(enabled)}")
+        q = cfg.get("quality") or {}
+        if q.get("enabled", True):
+            words = len(q.get("block_words") or [])
+            print(f"  quality gate:  ON (dup distance {q.get('duplicate_distance', 6)}, "
+                  f"{q.get('min_seconds', 5)}-{q.get('max_seconds', 180)}s, {words} blocked word(s))")
+        else:
+            print("  quality gate:  OFF — silent/black/duplicate clips will be published")
+        if warn:
+            print(f"\n  ⚠ {warn} config item(s) need attention above")
+    except Exception as e:
+        print(f"  config:        could not validate ({type(e).__name__}: {e})")
+
+    print("\nNote: Instagram additionally needs IG_PUBLIC_VIDEOS_BASE_URL (free static host)\nfor the edited file, or it posts nothing for that platform.")
+    return 0

@@ -1,0 +1,748 @@
+# ClipForge — free autopost clip pipeline
+
+Fetch clips → auto-edit for vertical feeds → auto-post to TikTok / YouTube Shorts /
+Instagram Reels / Facebook Pages. **Everything in this system is free**: yt-dlp,
+FFmpeg, Whisper, official upload APIs with free tiers, and GitHub Actions as the
+free 24/7 runner. No server, no payment.
+
+⚠️ **Copyright**: only fetch from sources you have the right to use — creators who
+explicitly invite clipping, or free-license stock (Pexels/Pixabay). The whitelist
+in `config.json` is exactly that safety gate. Reposting films/TV raw will get your
+pages struck.
+
+## Project layout
+
+```
+config.json          your sources, edits, post targets
+main.py              CLI: python main.py once / youtube-auth
+clipforge/
+  doctor.py          `main.py doctor` — validates deps, accounts + every credential
+  creds.py           GUI-saved credentials (secrets/credentials.json); env vars still win
+  accounts.py        multiple accounts per platform + per-account daily quotas
+  caption.py         per-platform captions: length, hashtags and CTA per network
+  quality.py         pre-publish gate: silence, black renders, duplicates, blocklist
+  learn.py           hook performance loop (learns which openers earn views)
+  locking.py         cross-process posting lock (no double posts)
+  fetch.py           yt-dlp whitelist + Pexels/Pixabay stock
+  highlight.py       one long video → its best 30–60 s moments (no LLM)
+  edit.py            9:16 crop, punch-in zoom, watermark (ffmpeg)
+  subtitles.py       optional burned-in captions (faster-whisper)
+  posters/           tiktok.py youtube.py instagram.py facebook.py
+.github/workflows/   free scheduled runner (every 6h)
+```
+
+## Link your accounts — right in the GUI (no code editing)
+
+Open the dashboard and everything you used to have to set as env vars can be
+done from the **Setup & accounts** card at the top:
+
+```bash
+python main.py serve          # http://localhost:8787
+# or python main.py tray      # tray icon + same dashboard
+```
+
+The card walks you through every step with per-platform instructions built in:
+
+| Connect | How (in the UI) | Stored in |
+|---|---|---|
+| **TikTok** | paste your access token → *Save account* → *Validate* | secrets/credentials.json |
+| **YouTube** | paste your `client_secret.json` contents once → *Save secret*, then **Connect this channel** per account (a browser window opens to authorize; each channel gets `secrets/token_youtube_<account>.json`) | secrets/ |
+| **Instagram** | page ID + long-lived page token + public base URL (Reels need the video at a public HTTPS URL — any free static host works) | secrets/credentials.json |
+| **Facebook** | numeric Page ID + long-lived Page token (raw upload, no hosting needed) | secrets/credentials.json |
+| **Stock** | Pexels/Pixabay free API keys for zero-copyright filler clips | secrets/credentials.json |
+
+Each block has a **Validate** button that live-checks the token against the
+platform's API (same checks as `doctor`), and an **include in pipeline runs**
+toggle that turns the poster on/off without touching `config.json`. Values are
+shown masked (only the last 4 chars) and there's a per-field **forget** link.
+Real environment variables still take priority, so CI/GitHub-Actions setups
+keep working unchanged.
+
+The same card contains the rest of the setup:
+- **Sources** — add/remove whitelisted channels (any yt-dlp URL, or
+  `ytsearch3:topic`), pick a genre (`auto / ted / sitcom / action`), opt into
+  full-episode posting, and set per-source poll pacing — all saved into
+  `config.json` for you.
+- **Pipeline settings** — watermark text, daily post cap, clips per run,
+  hold-for-approve, hook voiceover, captions, karaoke: one click to save.
+- **Accounts** — up to **10 accounts per platform**, each with its own
+  credentials, on/off switch and **posts/day** (0–10), all from the same card.
+  Every account row shows how much of today's quota it has used.
+
+Nothing posts until you both *save an account* and *toggle its
+“include in pipeline runs”* — and the welcome banner exits only when at least
+one account is connected and one source list entry exists.
+
+## Multiple accounts per platform (up to 10 each)
+
+One account posting everything looks repetitive and caps your reach. Add more
+accounts under any platform — TikTok, YouTube, Instagram, Facebook — up to ten
+each, and the pipeline divides the work:
+
+- **No duplicates, ever.** A clip carries a single `posted[platform]` flag, so
+  once it goes out on one TikTok account it is *never* offered to another. Two
+  accounts can't publish the same video; each account builds its own feed from
+  different clips.
+- **Quotas are per account.** Each account has a **posts/day** setting (default
+  comes from `post.<platform>.max_per_day`, see below). When account A is done
+  for the day the next clip goes to account B instead of waiting.
+- **Spread, not stacked.** New clips go to the account with the fewest posts
+  today, tie-broken by a stable hash of the clip id, so consecutive clips fan out
+  across accounts (A, B, A, B …) instead of filling A first.
+- **Ordering is deterministic.** The same batch always maps the same way, so a
+  crashed run resumes without reshuffling who gets what.
+
+Credentials are namespaced per account (`TIKTOK_ACCESS_TOKEN__<account>`) in the
+same 0600 store, and the **primary** account keeps using the plain names —
+existing single-account setups and CI environment variables need no migration.
+
+### Keeping the 24-hour login alive
+
+TikTok access tokens expire after about a day — the classic "it worked yesterday"
+failure of an always-on pipeline. Paste each account's **refresh token** plus the
+app's **app key / app secret** (TikTok developer portal → your app) into the same
+card and the system renews the access token itself before it expires: the
+account chip shows `token 22h left`, and a **Refresh token** button lets you mint
+one on demand. Refreshes happen automatically before posting once 80% of the
+lifetime is gone; if a refresh fails the saved token is still used, so a network
+blip never stops a run. `main.py doctor` shows the remaining lifetime per account.
+
+## The classic way (env vars / GitHub Actions secrets)
+
+If you'd rather not use the dashboard, every credential in the table above can
+be set the old way:
+
+## Quick start (local run)
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+# optional big-tiktok captions:
+pip install -r requirements-subtitles.txt
+# Windows users: install ffmpeg.org build, mac: brew install ffmpeg
+
+# 1. Edit config.json: add clip-friendly channel URLs to sources.whitelist
+#    (any yt-dlp URL works, including https://www.youtube.com/@CreatorName
+#     and ytsearch5:some topic)
+# 2. Set env vars for any poster you enable (see table below)
+# 3. Dry run (edit only, nothing posted):
+python main.py once --no-post
+```
+
+Edits appear in `data/out/`, always 720×1280 with watermark, ready to inspect
+before you ever post one.
+
+## Going fully automatic on GitHub (zero cost)
+
+1. Create a **public** repo, push this folder, push one empty branch
+   (Actions needs history).
+2. Repo → Settings → Secrets → Actions. Add any of these (each poster skips
+   itself if unset):
+   - TikTok: `TIKTOK_ACCESS_TOKEN` … get a free developer app from
+     <https://developers.tiktok.com> → Content Posting API → video.publish scope →
+     exchange for a long-lived token, paste into the token env var.
+   - YouTube: create a Google Cloud OAuth **Desktop** client, download
+     `client_secret.json` → add it as secret `GOOGLE_CLIENT_SECRETS_DATA` after
+     base64-ing it. Run `python main.py youtube-auth` locally once, base64 the
+     saved `secrets/token_youtube.json`, add as secret `YOUTUBE_TOKEN_DATA`.
+     (Free daily quota supports ~6 posts.)
+   - Instagram Reels: free Graph API token for a creator/business account. Needs
+     the finished video at a public HTTPS URL → set `IG_PUBLIC_VIDEOS_BASE_URL`
+     (e.g. free Cloudflare R2 static host, or paste the *original* source URL to
+     post un-edited).
+   - Facebook Page video: `FB_PAGE_ID`, `FB_PAGE_TOKEN` (long-lived) — no public
+     URL needed, uploaded as raw bytes.
+   - Stock sources: `PEXELS_API_KEY`, `PIXABAY_API_KEY` (free sign-ups).
+3. Actions tab → enable workflows. The job runs every 6 h for free on GitHub's
+   machines, or trigger manually via workflow_dispatch. `data/state.json` is cached
+   between runs, so each scheduled run knows what was already posted instead of
+   re-posting the same clips.
+
+Right-click the tray icon for the menu: Open control room · Run pipeline now · Run doctor ·
+Post approved now · Collect results · Pause scheduled runs · Quit.
+
+## Results / winners loop (learn from what posted)
+
+`python main.py results` (or the **Collect results** button) pulls free engagement data into `data/state.json`:
+- **YouTube**: Data API `videos().list statistics` with the same OAuth as posting. One-time: re-run `python main.py youtube-auth` so the token also gets the read scope.
+- **TikTok**: Video Query API with the same access token used for posting.
+- Instagram/Facebook: no free metrics endpoint — skipped with a message.
+
+**Read per account, not per platform.** Each clip remembers which account published
+it (`posted_account`), and collection queries that account with **its own** token —
+YouTube with that channel's token file, TikTok with that page's access token. With
+several pages per platform, using the primary token would silently return nothing
+for every clip posted by a secondary page, so its views would never arrive.
+
+Because of that, `results` also prints views **per page**:
+
+```
+  per page (which account earns the views):
+    tiktok/Trailers        1 clip(s)     41,203 views  avg  41,203   3,200 likes
+    tiktok/Speed clips     1 clip(s)      8,100 views  avg   8,100     640 likes
+```
+
+The dashboard's **What's working** card shows the same table, which is how you
+check whether routing a genre to a page was actually the right call.
+
+The dashboard then ranks clips by views (⭐ top performer) and any viewed clip gets a ⏭
+**winners-loop** button that cuts *more highlights from that winning source*. Metrics also
+refresh automatically after every `once` run (and after every post). Clips whose files were
+cleaned up after posting stay in the list with their metrics, marked **expired**.
+
+## Hold-for-approve (nothing posts until you say so)
+
+Set `"post": {"approve": true}`. Clips render and queue, but nothing publishes until you hit ✅
+in the dashboard and press **Post approved now**. Great for your first week.
+
+## Poll pacing
+
+`fetch.poll_every_h` (or per-whitelist-entry `"every": 6`) spaces out channel checks; state
+remembers the last poll time per source across restarts.
+
+## Clip thumbnails
+
+Every rendered clip gets a poster frame (auto-grabbed ~35% in) shown in the dashboard queue.
+
+## Highlight mode (one video → its best clips)
+
+Turns ONE video into multiple 30–60 s virality-ranked clips — pure regex heuristics, no LLM, no API keys:
+
+```bash
+python main.py highlight "https://youtube.com/watch?v=VIDEO_ID"   # or a local .mp4
+python main.py highlight clip.mp4 --max-clips 3 --min-score 2
+```
+
+Windows the transcript on sentence boundaries, scores each 30–60 s window (question openers, strong phrases, emotion words, laughter markers, speech-pace spikes, `!` density), and cuts the top ones to **1080×1920** center-crop mp4s with white/black-outline captions burned in via `drawtext` (bottom third). Prints a per-clip summary with durations + scores.
+
+Requires `pip install -r requirements-subtitles.txt` (faster-whisper tiny/int8, ~500 MB peak RAM; first run downloads the ≈75 MB model once). Windows users: install ffmpeg with `winget install Gyan.FFmpeg`.
+
+## Hook voiceover + retention text (default ON)
+
+Every finished clip gets attention devices typical of high-retention clipping pages:
+- a **voiceover hook** spoken off the free edge-tts neural voices (no key needed), e.g.
+  `"You won't guess what IShowSpeed just did…"` — the subject word is picked from the
+  clip's title/opening sentence (prefer in-frame proper nouns)
+- the **hook text** burned large at the top of the frame for the whole clip
+- a subtle **`watch till the end`** retention line bottom-left
+
+Original audio is ducked to 80%, VO played at 120%. All in `config.json` → `"hook"`:
+```json
+{
+  "hook": {
+    "enabled": true,
+    "voices": ["en-US-ChristopherNeural", "en-US-AriaNeural"],  // rotated per clip
+    "retention_text": "watch till the end",
+    "templates": ["You won't guess what {about} just did…", ...],
+    "genre_templates": {                 // optional per-genre pools (auto/ted/sitcom/action)
+      "sitcom": ["Wait for the punchline…", ...]
+    }
+  }
+}
+```
+`{about}` is filled with the clip's subject word; verb-shaped templates are skipped
+for awkward multi-word fills. **Hooks do not repeat:** each line used is remembered in
+state (last 30) and skipped until the pool has cycled, and the voice list is rotated so
+consecutive clips do not sound identical. If edge-tts (needs internet) fails, the clip
+still posts without the VO rather than crashing the run.
+
+## Long-video videos are handled automatically
+
+A whitelisted upload longer than `max_source_duration_seconds` is never posted raw:
+Whisper transcribes it, the heuristic scorer finds its best 30–60 s windows
+(`long_video_highlights` in config.json — default top 2 per video), cuts them to
+1080×1920 with captions, and queues those for the autoposters. Set
+`"enabled": false` to skip long videos entirely.
+
+## Genres, formats and libraries: tell it WHAT you're posting, and where it came from
+
+Each source is an object describing the footage and how to use it, so a licensed
+library (a studio catalogue, or a site you have permission from) becomes a list of
+entries — one per film, playlist or series:
+
+```json
+"whitelist": [
+  "https://www.youtube.com/@SomePodcast",                  // defaults: auto genre, normal clips
+  { "url": "https://youtube.com/watch?v=TALK_ID", "genre": "ted" },
+  { "url": "https://youtube.com/watch?v=SITCOM_S1E1", "genre": "sitcom" },
+  { "url": "https://streamex.example/film/blockbuster",   // a full movie you may use
+    "genre": "action", "content_type": "promo", "source_name": "Streamex" },
+  { "url": "https://streamex.example/series/corner-office",
+    "genre": "sitcom", "content_type": "episode", "series": "Corner Office",
+    "source_name": "Streamex", "pick": "random", "every": 24 },
+  { "url": "https://streamex.example/film/classic",
+    "genre": "movie", "content_type": "full", "source_name": "Streamex" }
+]
+```
+
+All five fields appear as columns in the dashboard's **Sources** table (genre /
+format / series / library / pick), so nothing here needs hand-editing a file.
+
+**Check a link before you add it:**
+
+```bash
+python main.py check-source "https://www.youtube.com/@TED" --genre ted --source TED
+```
+
+```
+YES — the downloader can read it.
+  channel:      listed its tabs (Videos/Live/Shorts) — checked the Videos tab
+  title:        TED
+  catalogue:    5 item(s) visible — first: “Why We Should Design Cities Like Disney” 16:27
+  item length:  9:05 – 16:27
+
+Add this to config.json → sources.whitelist:
+  {"url": "https://www.youtube.com/@TED", "genre": "ted", "content_type": "clip"}
+
+Pages that would accept clips from it:
+  ✓ tiktok/Trailers
+```
+
+It extracts metadata only — nothing is downloaded or changed. It tells you whether
+the site is readable at all (a library that needs a login will fail here), whether
+the link is one video or a catalogue, how long the items are, the exact JSON entry
+to paste, and which of your pages would accept the result. If no page accepts it,
+it says so and why, before a single clip is cut.
+
+- **`content_type`** — how the download is used:
+  - `clip` (default) — find the best 30–60 s moment and cut it vertically.
+  - `promo` — a 15–25 s teaser: 3 cuts spread across the runtime, a hook line, a
+    trailer voice-over, and a big **“COMING THIS MONDAY”** card (texts rotate
+    from `formats.promo.ctas`).
+  - `recap` — a 40–60 s montage of 7 strong beats across the whole film/episode.
+  - `full` — publish the entire upload as-is (watermark only, no reframe).
+  - `episode` — one whole episode per run, the same way.
+- **`genre`** — `auto | movie | series | ted | sitcom | action | comedy | sports |
+  news | celebrity`. Biases the moment-finder (laughter anchors for sitcoms,
+  scene-cut density for action, insight words for talks) **and** selects the hook
+  voice-over pack, and is what accounts route on.
+  - `celebrity` — streamer/creator/interview clips. Its hook pack names the
+    person from the title, e.g. *“You would not believe what iShowSpeed just
+    did…”* (camelCase names like `iShowSpeed`/`IShowSpeed` are recognised).
+    Clips are **scored on reaction, not narration**: reaction language ("no way",
+    "bro, did you see that", "clip that", "are you serious"), shouty punctuation
+    and short punchy delivery earn points, while intro/plug talk ("welcome
+    back", "like and subscribe", "sponsor links", "in today's video") loses
+    them. Loudness is deliberately *not* used — a shouted plug looks exactly
+    like a reaction — so the words decide.
+  - `news` — events and “what is going on in …” explainers, with a neutral
+    news pack: *“You won't believe what just happened in France…”*, *“The part
+    the headlines left out…”*. **News clips are also scored differently:** a
+    window gains points for currentness ("confirmed", "today", "breaking"),
+    named institutions (police, court, government, election…), hard numbers
+    ("three arrests", "12,000", "3.5%", "thousands") and attributed speech
+    ("officials said"), and loses points for channel business ("like and
+    subscribe", "welcome back", "thanks for watching"). Caps prevent one repeated
+    phrase from dominating, so a report outranks chatter instead of the longest
+    shout. Both packs live in `config.json → hook.genre_templates`, so you can
+    rewrite every line.
+- **`series`** — a label (“Corner Office”, “Season 2”) carried by every clip so a
+  page can be limited to one show.
+- **`source_name`** — the library/studio the footage came from. It is written
+  into the caption through `caption.credit` (default `via {source}` → “via
+  Streamex”) so licensed content is always credited.
+- **`pick`** — `latest` (newest uploads — creator channels) or `random` (a
+  different **unseen** video each run, drawn from up to 200 entries). `random` is
+  what makes a 200-episode catalogue keep producing new episodes instead of
+  replaying episode one, and already-posted episodes are never re-picked.
+- **`every`** — minimum hours between polls of that source (e.g. 24 for a
+  catalogue you only want to touch once a day).
+
+Sources are also polled **round-robin**: with several genres/series listed, one
+big playlist can no longer fill the whole run and starve the rest.
+
+**One film, several formats.** List the same URL more than once with a different
+`content_type` and each gets its own clip — a `promo` teaser, a `recap` montage
+and the `full` upload from one licensed movie:
+
+```json
+{ "url": "https://archive.org/details/CarnivalofSouls", "genre": "movie", "content_type": "promo" },
+{ "url": "https://archive.org/details/CarnivalofSouls", "genre": "movie", "content_type": "recap" }
+```
+
+(The format is part of each clip's state key, so they are not mistaken for a
+re-run of the same thing.) `full` re-encodes the whole film, so it is the heaviest
+job in the system — arm it on a channel that actually takes long uploads.
+
+## Routing: which page posts what
+
+Every account (up to 10 per platform) can carry an **accepts** rule with three
+optional filters — `types`, `genres`, `series` — edited per account in the
+**Channels** card (“only formats / only genres / only series”). An empty filter
+means *any*.
+
+| Account | Accepts | Result |
+| --- | --- | --- |
+| `Trailers` (TikTok) | types: `promo`, genres: `movie` | posts coming-soon teasers only |
+| `Sitcom clips` (TikTok) | types: `clip`, genres: `sitcom` | posts sitcom highlights only |
+| `Full movies` (YouTube) | types: `full` | the whole licensed film, nothing else |
+| `Corner Office` (Instagram) | series: `Corner Office` | every episode/clip of that one show |
+| `Speed clips` (TikTok) | genres: `celebrity`, sources: `iShowSpeed` | only that creator's reaction clips |
+| `World now` (Facebook) | genres: `news`, sources: `France24` | only that outlet's news clips |
+
+The fourth filter, **`sources`** (“only from” in the dashboard), matches the
+source's `source_name` — so a page can belong to one creator, one studio, or one
+licensed library. Four filters combine: a page has to match **all** of them, and
+any filter left empty means *any*.
+
+A useful consequence: each page effectively has its own content type. One page
+posts movie promos, another sitcom clips, another full films, another recap
+montages, another one celebrity reactions, another news. They all run from the
+same pipeline in the same pass, and `python main.py doctor` prints every page and
+warns if a page's filter can never be satisfied by any source ("Recaps can never
+post: types recap — no source produces that"), which is the usual reason a page
+silently goes quiet.
+
+Accounts that do not accept a clip are skipped entirely (they never even count as
+a candidate). Among the pages that **do** accept it, the **most specific one
+wins** — a page with filters set always beats a catch-all page, so a leftover
+"Primary" that accepts everything becomes a fallback instead of stealing half of
+every lane. If the specific page is at its daily cap, the clip falls back. Pages
+with equally specific filters share the load by fewest-posts-today.
+
+- **`auto` (default)** — transcript scoring + a light laughter bonus.
+- **`ted`** — insight/storytelling marker words score higher ("", "the truth is",
+  "story", "realize"…).
+- **`sitcom`** — finds the *funny moments* by detecting audience laughter bursts
+  in the audio itself (adaptive RMS-spike analysis) and anchoring every joke
+  window just before each laugh.
+- **`action`** — scene-cut density via ffmpeg scene detection; the busiest
+  stretches of trailers/fights/sports win.
+- **`full_episode: true`** — skips clipping entirely and posts the whole upload
+  untouched (watermark only, no vertical reframe) for platforms that take long
+  uploads.
+
+Any URL yt-dlp supports works (hundreds of sites). You remain responsible for
+rights per the copyright notice above; the whitelist stays under your control.
+
+## Desktop tray app
+
+```bash
+pip install -r requirements-tray.txt    # pystray + pillow (one time)
+python main.py tray                     # tray icon + dashboard on :8787
+python main.py tray --every 6           # also auto-run the pipeline every 6 h
+```
+
+Puts a ClipForge icon in your system tray: right-click for **Open control room**,
+**Run pipeline now**, **Run doctor**, **Pause scheduled runs**, **Quit**. Runs on
+boot like any app if you add it to your desktop's startup entries.
+
+## Richer edits (all optional, all in `config.json` under `edit`)
+
+- **Background music**: set `"music": {"path": "song.mp3", "volume": 0.15}` — loops
+  under the video + voiceover in both edit paths. Any mp3/wav you have rights to.
+- **Karaoke captions**: set `"karaoke": {"enabled": true}` on highlight clips —
+  word-by-word captions fill in time with the speech (the top-retention style).
+  Uses Whisper word timestamps on the same tiny model; falls back to plain
+  captions when no word timings exist.
+
+## Control room (glass dashboard)
+
+```bash
+python main.py serve            # http://127.0.0.1:8787
+python main.py serve --every 6  # ...and auto-run the pipeline every 6 h
+```
+
+The **Scheduler** card turns auto-pilot on/off and changes the interval live; the value
+is saved to `config.json` → `schedule.every_h` so it survives restarts (`0` = off, and
+`--every` still wins for the current session).
+
+A zero-dependency dark-glassmorphism dashboard (stdlib `http.server`, no npm):
+live queue stats, a **Previews gallery** (click any thumbnail to stream the
+finished vertical with seek support), per-clip posting chips, a **posted today
+X/cap** progress counter, config snapshot, and one-click **Run once now** /
+**Run doctor** buttons that stream their output to a rotating viewable log.
+Run logs auto-rotate past ~400KB. Nothing posts from the UI without tokens —
+it runs exactly what the CLI runs.
+
+## Paste a URL, let it pull & edit (manual sourcing)
+
+In the dashboard's Pipeline card, paste any video URL and hit **⬇ Pull & edit**:
+it downloads that video immediately, cuts its highlights and queues them for
+posting — no whitelist needed.
+
+From the CLI the same pull can be tagged, so the clips land in the right lane and
+get the right hook pack instead of the generic one:
+
+```bash
+python main.py pull "https://…" --genre celebrity --source iShowSpeed
+python main.py pull "https://…" --genre news --series "France briefing"
+python main.py pull "https://…" --genre movie --source Streamex --max-clips 4
+```
+
+`--genre` sets the hook pack and the pages that may accept the clips, `--series`
+lets a page target that show, and `--source` is the library/creator credited in
+the caption.
+
+## Manual editing (✂ in the Clips table)
+
+Hit **✂** on any clip for CapCut-style trims from the UI: pick the trim start
+and length from the original source, a color grade (*warm / cool / pop / mono /
+cinematic*) and toggle the punch-zoom motion. The re-render replaces that
+clip's preview in place.
+
+## Captions per platform
+
+`clipforge/caption.py` gives every network its own caption instead of one
+shared `title #fyp #Shorts #reels` line:
+
+- **YouTube** — ≤ 90 characters, cleaned title plus `#Shorts` (titles read
+  badly with emoji and CTAs, so it gets neither).
+- **TikTok** — short line, `#fyp` + 3 rotating niche tags, a CTA and a light
+  emoji.
+- **Instagram** — longer caption, 8 rotating niche tags, a CTA.
+- **Facebook** — one or two sentences, 2 tags, no emoji.
+
+Tags and CTAs rotate per clip but are seeded from the clip key, so a retry
+reposts the exact same caption instead of a new random one. Tune it in
+`config.json` → `caption`: `enabled` (set false for the old shared line),
+`emoji`, `niche_tags`, plus optional `hashtags {tiktok: 5}` and
+`max_chars {youtube: 80}` overrides.
+
+## Quality gate (nothing embarrassing goes out)
+
+An unattended pipeline's worst failure is not a crash — it is a silent clip, a
+black render, or yesterday's video again. Before anything publishes,
+`clipforge/quality.py` inspects the finished file with ffmpeg and blocks it if:
+
+- the duration is outside 5–180 s,
+- there is no audio track, or the mean volume is below −45 dB,
+- more than half of the clip is detected as black,
+- its frame hash is within `quality.duplicate_distance` bits of a clip that is
+  **already published** (a 64-bit structural dHash plus a 15-bit average-colour
+  signature, so a re-render or a flat title card is caught),
+- the title contains one of `quality.block_words`.
+
+Blocked clips stay queued — nothing is deleted. The dashboard's **Needs
+attention** card lists each one with the reason and a **Post anyway** button,
+which sets a per-clip override. Everything is tunable in `config.json` →
+`quality` (`enabled: false` turns the gate off entirely; the same switch is in
+Pipeline settings). Verdicts are cached against the file's mtime/size and are
+re-checked whenever something new gets published.
+
+## Hook learning loop
+
+Every clip records which hook template opened it. Once `main.py results`
+(or the dashboard's **Collect results**) brings views back, `clipforge/learn.py`
+ranks the templates by views/day and re-weights the sampler: proven openers get
+picked up to **3×** as often, weak ones down to **0.4×**, and lines with no data
+yet stay neutral — so the system keeps testing instead of locking onto one hook
+forever. The dashboard's **What's working** card shows the ranking, and
+`main.py results` prints it in the log.
+
+## When a post fails
+
+Failed posts are recorded per platform with the API's own error message
+(`state.post_errors`), cleared automatically on the next success, and surfaced
+in **Needs attention** with a one-click **Retry**. Nothing disappears into a log
+file.
+
+## Retention & daily caps
+
+- `post.<platform>.max_per_day` (default 3): the **default posts/day for each
+  account** on that platform. An individual account can override it in the
+  dashboard. 0 = no per-account limit.
+- `post.max_per_day` (default 8): at most this many successful posts per day
+  **across all accounts combined** — set 5–10 to taste; extras are held for tomorrow.
+- **Release pacing** (default on): `post.spacing_minutes` (20) waits at least that
+  long after the last post before releasing more, and `post.max_per_run` (3) caps
+  how many clips one automatic run may publish. A backlog then trickles out over
+  the next runs instead of dropping at once. Both are editable in the dashboard
+  Pipeline settings; the manual **Post approved now** button bypasses pacing.
+- `storage.keep_hours` (default 24): finished videos stay previewable for a day
+  after their last post, then their files are auto-deleted (state + metrics
+  history are kept; rows show *expired*).
+
+```bash
+python main.py serve --port 9000 --host 0.0.0.0   # expose to your network (auth is NOT included — keep it on localhost on shared machines)
+```
+
+## See what would happen first (`plan`)
+
+Before leaving it running for weeks — or after changing pages and sources — ask
+for the preview instead of guessing:
+
+```bash
+python main.py plan
+```
+
+```
+[queue] 2 clip(s) waiting — hold-for-approve is ON, only ✅ clips post
+  (1 more rendered clip(s) are waiting for ✅ in the dashboard)
+  Blockbuster teaser        [promo · movie · Streamex] -> tiktok/Trailers
+  The fax machine scene     [clip · sitcom · Corner Office] -> tiktok: the page that
+                            accepts it is not ready (credentials missing or switched off)
+
+[would post] 0 clip(s) on the next automatic run · last post under an hour ago
+  · release pacing: last post under an hour ago — an automatic run would wait 20 min
+  ("Post now" in the dashboard ignores pacing)
+
+[sources] 3 configured
+  due now   https://streamex.test/film1   [promo · movie · Streamex] (every 6h) -> tiktok/Trailers
+  due now   https://streamex.test/series  [episode · sitcom · Corner Office] (pick random, every 24h)
+                                          -> tiktok/Sitcom clips (not ready)
+
+[idle] these would never post with today's config:
+  ⚠ tiktok/Recaps: types recap — no source produces that
+```
+
+It answers the three questions that actually matter before an unattended run:
+which queued clip goes to which page (and *why* one goes nowhere — no page
+accepts it, the page is missing credentials, or it is at its daily cap), whether
+caps/pacing/approval will hold anything back, and which sources are due to be
+polled. It is strictly read-only: no downloads, no renders, no token refreshes,
+no posts, and `state.json` is untouched (there is a test asserting exactly that).
+
+The same preview is in the dashboard: **Preview next run** in the Pipeline card
+opens the identical text in place, without leaving the page.
+
+## Check yourself before going live
+
+`python main.py doctor` also validates your `config.json` knobs — post cap,
+retention window, color-grade name, music path, whitelist and enabled
+posters — and flags anything that would silently stall a run.
+
+```bash
+python main.py doctor
+```
+
+Verifies ffmpeg/yt-dlp/faster-whisper, then live-validates each poster token
+(TikTok, YouTube, Instagram, Facebook) against its API. Run it after adding any
+new secret. Only missing pieces are shown — nothing crashes on partial setup.
+
+For the YouTube poster also: `pip install -r requirements-posters.txt`.
+
+## Running it yourself, 24/7 (nothing here needs an AI agent)
+
+ClipForge is a plain Python program: once it is set up, nothing depends on this
+chat. Pick whichever runner matches your setup.
+
+**0. Two commands that make it permanent** (recommended):
+
+```bash
+python main.py serve --detach            # start it in the background, close the terminal
+python main.py service install --every 6  # start at login + restart if it dies
+python main.py service status             # is it installed? is it running?
+python main.py service uninstall          # remove it again
+```
+
+`--detach` re-launches the same command in its own session, writes
+`data/serve.pid`, logs to `data/serve.log`, and fails loudly (instead of
+silently) if the port is taken. `service install` writes a **per-user** login
+service — a systemd unit on Linux (`~/.config/systemd/user/clipforge.service`,
+logs via `journalctl --user -u clipforge -f`), a launchd agent on macOS, a Task
+Scheduler entry on Windows. No root, no background daemon to babysit, and
+`uninstall` removes it completely.
+
+Once installed, nothing about *your session* matters: the dashboard and its
+auto-pilot are owned by the system's user service manager, not by the terminal
+or agent that started them, so closing the terminal, the editor or any AI
+session changes nothing. On Linux `install` also runs
+`loginctl enable-linger <you>`, so the service comes up at **boot, before
+anyone logs in** — `service status` states this explicitly:
+
+```
+installed: /home/you/.config/systemd/user/clipforge.service
+running: active
+starts at login: yes
+starts at boot without a login: yes
+survives closing the terminal or agent: yes — systemd owns it, not your shell
+```
+
+If you move the project folder, run `service install` again (the unit records
+the absolute interpreter path). `service install` without `--every` keeps the
+auto-pilot interval from `config.json`, so a schedule armed in the browser is
+still armed after a reboot.
+
+**1. The dashboard with built-in auto-pilot** (simplest — keep the machine awake):
+
+```bash
+.venv/bin/python main.py serve --every 6     # dashboard + a run every 6 hours
+.venv/bin/python main.py tray --every 6      # same, with a tray icon
+```
+
+Auto-pilot settings are also in the Scheduler card and persist in
+`config.json → schedule.every_h`, so turning it on in the browser survives a
+restart. Run plain, it is a normal process: closing the terminal stops it
+(use `--detach` or option 0/2 above to keep it alive).
+
+**2. Leave it running after you log out (Linux, systemd):**
+
+```ini
+# ~/.config/systemd/user/clipforge.service
+[Unit]
+Description=ClipForge dashboard + autopilot
+[Service]
+WorkingDirectory=/path/to/clipforge
+ExecStart=/path/to/clipforge/.venv/bin/python main.py serve
+Restart=always
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now clipforge
+```
+
+On Windows use Task Scheduler (trigger: *At log on*, action: the `.venv\Scripts\python.exe`
+with argument `main.py serve`), on macOS a `launchd` agent does the same. Add
+`--every 6` to any of them if you do not want to touch the dashboard.
+
+**3. No always-on machine at all — free GitHub Actions** (best for genuinely
+unattended use): the bundled `.github/workflows/clipforge.yml` runs every 6 hours,
+caches `data/state.json` between runs, uses a concurrency group so two runs can
+never post at once, and needs no server. Set the credentials as repository
+secrets (see the curl-free table above) and enable Actions.
+
+**4. Plain cron** (any Linux/macOS box):
+
+```
+0 */6 * * *  cd /path/to/clipforge && ./.venv/bin/python main.py once >> log.txt 2>&1
+```
+
+Whichever you choose: `python main.py doctor` is the first thing to run after any
+credential change, and the dashboard's **Needs attention** card is where failures
+surface.
+
+### Reaching the dashboard from your phone — free, no server
+
+The dashboard is already a web app: it is the same page whether you open it on
+this machine or from another device. What it is not is *exposed*, because the
+machine sits behind NAT and port-forwarding would put an unauthenticated page on
+the public internet. The free answer is a private network between your own
+devices:
+
+1. Install [Tailscale](https://tailscale.com) (free for personal use) on this
+   machine and on the phone, and sign both into the same account.
+2. Start the dashboard on the tailnet address instead of localhost:
+
+```bash
+python main.py serve --host tailscale            # binds to 100.x.y.z, your tailnet only
+python main.py service install --host tailscale --every 6   # same, at every login
+```
+
+   `--host tailscale` looks the address up for you (`tailscale ip -4`, or a
+   `100.64.0.0/10` interface) and refuses with instructions if it is not there.
+3. On the phone, open `http://100.x.y.z:8787`. Only devices signed into your own
+   tailnet can reach it — that private network *is* the login, since the
+   dashboard itself has no password. Do not use `--host 0.0.0.0` on a network
+   you do not control.
+
+Cost: zero. Trade-off: the machine must be awake — a phone cannot summon a PC
+that is switched off. If it is off for days, the free GitHub Actions workflow
+(option 3) is the stand-in runner; **do not run both at once**, or the same clip
+can be published twice from two different copies of `data/state.json`.
+
+## Known managed scope
+
+- Instagram posting requires a public URL; TikTok/YouTube/Facebook work fully
+  off local files.
+- A **channel URL** (`youtube.com/@someone`) is resolved to its *Videos* tab —
+yt-dlp actually answers a channel with three tab playlists, and treating those
+as clips produced items named “someone - Videos” that could never download. Point
+at a single video, a playlist, a channel or a series URL; `check-source` before
+you commit to it.
+- State lives in `data/state.json` — safe to re-run, never double-posts.
+- Results/metrics polling reads **each account that published**, using that
+  account's own token. Instagram/Facebook still have no free metrics endpoint,
+  so those platforms keep their posts but never get view counts.

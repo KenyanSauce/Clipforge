@@ -1,0 +1,68 @@
+name: clipforge
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clipforge
+  cancel-in-progress: true
+
+env:
+  # Sources
+  PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+  PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+  # TikTok
+  TIKTOK_CLIENT_KEY: ${{ secrets.TIKTOK_CLIENT_KEY }}
+  TIKTOK_CLIENT_SECRET: ${{ secrets.TIKTOK_CLIENT_SECRET }}
+  TIKTOK_ACCESS_TOKEN: ${{ secrets.TIKTOK_ACCESS_TOKEN }}
+  # YouTube
+  GOOGLE_CLIENT_SECRETS_FILE: secrets/client_secret.json
+  YOUTUBE_TOKEN_DATA: ${{ secrets.YOUTUBE_TOKEN_DATA }}
+  # Meta (Instagram / Facebook)
+  IG_PAGE_ID: ${{ secrets.IG_PAGE_ID }}
+  IG_PAGE_TOKEN: ${{ secrets.IG_PAGE_TOKEN }}
+  IG_PUBLIC_VIDEOS_BASE_URL: ${{ secrets.IG_PUBLIC_VIDEOS_BASE_URL }}
+  FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+  FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest   # free for public repos; 2000 min/month for private
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: awalsh128/cache-apt-pkgs-action@latest
+        with:
+          packages: ffmpeg
+          version: 1.0
+      - run: pip install -r requirements.txt
+      - name: Decode YouTube client secrets
+        if: env.YOUTUBE_CLIENT_SECRETS_DATA != ''
+        run: mkdir -p secrets && echo "$YOUTUBE_CLIENT_SECRETS_DATA" | base64 -d > secrets/client_secret.json
+        env:
+          YOUTUBE_CLIENT_SECRETS_DATA: ${{ secrets.YOUTUBE_CLIENT_SECRETS_DATA }}
+      - name: Restore YouTube auth token
+        if: env.YOUTUBE_TOKEN_DATA != ''
+        run: echo "$YOUTUBE_TOKEN_DATA" > secrets/token_youtube.json
+      # state.json records what was already posted. Without this cache every
+      # scheduled run starts empty and re-posts the same clips.
+      - name: Restore post history
+        uses: actions/cache@v4
+        with:
+          path: data/state.json
+          key: clipforge-state-${{ github.run_id }}
+          restore-keys: |
+            clipforge-state-
+      - name: Run one batch
+        run: python main.py once
+      - name: Cleanup workspace (avoid accumulating artifacts)
+        if: always()
+        run: rm -rf data/raw data/out

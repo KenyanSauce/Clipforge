@@ -1,0 +1,906 @@
+#!/usr/bin/env python3
+"""ClipForge CLI — fetch → edit → post. All free tools, no payments anywhere.
+
+  python main.py once [--limit N] [--no-post]   fetch, edit, post one batch
+  python main.py youtube-auth                   one-time YouTube OAuth setup
+"""
+import argparse as ap
+import calendar
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from clipforge.config import load_config, ensure_dirs
+from clipforge.state import State
+from clipforge import (accounts, alerts, housekeeping, learn, quality, tokens,
+                       fetch as F, edit as E, subtitles as S)
+from clipforge.caption import caption_for
+from clipforge.posters import POSTERS
+
+
+def _hook_history(st: State) -> tuple[list[str], str | None]:
+    """(recently used hook lines, last voice) so new clips vary."""
+    mem = st.d.get("_hooks_recent") or {}
+    return [t for t in (mem.get("texts") or []) if t], (mem.get("voice") or None)
+
+
+def _remember_hooks(st: State, texts: list[str], voice: str | None = None) -> None:
+    """Record the hook lines/voice just used; keep the last 30 for variety."""
+    texts = [t for t in texts if t]
+    if not texts:
+        return
+    used, old_voice = _hook_history(st)
+    used.extend(texts)
+    st.set_meta("_hooks_recent", texts=used[-30:], voice=voice or old_voice or "")
+
+
+def cmd_pull(cfg: dict, url: str, max_clips: int | None = None, genre: str = "auto",
+             series: str = "", source_name: str = "") -> int:
+    """Dashboard 'paste a URL': download that video now, cut highlights from it
+    and queue everything for posting — no whitelist needed. Manual sourcing."""
+    ensure_dirs(cfg)
+    url = (url or "").strip()
+    if not url.startswith("http"):
+        print("pull: not a URL — paste a video link")
+        return 1
+    import yt_dlp
+    # download into the configured raw dir with a per-video name: a fixed
+    # "output/_source.mp4" collides on a second pull and lands outside data_dir
+    raw_dir = Path(cfg["_paths"]["raw"])
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    opts = {"quiet": True, "no_warnings": True,
+            "format": "bv*[height<=720]+ba/b[height<=720]/mp4",
+            "merge_output_format": "mp4",
+            "outtmpl": str(raw_dir / "_pull_%(id)s.%(ext)s"),
+            "noplaylist": True}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+        src = ydl.prepare_filename(info)
+    except Exception as e:
+        print(f"[pull] download failed: {e}")
+        return 1
+    if not Path(src).exists():
+        print(f"[pull] download finished but file missing: {src}")
+        return 1
+    hcfg = cfg.get("long_video_highlights", {"enabled": True, "max_per_video": 2, "min_score": 0})
+    sid = str(info.get("id") or "paste").replace(":", "_")
+    title = info.get("title") or url
+    srcdir = Path(cfg["_paths"]["out"]) / sid
+    from clipforge.highlight import make_highlights
+    st = State(cfg["_paths"]["state"])
+    recent, _voice = _hook_history(st)
+    outs = make_highlights(src, out_dir=str(srcdir),
+                           max_clips=max(1, int(max_clips or hcfg.get("max_per_video", 2))),
+                           min_score=hcfg.get("min_score", 0),
+                           hook_cfg=cfg.get("hook"), genre=genre,
+                           source_title=title,
+                           music=cfg.get("edit", {}).get("music"),
+                           karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
+                           recent_hooks=recent, hook_weights=learn.hook_weights(st))
+    if not outs:
+        print("[pull] highlight extraction found nothing cuttable")
+        return 1
+    _remember_hooks(st, [r.get("hook") for r in outs], (outs[-1].get("voice") if outs else None))
+    for i, r in enumerate(outs, 1):
+        key = f"yt:{sid}#hl{time.strftime('%H%M%S')}{i:02d}"  # unique, never collides
+        st.mark_fetched(key, src)
+        st.d[key]["title"] = title
+        st.set_meta(key, source_url=url, score=r.get("score"), pasted=True,
+                    hook=r.get("hook"), hook_template=r.get("hook_template"),
+                    hook_voice=r.get("voice"), genre=genre,
+                    content_type="clip", series=series, source_name=source_name)
+        st.mark_edited(key, r["clip"])
+        thumb = E.make_thumb(r["clip"])
+        if thumb:
+            st.set_thumb(key, thumb)
+        print(f"[{ts()}] pulled {key} (score={r.get('score')}) -> {r['clip']}")
+    print(f"[{ts()}] pull done: {len(outs)} clip(s) queued — see the dashboard")
+    return 0
+
+
+def cmd_recut(cfg: dict, key: str, start: float, dur: float, grade: str = "",
+              zoom: bool = True) -> int:
+    """Manual edit (dashboard ✂): re-cut a queued clip from its still-on-disk
+    source with your own trim + effects, replacing its preview."""
+    ensure_dirs(cfg)
+    st = State(cfg["_paths"]["state"])
+    item = st.d.get(key)
+    if not item:
+        print(f"recut: unknown clip {key}")
+        return 1
+    src = item.get("path")
+    if not src or not Path(src).exists():
+        url = item.get("source_url")
+        if url:
+            print(f"[recut] source file gone — re-fetching from {url}")
+            dl = F.download_youtube_downloadable(cfg, {"type": "yt", "id": key.split("#", 1)[0],
+                                                       "url": url, "title": item.get("title", "")})
+            if not dl or not Path(dl).exists():
+                print("recut: source re-fetch failed")
+                return 1
+            src = dl
+        else:
+            print("recut: source file no longer on disk and no source_url — cannot recut")
+            return 1
+    from clipforge.highlight import cut_clip
+    ecfg = cfg.get("edit", {})
+    hook_text = None
+    h = cfg.get("hook") or {}
+    picked: dict = {}
+    if h.get("enabled"):
+        from clipforge import hook as H
+        genre = item.get("genre", "auto")
+        recent, _voice = _hook_history(st)
+        hook_text = H.make_hook(H.templates_for(h, genre), title=item.get("title") or key,
+                                recent=recent, genre=genre,
+                                weights=learn.hook_weights(st), record=picked)
+        _remember_hooks(st, [hook_text])
+    old = Path(item["edited"]) if item.get("edited") else None
+    out_name = old.name if old else f"{key.replace(':', '_').replace('#', '_')}_cut.mp4"
+    caption = item.get("title") or key
+    ok, err = cut_clip(src, start, dur, caption, str(Path(cfg["_paths"]["out"]) / out_name),
+                       hook_text=hook_text,
+                       retention=(h.get("retention_text") if h.get("enabled") else None),
+                       music=ecfg.get("music"),
+                       effects={"grade": grade, "zoom": bool(zoom and ecfg.get("punch_zoom", True))})
+    if not ok:
+        print(f"recut: ffmpeg failed: {err}")
+        return 1
+    out = str(Path(cfg["_paths"]["out"]) / out_name)
+    st.mark_edited(key, out)
+    st.set_meta(key, recut_at=time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                recut={"start": start, "dur": dur, "grade": grade, "zoom": bool(zoom)},
+                hook=hook_text or item.get("hook"),
+                hook_template=picked.get("template") or item.get("hook_template"))
+    thumb = E.make_thumb(out)
+    if thumb:
+        st.set_thumb(key, thumb)
+    print(f"[{ts()}] recut {key}: start={start}s dur={dur}s grade={grade or 'none'} -> {out}")
+    return 0
+
+
+def cmd_once(cfg: dict, limit: int, do_post: bool) -> int:
+    ensure_dirs(cfg)
+    st = State(cfg["_paths"]["state"])
+    max_edits = cfg["fetch"]["clips_per_run"]
+
+    # 1) gather candidates that are not in state yet
+    cands = (F.fetch_youtube_whitelist(cfg, limit * 2, state=st)
+             + F.fetch_stock(cfg, limit * 2))
+    cands = [c for c in cands if not st.seen(c["id"])]
+    if not cands:
+        print(f"[{ts()}] no new candidates; nothing to do")
+    edited: list[tuple[str, dict, str]] = []
+    hcfg = cfg.get("long_video_highlights", {"enabled": True, "max_per_video": 2, "min_score": 0})
+    for c in cands:
+        if len(edited) >= max_edits:
+            break
+        dl = F.download_youtube_downloadable(cfg, c) if c["type"] == "yt" else F.download_stock(cfg, c)
+        if not dl or not Path(dl).exists():
+            continue
+        dur = E.probe_duration(dl)
+        genre = c.get("genre", "auto")
+        ctype = c.get("content_type") or ("full" if c.get("full_episode") else "clip")
+        # everything that decides how a clip is treated and where it can post
+        meta = {"content_type": ctype, "genre": genre,
+                "series": c.get("series", "") or "",
+                "source_name": c.get("source_name", "") or ""}
+        # full movie / whole episode: post the upload as-is, with watermark
+        if ctype in ("full", "episode"):
+            st.d[c["id"]]["title"] = c.get("title", "")
+            st.mark_fetched(c["id"], dl)
+            st.set_meta(c["id"], source_url=c.get("url", ""), **meta)
+            full_cfg = {**cfg, "edit": {**cfg["edit"], "vertical": False, "punch_zoom": False}}
+            out = E.edit_video(full_cfg, dl, Path(dl).stem + "_full.mp4")
+            if out:
+                st.mark_edited(c["id"], out)
+                thumb = E.make_thumb(out)
+                if thumb:
+                    st.set_thumb(c["id"], thumb)
+                edited.append((c["id"], c, out))
+                print(f"[{ts()}] full episode queued {c['id']} -> {out}")
+            else:
+                print(f"[{ts()}] full episode edit failed for {c['id']}")
+            continue
+        # promo ("coming this Monday") and recap montages: built from the whole
+        # runtime, so they need a real film/episode rather than a short clip
+        if ctype in ("promo", "recap") and dur >= 30:
+            from clipforge import formats
+            srcdir = Path(cfg["_paths"]["out"]) / c["id"].replace(":", "_")
+            srcdir.mkdir(parents=True, exist_ok=True)
+            out = str(srcdir / ("promo.mp4" if ctype == "promo" else "recap.mp4"))
+            recent, last_voice = _hook_history(st)
+            hook_text, picked, voice = None, {}, None
+            hkc = cfg.get("hook") or {}
+            if hkc.get("enabled"):
+                from clipforge import hook as H
+                hook_text = H.make_hook(H.templates_for(hkc, genre), title=c.get("title", ""),
+                                        recent=recent, genre=genre,
+                                        weights=learn.hook_weights(st), record=picked)
+                voice = H.pick_voice(H.voices_for(hkc), last_voice)
+                _remember_hooks(st, [hook_text], voice)
+            cta = formats.promo_cta(cfg, key=c["id"]) if ctype == "promo" else ""
+            fn = formats.make_promo if ctype == "promo" else formats.make_recap
+            okf, err = fn(dl, out, title=c.get("title", ""), hook=hook_text or "",
+                          voice=voice, **(
+                              {"cta": cta} if ctype == "promo" else {}))
+            if not okf:
+                print(f"[{ts()}] {ctype} render failed for {c['id']}: {err}")
+                continue
+            st.d.setdefault(c["id"], {})
+            st.mark_fetched(c["id"], dl)
+            st.d[c["id"]]["title"] = c.get("title", "")
+            st.set_meta(c["id"], source_url=c.get("url", ""), **meta, hook=hook_text,
+                        hook_template=picked.get("template"), hook_voice=voice,
+                        promo_cta=cta or None)
+            st.mark_edited(c["id"], out)
+            thumb = E.make_thumb(out)
+            if thumb:
+                st.set_thumb(c["id"], thumb)
+            edited.append((c["id"], c, out))
+            print(f"[{ts()}] {ctype} queued {c['id']} ({ctype} from {dur:.0f}s source) -> {out}")
+            continue
+        too_long = dur > cfg["fetch"]["max_source_duration_seconds"]
+        if too_long and (not hcfg.get("enabled") or c["type"] != "yt"):
+            print(f"[{ts()}] {c['id']} too long for a short ({dur:.0f}s), highlights off -> skipped")
+            continue
+        if too_long:
+            from clipforge.highlight import make_highlights
+            srcdir = Path(cfg["_paths"]["out"]) / c["id"].replace(":", "_")
+            print(f"[{ts()}] {c['id']} is a long video ({dur:.0f}s) -> extracting top highlights")
+            recent, _voice = _hook_history(st)
+            outs = make_highlights(
+                dl, out_dir=str(srcdir),
+                max_clips=hcfg.get("max_per_video", 2), min_score=hcfg.get("min_score", 0),
+                hook_cfg=cfg.get("hook"), source_title=c.get("title", ""), genre=genre,
+                music=cfg.get("edit", {}).get("music"),
+                karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
+                recent_hooks=recent, hook_weights=learn.hook_weights(st))
+            _remember_hooks(st, [r.get("hook") for r in outs],
+                            (outs[-1].get("voice") if outs else None))
+            st.mark_fetched(c["id"], dl)  # remember source as processed
+            st.set_meta(c["id"], source_url=c.get("url", ""))
+            st.d[c["id"]]["title"] = c.get("title", "")
+            for i, r in enumerate(outs, 1):
+                key = f"{c['id']}#hl{i:02d}"
+                st.mark_fetched(key, dl)
+                st.d[key]["title"] = c.get("title", "")
+                st.set_meta(key, source_url=c.get("url", ""), score=r.get("score"),
+                            hook=r.get("hook"), hook_template=r.get("hook_template"),
+                            hook_voice=r.get("voice"), **meta)
+                st.mark_edited(key, r["clip"])
+                thumb = E.make_thumb(r["clip"])
+                if thumb:
+                    st.set_thumb(key, thumb)
+                edited.append((key, c, r["clip"]))
+                print(f"[{ts()}] queued highlight {key} (score={r['score']}) -> {r['clip']}")
+            continue
+        if dur and dur < cfg["fetch"]["min_source_duration_seconds"]:
+            print(f"[{ts()}] {c['id']} too short ({dur:.0f}s) -> skipped")
+            continue
+        st.d[c["id"]]["title"] = c.get("title", "")
+        st.mark_fetched(c["id"], dl)
+        st.set_meta(c["id"], source_url=c.get("url", ""), **meta)
+        srt = S.transcribe_to_srt(dl) if cfg["edit"]["subtitles"]["enabled"] else None
+        hook_text, vo_path = None, None
+        picked: dict = {}
+        hook_voice = None
+        hkc = cfg.get("hook", {})
+        if hkc.get("enabled"):
+            from clipforge import hook as H
+            recent, last_voice = _hook_history(st)
+            hook_text = H.make_hook(H.templates_for(hkc, genre), title=c.get("title", ""),
+                                    recent=recent, genre=genre,
+                                    weights=learn.hook_weights(st), record=picked)
+            voice = H.pick_voice(H.voices_for(hkc), last_voice)
+            hook_voice = voice
+            vo_file = Path(dl).with_suffix(".hookvo.mp3")
+            vo_path = H.synth(hook_text, str(vo_file), voice)
+            if not vo_path:
+                vo_file.unlink(missing_ok=True)
+            _remember_hooks(st, [hook_text], voice)
+        out_name = Path(dl).stem + "_edited.mp4"
+        out = E.edit_video(cfg, dl, out_name, srt=srt, hook_text=hook_text,
+                           vo_path=vo_path, retention=hkc.get("retention_text"))
+        try:
+            Path(dl).with_suffix(".hookvo.mp3").unlink(missing_ok=True)
+        except OSError:
+            pass
+        if out:
+            st.mark_edited(c["id"], out)
+            if hook_text:
+                st.set_meta(c["id"], hook=hook_text,
+                            hook_template=picked.get("template"), hook_voice=hook_voice)
+            thumb = E.make_thumb(out)
+            if thumb:
+                st.set_thumb(c["id"], thumb)
+            edited.append((c["id"], c, out))
+            print(f"[{ts()}] edited {c['id']} -> {out}")
+
+    # 2) post everything with an edit still pending for enabled platforms
+    targets = [p for p, pc in cfg["post"].items() if isinstance(pc, dict) and pc.get("enabled")]
+    pending = st.pending_posts(targets)
+    if not do_post:
+        print(f"[{ts()}] edit pass done; posting disabled (--no-post). Run without --no-post to publish.")
+        _post_results(cfg, st, targets)  # still refresh metrics on every run
+        return 0
+    _post_pending(cfg, st, targets)
+    _post_results(cfg, st, targets)
+
+    # 3) retention sweep: fully-posted videos stay previewable for
+    #    storage.keep_hours, then their files are deleted (state+metrics keep)
+    from clipforge.state import sweep_retention
+    removed = sweep_retention(cfg, st, targets)
+    if removed:
+        print(f"[{ts()}] retention sweep: removed {removed} file(s) past the preview window")
+    # 4) month-scale housekeeping: dead source downloads + bulky dead fields
+    hk = housekeeping.run(cfg, st, targets)
+    if hk["raw_removed"] or hk["compacted"]:
+        print(f"[{ts()}] housekeeping: {hk['raw_removed']} raw file(s) removed "
+              f"({hk['mb_freed']} MB), {hk['compacted']} state field(s) compacted")
+    return 0
+
+
+def _last_post_epoch(st: State) -> float | None:
+    """Epoch seconds of the newest successful post stamp (stored as UTC)."""
+    stamps = []
+    for v in st.d.values():
+        for s in (v.get("posted_at") or {}).values():
+            try:
+                stamps.append(calendar.timegm(time.strptime(str(s), "%Y-%m-%dT%H:%M:%SZ")))
+            except (ValueError, TypeError):
+                continue
+    return max(stamps) if stamps else None
+
+
+def _post_pending(cfg: dict, st: State, targets: list[str], pacing: bool = True) -> None:
+    """One posting pass, guarded by a cross-process lock.
+
+    Automatic runs (scheduled `once`, CI) respect release pacing so they do not
+    dump every pending clip at once; manual "Post approved now" skips pacing.
+    """
+    from clipforge.locking import posting_lock
+    lock = posting_lock(cfg)
+    if not lock.acquire():
+        print(f"[{ts()}] another posting run is active — skipping this pass")
+        return
+    try:
+        _post_batch(cfg, st, targets, pacing=pacing)
+    finally:
+        lock.release()
+
+
+def _posted_today_by_account(st: State) -> dict[str, dict[str, int]]:
+    """{platform: {account_id: posts today}}, from what actually published."""
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    out: dict[str, dict[str, int]] = {}
+    for v in st.d.values():
+        who = v.get("posted_account") or {}
+        for plat, stamp in (v.get("posted_at") or {}).items():
+            if not str(stamp).startswith(today):
+                continue
+            aid = who.get(plat) or accounts.DEFAULT_ID
+            per = out.setdefault(plat, {})
+            per[aid] = per.get(aid, 0) + 1
+    return out
+
+
+def _posted_today(st: State) -> dict[str, int]:
+    """Successful posts per platform since 00:00 UTC (stamps are UTC)."""
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    out: dict[str, int] = {}
+    for v in st.d.values():
+        for plat, stamp in (v.get("posted_at") or {}).items():
+            if str(stamp).startswith(today):
+                out[plat] = out.get(plat, 0) + 1
+    return out
+
+
+def _credit(cfg: dict, item: dict) -> str:
+    """Attribution line for licensed footage (caption.credit, e.g. 'via {source}')."""
+    src = str(item.get("source_name") or "").strip()
+    tpl = str(((cfg.get("caption") or {}).get("credit") or "")).strip()
+    if not src or not tpl:
+        return ""
+    return tpl.replace("{source}", src)[:80]
+
+
+def _default_account_cap(post_cfg: dict, platform: str) -> int:
+    """Default posts/day for each account of a platform (0 = uncapped).
+
+    An individual account can override this with its own max_per_day in the
+    dashboard; this is only the fallback.
+    """
+    pc = post_cfg.get(platform)
+    if not isinstance(pc, dict):
+        return 0
+    try:
+        return max(0, int(pc.get("max_per_day", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True) -> None:
+    """Post pending items (approve-gated when post.approve is on), remembering
+    the platform link/ID of every success so metrics can track results later."""
+    hold = bool(cfg["post"].get("approve"))
+    pending = st.pending_posts(targets, require_approved=hold)
+    post_cfg = cfg["post"]
+    # release pacing: one slot per spacing window, plus a per-run ceiling
+    if pacing:
+        spacing = float(post_cfg.get("spacing_minutes", 0) or 0)
+        last = _last_post_epoch(st)
+        if spacing > 0 and last is not None:
+            wait = spacing * 60 - (time.time() - last)
+            if wait > 0:
+                print(f"[{ts()}] release pacing: next slot in {int(wait // 60) + 1} min — "
+                      f"holding {len(pending)} clip(s)")
+                return
+        max_run = int(post_cfg.get("max_per_run", 0) or 0)
+        if max_run > 0 and len(pending) > max_run:
+            print(f"[{ts()}] release pacing: posting {max_run} of {len(pending)} clip(s) this run")
+            pending = pending[:max_run]
+    # daily safety cap across all accounts: your 5–10 posts/day target
+    # (post.max_per_day). Per-account caps come from post.<platform>.max_per_day.
+    done_by_platform = _posted_today(st)
+    done_today = sum(done_by_platform.values())
+    max_day = int(post_cfg.get("max_per_day", 8) or 0)
+    if max_day > 0:
+        budget = max(0, max_day - done_today)
+        if len(pending) > budget:
+            print(f"[{ts()}] daily cap {done_today}/{max_day} reached — holding "
+                  f"{len(pending) - budget} clip(s) for tomorrow")
+            pending = pending[:budget]
+    # per-account limits: each platform can have several accounts, and a clip
+    # only ever goes to ONE of them (state.posted[platform] is a single flag),
+    # so accounts publish different clips instead of duplicating the same one.
+    default_caps = {p: _default_account_cap(post_cfg, p) for p in targets}
+    acct_rows = {p: accounts.accounts(p) for p in targets}
+    usable = {p: accounts.usable(p, acct_rows[p]) for p in targets}
+    used = _posted_today_by_account(st)
+    # quality gate: hashes of what already went public, so a re-render of an old
+    # upload is caught as a duplicate before it is posted a second time
+    gate_on = bool(quality.settings(cfg).get("enabled", True))
+    published = {k: (v.get("gate") or {}).get("hash") for k, v in st.d.items()
+                 if not k.startswith("_") and any((v.get("posted") or {}).values())
+                 and (v.get("gate") or {}).get("hash")}
+    gated: dict[str, tuple[bool, list[str]]] = {}
+    held_by_quota: dict[str, int] = {}
+    no_account: dict[str, int] = {}
+    unrouted: dict[str, int] = {}
+    for key, item in pending:
+        if gate_on and key not in gated:
+            cached = item.get("gate") or {}
+            # the cached verdict is only valid while the file AND the set of
+            # already-published clips are unchanged (a new upload can make this
+            # clip a duplicate, so the check has to run again)
+            fresh = (cached.get("stamp") == quality.stamp(item["edited"])
+                     and cached.get("published") == len(published))
+            verdict = cached if fresh else None
+            if verdict is None:
+                verdict = quality.check(item["edited"], item.get("title", ""),
+                                        cfg, published, key)
+                verdict["published"] = len(published)
+                st.set_meta(key, gate=verdict)
+                item = st.d[key]
+            gated[key] = (bool(verdict.get("ok")) or bool(item.get("gate_override")),
+                          list(verdict.get("reasons") or []))
+        gate_ok, reasons = gated.get(key, (True, []))
+        if not gate_ok:
+            print(f"[{ts()}] quality gate blocked {key}: {', '.join(reasons) or 'failed checks'}"
+                  f" — use “Post anyway” in the dashboard to publish it regardless")
+            continue
+        base = (item.get("title") or Path(item["edited"]).stem[:-7].replace("_", " ")).strip()
+        for platform in targets:
+            if st.d[key].get("posted", {}).get(platform):
+                continue
+            acct = accounts.choose(usable[platform], used.get(platform, {}),
+                                   key, default_caps[platform], clip=item)
+            if acct is None:
+                if not usable[platform]:
+                    bucket = no_account
+                elif not any(accounts.accepts(a, item) for a in usable[platform]):
+                    bucket = unrouted  # every account's filters exclude this clip
+                else:
+                    bucket = held_by_quota
+                bucket[platform] = bucket.get(platform, 0) + 1
+                continue
+            # keep a 24h access token alive instead of discovering it is dead
+            # through a 401 halfway through the queue
+            fresh, msg = tokens.ensure(platform, acct["id"])
+            if msg != "fresh":
+                tag = "token refreshed" if fresh else "token refresh failed"
+                print(f"[{ts()}] {platform} {tag} for {acct.get('label') or acct['id']}: {msg}")
+            # every network gets its own length/tags/CTA instead of one shared line
+            caption = caption_for(platform, base, cfg, key=key, credit=_credit(cfg, item))
+            try:
+                res = POSTERS[platform].post(item["edited"], caption,
+                                             accounts.resolved(platform, acct))
+            except Exception as e:
+                res = f"fail({e})"
+            ok = res.startswith("ok(")
+            url = res[3:-1] if ok else ""
+            print(f"[{ts()}] {platform} [{acct.get('label') or acct['id']}] {key}: {res}")
+            st.set_posted(key, platform, ok, url, account=acct["id"] if ok else None,
+                          error="" if ok else res)
+            if not ok:  # a silent failure is the only failure that really hurts
+                alerts.notify(cfg, st, f"post:{platform}",
+                              f"ClipForge: {platform} post failed",
+                              f"{key} via {acct.get('label') or acct['id']}:\n{res[:400]}")
+            if ok:
+                per = used.setdefault(platform, {})
+                per[acct["id"]] = per.get(acct["id"], 0) + 1
+                h = (st.d[key].get("gate") or {}).get("hash")
+                if h:  # later clips in this same pass compare against it
+                    published[key] = h
+    for platform, n in held_by_quota.items():
+        caps = ", ".join(f"{(a.get('label') or a['id'])} "
+                         f"{used.get(platform, {}).get(a['id'], 0)}/{accounts.quota(a, default_caps[platform])}"
+                         for a in acct_rows[platform] if a.get("enabled", True)) or "—"
+        print(f"[{ts()}] {platform} daily limits reached ({caps}) — holding {n} clip(s) until tomorrow")
+    for platform, n in no_account.items():
+        print(f"[{ts()}] {platform} has no ready account (missing credentials) — "
+              f"holding {n} clip(s)")
+    for platform, n in unrouted.items():
+        kinds = sorted({str(v.get("content_type") or "clip") for _, v in pending})
+        print(f"[{ts()}] {platform}: no account accepts these clips ({', '.join(kinds)}) — "
+              f"widen an account's filters in the dashboard; holding {n} clip(s)")
+    left = len(st.pending_posts(targets))
+    if left:
+        if hold:
+            print(f"[{ts()}] hold-for-approve: {left} clip(s) still queued for your ✓ in the dashboard")
+        elif pacing:
+            print(f"[{ts()}] {left} clip(s) held for the next release slot")
+
+
+def _post_results(cfg: dict, st: State, targets: list[str]) -> list[dict]:
+    """Best-effort metrics refresh after every run (never blocks posting)."""
+    try:
+        if any((v.get("links") or {}) for v in st.d.values()):
+            from clipforge import metrics as M
+            return M.collect(cfg, st)
+    except Exception as e:
+        print(f"[{ts()}] results collection skipped: {e}")
+    return []
+
+
+def cmd_post(cfg: dict) -> int:
+    """Post now: everything pending (approved-only when hold-for-approve is on)."""
+    ensure_dirs(cfg)
+    st = State(cfg["_paths"]["state"])
+    targets = [p for p, pc in cfg["post"].items() if isinstance(pc, dict) and pc.get("enabled")]
+    _post_pending(cfg, st, targets, pacing=False)  # explicit user action: no pacing delay
+    _post_results(cfg, st, targets)
+    return 0
+
+
+def cmd_results(cfg: dict) -> int:
+    """Collect engagement metrics for everything posted so far, print winners."""
+    ensure_dirs(cfg)
+    st = State(cfg["_paths"]["state"])
+    from clipforge import metrics as M
+    rows = M.collect(cfg, st)  # always runs, even with nothing posted yet
+    if rows:
+        st.set_meta("_highlights_winners", at=ts(), top=[r["key"] for r in rows[:5]])
+        print(f"winners: " + " | ".join(f"{r['key']} ({r['views']} views)" for r in rows[:5]))
+    # close the loop: show which hooks are actually earning views
+    ins = learn.summary(st)
+    learned = [h for h in ins["hooks"] if h["measured"]]
+    if learned:
+        print("hook learnings (future clips favour these):")
+        for h in learned:
+            print(f"  {h['per_day']:>10,.1f} views/day  {h['measured']}/{h['posts']} posts  “{h['sample']}”")
+        if not ins["learning"]:
+            print("  (needs at least two hooks with data before picks are re-weighted)")
+    return 0
+
+
+def cmd_reclip(cfg: dict, key: str) -> int:
+    """Winners loop: re-clip the winning clip's source video (more highlights)."""
+    ensure_dirs(cfg)
+    st = State(cfg["_paths"]["state"])
+    base = key.split("#", 1)[0]
+    item = st.d.get(base) or st.d.get(key) or {}
+    url = item.get("source_url")
+    if not url:
+        print(f"no source_url recorded for {base} — cannot re-clip")
+        return 1
+    print(f"[{ts()}] winners loop: re-fetching {url}")
+    # keep the winning clip's own genre so a re-clip of a news or celebrity
+    # video gets that pack's hooks, not whichever source happens to be first
+    genre = item.get("genre") or ""
+    if not genre:
+        for raw in (cfg.get("sources", {}).get("whitelist") or []):
+            entry = raw if isinstance(raw, dict) else {"url": raw}
+            if (entry.get("url") or "") == url:
+                genre = entry.get("genre") or "auto"
+                break
+    genre = genre or "auto"
+    c = {"type": "yt", "id": base, "url": url, "title": item.get("title", "clip"),
+         "genre": genre}
+    dl = F.download_youtube_downloadable(cfg, c)
+    if not dl or not Path(dl).exists():
+        print("download failed")
+        return 1
+    hcfg = cfg.get("long_video_highlights", {"enabled": True, "max_per_video": 2, "min_score": 0})
+    srcdir = Path(cfg["_paths"]["out"]) / base.replace(":", "_")
+    recent, _voice = _hook_history(st)
+    outs = __import__("clipforge.highlight", fromlist=["make_highlights"]).make_highlights(
+        dl, out_dir=str(srcdir),
+        max_clips=hcfg.get("max_per_video", 2) + 1,
+        min_score=hcfg.get("min_score", 0),
+        hook_cfg=cfg.get("hook"), source_title=item.get("title", ""), genre=genre,
+        music=cfg.get("edit", {}).get("music"),
+        karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
+        recent_hooks=recent, hook_weights=learn.hook_weights(st))
+    _remember_hooks(st, [r.get("hook") for r in outs], (outs[-1].get("voice") if outs else None))
+    for i, r in enumerate(outs, 1):
+        k2 = f"{base}#hl{time.strftime('%H%M%S')}{i:02d}"  # unique, never collides
+        st.d.setdefault(k2, {})
+        st.set_meta(k2, source_url=url, title=item.get("title", ""), score=r.get("score"),
+                    reclip=True, hook=r.get("hook"), hook_template=r.get("hook_template"),
+                    hook_voice=r.get("voice"))
+        st.mark_fetched(k2, dl)
+        st.mark_edited(k2, r["clip"])
+        thumb = E.make_thumb(r["clip"])
+        if thumb:
+            st.set_thumb(k2, thumb)
+        print(f"[{ts()}] reclip queued {k2} (score={r['score']}) -> {r['clip']}")
+    return 0
+
+
+def cmd_youtube_auth(token_file: str | None = None) -> int:
+    from clipforge.posters.youtube import _service
+    _service(token_file)
+    print("YouTube OAuth ready — token saved to",
+          token_file or os.environ.get("YOUTUBE_TOKEN_FILE", "secrets/token_youtube.json"))
+    return 0
+
+
+def ts() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+
+def _cgnat_from_ip_output(text: str) -> str | None:
+    """Find a 100.64.0.0/10 address — the range Tailscale hands out."""
+    for line in text.splitlines():
+        m = re.search(r"\binet\s+(100\.(\d{1,3})\.\d{1,3}\.\d{1,3})/", line)
+        if m and 64 <= int(m.group(2)) <= 127:
+            return m.group(1)
+    return None
+
+
+def _tailscale_ip() -> str | None:
+    """This machine's Tailscale address, if it has one.
+
+    Binding the dashboard to that address lets your phone reach it from
+    anywhere for free: no port opening, no rented server, and only devices
+    signed into your own tailnet can connect.
+    """
+    exe = shutil.which("tailscale")
+    if exe:
+        try:
+            r = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True, timeout=10)
+            first = (r.stdout or "").strip().splitlines()
+            if first and first[0].strip():
+                return first[0].strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    try:
+        r = subprocess.run(["ip", "-4", "-o", "addr", "show"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return _cgnat_from_ip_output(r.stdout or "")
+
+
+def _resolve_host(host: str) -> str | None:
+    """Expand `--host tailscale` to the tailnet address, explaining a miss."""
+    if host not in ("tailscale", "ts"):
+        return host
+    ip = _tailscale_ip()
+    if ip:
+        print(f"Binding to the Tailscale address {ip} — reachable from your own devices only.")
+        return ip
+    print("No Tailscale address found.")
+    print("Install Tailscale (free for personal use) on this machine and your phone, sign both in,")
+    print("then run this again — or pass --host 0.0.0.0 for your local network only.")
+    return None
+
+
+def _detach_self(cfg: dict) -> int:
+    """Start this same command in the background, then return.
+
+    A dashboard started from a terminal dies with the terminal. This re-launches
+    the identical command in its own session, detached from the shell, and
+    leaves a pid file so you can stop it later. No agent, no service needed.
+    """
+    argv = [sys.argv[0]] + [a for a in sys.argv[1:] if a != "--detach"]
+    data = Path(cfg["_paths"]["data"])
+    data.mkdir(parents=True, exist_ok=True)
+    log = data / "serve.log"
+    with open(log, "ab") as fh:
+        proc = subprocess.Popen([sys.executable, *argv], stdout=fh, stderr=fh,
+                                stdin=subprocess.DEVNULL, start_new_session=True,
+                                cwd=os.getcwd())
+    for _ in range(20):  # a port clash must not look like a success
+        if proc.poll() is not None:
+            print("ClipForge could not start in the background:")
+            try:
+                tail = [ln for ln in log.read_text().splitlines() if ln.strip()][-6:]
+            except OSError:
+                tail = []
+            print("  " + "\n  ".join(tail) if tail else f"  (nothing in {log} yet)")
+            return 1
+        time.sleep(0.1)
+    (data / "serve.pid").write_text(str(proc.pid))
+    print(f"ClipForge is running in the background (pid {proc.pid}).")
+    print("You can close this terminal — it keeps running.")
+    print(f"Log: {log}")
+    print(f"Stop it with: kill {proc.pid}")
+    return 0
+
+
+def main() -> int:
+    p = ap.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("results", help="collect engagement metrics for posted clips, show winners")
+    sub.add_parser("post", help="post pending clips now (approve-gated if post.approve is on)")
+    rp = sub.add_parser("reclip", help="winners loop: cut more highlights from a winning clip's source")
+    rp.add_argument("key", help="state key of the winning clip, e.g. yt:abc123#hl01")
+    rp.add_argument("--config", default=None)
+    once = sub.add_parser("once")
+    once.add_argument("--limit", type=int, default=10, help="max candidates scanned per run")
+    once.add_argument("--no-post", action="store_true", help="edit only, do not post")
+    once.add_argument("--config", default=None)
+    su = sub.add_parser("pull", help="paste a video URL: download now, cut highlights, queue for posting")
+    su.add_argument("url")
+    su.add_argument("--max-clips", type=int, default=None)
+    su.add_argument("--genre", default="auto",
+                    choices=["auto", "movie", "series", "ted", "sitcom", "action",
+                             "comedy", "sports", "news", "celebrity"],
+                    help="which hook pack to use and which pages may take the clips")
+    su.add_argument("--series", default="", help="series label (lets a page target this show)")
+    su.add_argument("--source", dest="source_name", default="",
+                    help="library/creator the footage came from — credited in the caption")
+    su.add_argument("--config", default=None)
+    rc = sub.add_parser("recut", help="manual edit (dashboard ✂): re-cut a clip from its source (trim + effects)")
+    rc.add_argument("key")
+    rc.add_argument("--start", type=float, required=True, help="trim start in seconds")
+    rc.add_argument("--dur", type=float, default=45.0, help="length in seconds (default 45)")
+    rc.add_argument("--grade", default="", choices=["", "warm", "cool", "pop", "mono", "cinema"])
+    rc.add_argument("--no-zoom", action="store_true", help="disable the punch-zoom motion")
+    ya = sub.add_parser("youtube-auth", help="authorize one YouTube channel (token per account)")
+    ya.add_argument("--token-file", default=None,
+                    help="where to save this account's OAuth token (default secrets/token_youtube.json)")
+    cs = sub.add_parser("check-source", help="will this URL work as a source, and which page feeds on it?")
+    cs.add_argument("url")
+    cs.add_argument("--genre", default="auto",
+                    choices=["auto", "movie", "series", "ted", "sitcom", "action",
+                             "comedy", "sports", "news", "celebrity"])
+    cs.add_argument("--format", dest="content_type", default="",
+                    choices=["", "clip", "promo", "recap", "full", "episode"])
+    cs.add_argument("--series", default="", help="series label, e.g. 'Corner Office'")
+    cs.add_argument("--source", dest="source_name", default="",
+                    help="library/creator it comes from, e.g. Streamex")
+    cs.add_argument("--pick", default="", choices=["", "latest", "random"],
+                    help="random = a different unseen item each run (back catalogues)")
+    cs.add_argument("--config", default=None)
+    pl = sub.add_parser("plan", help="preview the next run: routing, caps, poll timing — changes nothing")
+    pl.add_argument("--config", default=None)
+    sub.add_parser("doctor", help="check system deps + validate all poster credentials")
+    sub.add_parser("config-check")
+    hi = sub.add_parser("highlight", help="one video -> best 30-60s clips (no LLM, no keys)")
+    hi.add_argument("source", help="YouTube URL or local MP4 path")
+    hi.add_argument("--max-clips", type=int, default=5)
+    hi.add_argument("--min-score", type=float, default=0.0)
+    hi.add_argument("--out-dir", default="output")
+    hi.add_argument("--genre", default="auto",
+                    choices=["auto", "ted", "sitcom", "action", "news", "celebrity"],
+                    help="bias scoring: ted=insight words, sitcom=laughter anchors, action=scene-cut density")
+    sv = sub.add_parser("serve", help="glassmorphism dashboard on localhost")
+    sv.add_argument("--port", type=int, default=8787)
+    sv.add_argument("--host", default="127.0.0.1")
+    sv.add_argument("--every", type=float, default=0.0,
+                    metavar="HOURS", help="also auto-run the pipeline every HOURS (0 = off; 6 = 6h)")
+    sv.add_argument("--config", default=None)
+    sv.add_argument("--detach", action="store_true",
+                    help="keep running after you close the terminal")
+    se = sub.add_parser("service", help="start the dashboard at login and keep it alive "
+                                         "(systemd / launchd / Task Scheduler — no agent needed)")
+    se.add_argument("action", choices=["install", "uninstall", "status"])
+    se.add_argument("--port", type=int, default=8787)
+    se.add_argument("--host", default="127.0.0.1")
+    se.add_argument("--every", type=float, default=0.0, metavar="HOURS",
+                    help="also auto-run the pipeline every HOURS")
+    tr = sub.add_parser("tray", help="desktop tray app: icon menu + control room")
+    tr.add_argument("--port", type=int, default=8787)
+    tr.add_argument("--host", default="127.0.0.1")
+    tr.add_argument("--every", type=float, default=0.0, metavar="HOURS",
+                    help="also auto-run the pipeline every HOURS (0 = off)")
+    tr.add_argument("--config", default=None)
+    args = p.parse_args()
+
+    cfg = load_config(args.config) if hasattr(args, "config") and args.config else load_config()
+    if args.cmd == "once":
+        return cmd_once(cfg, args.limit, not args.no_post)
+    if args.cmd == "results":
+        return cmd_results(cfg)
+    if args.cmd == "post":
+        return cmd_post(cfg)
+    if args.cmd == "reclip":
+        return cmd_reclip(cfg, args.key)
+    if args.cmd == "pull":
+        return cmd_pull(cfg, args.url, args.max_clips, args.genre,
+                        args.series, args.source_name)
+    if args.cmd == "recut":
+        return cmd_recut(cfg, args.key, args.start, args.dur, args.grade, not args.no_zoom)
+    if args.cmd == "youtube-auth":
+        return cmd_youtube_auth(args.token_file)
+    if args.cmd == "check-source":
+        from clipforge.sourcecheck import check as check_source
+        return check_source(cfg, args.url, args.genre, args.content_type, args.series,
+                            args.source_name, args.pick)
+    if args.cmd == "plan":
+        from clipforge.plan import run as run_plan
+        return run_plan(cfg)
+    if args.cmd == "doctor":
+        from clipforge.doctor import run_doctor
+        return run_doctor()
+    if args.cmd == "highlight":
+        src = args.source
+        if src.startswith("http") and not Path(src).exists():
+            import yt_dlp
+            opts = {"quiet": True, "no_warnings": True,
+                    "format": "bv*[height<=720]+ba/b[height<=720]/mp4",
+                    "merge_output_format": "mp4",
+                    "outtmpl": "output/_source.%(ext)s", "noplaylist": True}
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(src, download=True)
+            src = ydl.prepare_filename(info)
+        from clipforge.highlight import make_highlights, print_summary
+        rows = make_highlights(src, args.out_dir, args.max_clips, args.min_score,
+                               hook_cfg=cfg.get("hook"), genre=args.genre,
+                               source_title=Path(src).stem,
+                               music=cfg.get("edit", {}).get("music"),
+                               karaoke_cfg=cfg.get("edit", {}).get("karaoke"))
+        print_summary(rows)
+        return 0
+    if args.cmd == "serve":
+        cfg2 = load_config(args.config) if args.config else cfg
+        if args.detach:
+            return _detach_self(cfg2)
+        host = _resolve_host(args.host)
+        if host is None:
+            return 2
+        from clipforge.webui import serve
+        serve(cfg2, host=host, port=args.port, every_h=args.every, config_path=args.config)
+        return 0
+    if args.cmd == "service":
+        from clipforge import service
+        if args.action == "install":
+            return service.install(args.port, args.every, args.host)
+        if args.action == "uninstall":
+            return service.uninstall()
+        return service.status()
+    if args.cmd == "tray":
+        cfg2 = load_config(args.config) if args.config else cfg
+        host = _resolve_host(args.host)
+        if host is None:
+            return 2
+        from clipforge.tray import run_tray
+        run_tray(cfg2, host=host, port=args.port, every_h=args.every, config_path=args.config)
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
