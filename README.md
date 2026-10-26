@@ -689,10 +689,26 @@ with argument `main.py serve`), on macOS a `launchd` agent does the same. Add
 `--every 6` to any of them if you do not want to touch the dashboard.
 
 **3. No always-on machine at all — free GitHub Actions** (best for genuinely
-unattended use): the bundled `.github/workflows/clipforge.yml` runs every 6 hours,
-caches `data/state.json` between runs, uses a concurrency group so two runs can
-never post at once, and needs no server. Set the credentials as repository
-secrets (see the curl-free table above) and enable Actions.
+unattended use): the bundled `.github/workflows/clipforge.yml` runs every 6 hours
+and needs no server. Set the credentials as repository secrets (see the
+curl-free table above) and enable Actions. It is deliberately paranoid, because
+a cloud run cannot show you a dashboard:
+
+- **`data/state.json` lives on a `clipforge-state` branch**, not in `actions/cache`.
+  Cache is evicted after ~7 idle days, and a pipeline that comes back from a
+  quiet week would then re-post everything. The branch is rewritten as a single
+  squashed commit each run, so it cannot bloat the repository either.
+- **It refuses to run if the branch exists but the file cannot be restored** —
+  a loud failure instead of duplicate posts.
+- **State is saved even when the job fails halfway** (one clip published, two not),
+  so the next run cannot repeat it.
+- **Hard post ceiling** (`--max-posts`, default 2 per run) on top of the daily cap,
+  and a *Run workflow* button with `max_posts` and `dry_run` inputs.
+- **It fails immediately when no posting credential is configured**, instead of
+  burning 55 minutes downloading footage it can never publish.
+
+Do not run Actions and the local service at the same time: two copies of
+`data/state.json` will publish the same clip twice.
 
 **4. Plain cron** (any Linux/macOS box):
 
@@ -709,12 +725,26 @@ surface.
 The dashboard is already a web app: it is the same page whether you open it on
 this machine or from another device. What it is not is *exposed*, because the
 machine sits behind NAT and port-forwarding would put an unauthenticated page on
-the public internet. The free answer is a private network between your own
-devices:
+the public internet.
 
-1. Install [Tailscale](https://tailscale.com) (free for personal use) on this
-   machine and on the phone, and sign both into the same account.
-2. Start the dashboard on the tailnet address instead of localhost:
+**Same Wi-Fi (no install, no account).** Bind the dashboard to all interfaces
+and let the firewall decide who may talk to it:
+
+```bash
+python main.py service install --host 0.0.0.0   # or: serve --host 0.0.0.0
+sudo ufw allow from 192.168.0.0/16 to any port 8787 proto tcp   # your LAN only
+```
+
+Then open `http://<this machine's LAN IP>:8787` on the phone (`ip route get 1.1.1.1`
+shows the address). Scope the rule to your subnet, not `ufw allow 8787`, and
+remember that any device on that Wi-Fi can control the dashboard — it has no
+password. Delete the rule with `sudo ufw delete allow from 192.168.0.0/16 to any port 8787 proto tcp`.
+
+**From anywhere (free, private).** Install [Tailscale](https://tailscale.com)
+(free for personal use) on this machine and on the phone, and sign both into the
+same account:
+
+1. Start the dashboard on the tailnet address instead of the LAN:
 
 ```bash
 python main.py serve --host tailscale            # binds to 100.x.y.z, your tailnet only
@@ -723,15 +753,42 @@ python main.py service install --host tailscale --every 6   # same, at every log
 
    `--host tailscale` looks the address up for you (`tailscale ip -4`, or a
    `100.64.0.0/10` interface) and refuses with instructions if it is not there.
-3. On the phone, open `http://100.x.y.z:8787`. Only devices signed into your own
-   tailnet can reach it — that private network *is* the login, since the
-   dashboard itself has no password. Do not use `--host 0.0.0.0` on a network
-   you do not control.
+2. On the phone, open `http://100.x.y.z:8787`. Only devices signed into your own
+   tailnet can reach it — that private network *is* the login.
+
+Either way the dashboard is the same one, with the same queue and scheduler —
+not a cut-down copy. Only the machine running it has to be awake.
 
 Cost: zero. Trade-off: the machine must be awake — a phone cannot summon a PC
 that is switched off. If it is off for days, the free GitHub Actions workflow
 (option 3) is the stand-in runner; **do not run both at once**, or the same clip
 can be published twice from two different copies of `data/state.json`.
+
+### Running for months without touching it
+
+An untouched pipeline fails slowly: the disk fills, a token expires, a queue
+quietly stops moving. Four things keep it alive:
+
+- **Idle guard.** If no enabled page has usable credentials, `once` now stops
+  before downloading anything — `no platform can post … skipping fetch/edit`.
+  Without it, an armed auto-pilot would render clips every 6 hours that can never
+  leave, until the disk is full. `python main.py once --force` builds the queue
+  regardless.
+- **Watchdog** (hourly, in the service): alerts when clips are waiting but
+  nothing has posted for 48 h, when disk is under 2 GB / 5 %, or when a token is
+  about to expire. It prints to the journal and, if `alerts.webhook_url` is set,
+  sends one message — rate limited to one per key per 6 hours, so a permanently
+  broken token cannot spam you. Add a webhook in the dashboard: any endpoint that
+  accepts `{"text": ...}` (Discord, Slack, ntfy, Zapier) works.
+- **Housekeeping, every run:** source downloads that nothing queued needs are
+  deleted (`storage.raw_keep_hours`, default 48 h), finished clips are compacted
+  in state, and fully-posted files are removed after the preview window. A
+  year-long run does not grow without bound.
+- **Token refresh before posting** (`clipforge/tokens.py`): TikTok's ~24 h token
+  is renewed from the refresh token automatically; YouTube OAuth refreshes itself.
+
+Check in with `python main.py plan` (what the next run would do) and
+`journalctl --user -u clipforge -f` (what it actually did). Both are read-only.
 
 ## Known managed scope
 

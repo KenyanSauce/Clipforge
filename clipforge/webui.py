@@ -82,7 +82,18 @@ def _spawn(name: str, cfg: dict) -> dict:
 
 
 def _scheduler_loop(cfg: dict) -> None:
+    last_watch = 0.0
     while True:
+        # hourly watchdog, even when auto-pilot is off: a dead queue, a full
+        # disk or an expiring token must reach you without a run in between
+        if time.time() - last_watch >= 3600:
+            last_watch = time.time()
+            try:
+                from .state import State as _State
+                from . import watchdog
+                watchdog.check(cfg, _State(cfg["_paths"]["state"]))
+            except Exception as e:
+                print(f"[watchdog] skipped: {type(e).__name__}: {e}", flush=True)
         with _WAKEMUT:
             # read live so the dashboard can change the interval / off-switch
             every_h = float(_SCHED.get("every_h") or 0)
@@ -93,7 +104,7 @@ def _scheduler_loop(cfg: dict) -> None:
                 target = None  # paused/off: park until woken
             wake = _SCHED["wake"]
         if target is None:
-            wake.wait()
+            wake.wait(timeout=3600)  # parked, but wake hourly for the watchdog
             wake.clear()
             continue
         delay = max(0.0, target - time.time())
@@ -1311,7 +1322,7 @@ def _save_credentials(body: dict) -> dict:
                 return {"saved": False, "error": "not a Google OAuth client file (needs 'installed' section)"}
             sec, _ = _yt_files()
             sec.parent.mkdir(parents=True, exist_ok=True)
-            sec.write_text(json.dumps(parsed, indent=2))
+            sec.write_text(json.dumps(parsed, indent=2, ensure_ascii=False))
             try:
                 os.chmod(sec, 0o600)
             except OSError:
@@ -1422,7 +1433,9 @@ def _save_config_updates(path: Path, body: dict) -> dict:
                     e["every"] = every
                 entries.append(e)
             raw.setdefault("sources", {})["whitelist"] = entries
-        path.write_text(json.dumps(raw, indent=2))
+        # ensure_ascii=False keeps “…”, “—” and accents readable in config.json:
+        # the file is committed to git, and \u2026 escapes made every save a diff
+        path.write_text(json.dumps(raw, indent=2, ensure_ascii=False))
     except (KeyError, TypeError, ValueError) as e:
         return {"saved": False, "error": f"could not apply: {e}"}
     return {"saved": True}

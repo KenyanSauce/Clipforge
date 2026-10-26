@@ -139,7 +139,7 @@
     }
   },
   "schedule": {
-    "every_h": 0,
+    "every_h": 6.0,
     "_comment": "Auto-pilot: while `serve` or `tray` is running, run the pipeline every N hours. 0 = off. Toggle it live in the dashboard Scheduler card; the setting is saved here."
   },
   "edit": {

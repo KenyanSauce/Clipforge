@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from clipforge.config import load_config, ensure_dirs
 from clipforge.state import State
 from clipforge import (accounts, alerts, housekeeping, learn, quality, tokens,
-                       fetch as F, edit as E, subtitles as S)
+                       watchdog, fetch as F, edit as E, subtitles as S)
 from clipforge.caption import caption_for
 from clipforge.posters import POSTERS
 
@@ -167,10 +167,36 @@ def cmd_recut(cfg: dict, key: str, start: float, dur: float, grade: str = "",
     return 0
 
 
-def cmd_once(cfg: dict, limit: int, do_post: bool) -> int:
+def ready_targets(cfg: dict) -> list[str]:
+    """Enabled platforms that can actually publish right now (creds saved)."""
+    out = []
+    for p, pc in (cfg.get("post") or {}).items():
+        if not isinstance(pc, dict) or not pc.get("enabled"):
+            continue
+        try:
+            if accounts.usable(p, accounts.accounts(p)):
+                out.append(p)
+        except Exception:
+            continue
+    return out
+
+
+def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
+             force: bool = False) -> int:
     ensure_dirs(cfg)
     st = State(cfg["_paths"]["state"])
     max_edits = cfg["fetch"]["clips_per_run"]
+
+    # An unattended install can run for months with nobody watching. If no
+    # platform can publish, downloading and re-encoding anyway just fills the
+    # disk with clips that can never leave, so stay idle until a login exists
+    # (`--force` builds the queue anyway, e.g. to prepare while waiting).
+    if do_post and not force and not ready_targets(cfg):
+        print(f"[{ts()}] no platform can post (no usable credentials) — skipping "
+              f"fetch/edit so the queue cannot grow unattended. Connect an account "
+              f"in the dashboard, or run with --force to build the queue anyway.")
+        watchdog.check(cfg, st)
+        return 0
 
     # 1) gather candidates that are not in state yet
     cands = (F.fetch_youtube_whitelist(cfg, limit * 2, state=st)
@@ -332,7 +358,7 @@ def cmd_once(cfg: dict, limit: int, do_post: bool) -> int:
         print(f"[{ts()}] edit pass done; posting disabled (--no-post). Run without --no-post to publish.")
         _post_results(cfg, st, targets)  # still refresh metrics on every run
         return 0
-    _post_pending(cfg, st, targets)
+    _post_pending(cfg, st, targets, max_posts=max_posts)
     _post_results(cfg, st, targets)
 
     # 3) retention sweep: fully-posted videos stay previewable for
@@ -346,6 +372,8 @@ def cmd_once(cfg: dict, limit: int, do_post: bool) -> int:
     if hk["raw_removed"] or hk["compacted"]:
         print(f"[{ts()}] housekeeping: {hk['raw_removed']} raw file(s) removed "
               f"({hk['mb_freed']} MB), {hk['compacted']} state field(s) compacted")
+    # 5) watchdog: a queue that stopped moving, a full disk, an expiring token
+    watchdog.check(cfg, st, targets)
     return 0
 
 
@@ -361,7 +389,8 @@ def _last_post_epoch(st: State) -> float | None:
     return max(stamps) if stamps else None
 
 
-def _post_pending(cfg: dict, st: State, targets: list[str], pacing: bool = True) -> None:
+def _post_pending(cfg: dict, st: State, targets: list[str], pacing: bool = True,
+                  max_posts: int = 0) -> None:
     """One posting pass, guarded by a cross-process lock.
 
     Automatic runs (scheduled `once`, CI) respect release pacing so they do not
@@ -373,7 +402,7 @@ def _post_pending(cfg: dict, st: State, targets: list[str], pacing: bool = True)
         print(f"[{ts()}] another posting run is active — skipping this pass")
         return
     try:
-        _post_batch(cfg, st, targets, pacing=pacing)
+        _post_batch(cfg, st, targets, pacing=pacing, hard_cap=max_posts)
     finally:
         lock.release()
 
@@ -428,7 +457,8 @@ def _default_account_cap(post_cfg: dict, platform: str) -> int:
         return 0
 
 
-def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True) -> None:
+def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
+                hard_cap: int = 0) -> None:
     """Post pending items (approve-gated when post.approve is on), remembering
     the platform link/ID of every success so metrics can track results later."""
     hold = bool(cfg["post"].get("approve"))
@@ -459,6 +489,11 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True) -
             print(f"[{ts()}] daily cap {done_today}/{max_day} reached — holding "
                   f"{len(pending) - budget} clip(s) for tomorrow")
             pending = pending[:budget]
+    # caller's hard ceiling (CI, scheduled runs): the last word on volume, so a
+    # mis-set config can never dump a whole backlog into one run
+    if hard_cap and hard_cap > 0 and len(pending) > hard_cap:
+        print(f"[{ts()}] --max-posts {hard_cap}: holding {len(pending) - hard_cap} clip(s)")
+        pending = pending[:hard_cap]
     # per-account limits: each platform can have several accounts, and a clip
     # only ever goes to ONE of them (state.posted[platform] is a single flag),
     # so accounts publish different clips instead of duplicating the same one.
@@ -760,6 +795,10 @@ def main() -> int:
     once = sub.add_parser("once")
     once.add_argument("--limit", type=int, default=10, help="max candidates scanned per run")
     once.add_argument("--no-post", action="store_true", help="edit only, do not post")
+    once.add_argument("--max-posts", type=int, default=0, metavar="N",
+                      help="hard ceiling on posts this run (0 = use config)")
+    once.add_argument("--force", action="store_true",
+                      help="run even when no platform can post (builds the queue)")
     once.add_argument("--config", default=None)
     su = sub.add_parser("pull", help="paste a video URL: download now, cut highlights, queue for posting")
     su.add_argument("url")
@@ -831,7 +870,7 @@ def main() -> int:
 
     cfg = load_config(args.config) if hasattr(args, "config") and args.config else load_config()
     if args.cmd == "once":
-        return cmd_once(cfg, args.limit, not args.no_post)
+        return cmd_once(cfg, args.limit, not args.no_post, args.max_posts, args.force)
     if args.cmd == "results":
         return cmd_results(cfg)
     if args.cmd == "post":

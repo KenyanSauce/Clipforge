@@ -1,18 +1,33 @@
 name: clipforge
 
+# Cloud fallback for when the machine at home is off. The real runner is
+# `python main.py service install` on that machine; this is the stand-in, so it
+# is deliberately conservative: hard post cap, dry-run switch, and state kept
+# on its own branch so a run can never re-post what an earlier run published.
 on:
   schedule:
     - cron: "0 */6 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      max_posts:
+        description: "Hard ceiling on posts in this run"
+        default: "2"
+      dry_run:
+        description: "Dry run (fetch + edit, publish nothing)"
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write   # needed to save data/state.json back to the state branch
 
 concurrency:
   group: clipforge
-  cancel-in-progress: true
+  cancel-in-progress: false   # never cut a run off mid-publish
 
 env:
+  STATE_BRANCH: clipforge-state
+  DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+  MAX_POSTS: ${{ github.event.inputs.max_posts || '2' }}
   # Sources
   PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
   PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
@@ -20,15 +35,19 @@ env:
   TIKTOK_CLIENT_KEY: ${{ secrets.TIKTOK_CLIENT_KEY }}
   TIKTOK_CLIENT_SECRET: ${{ secrets.TIKTOK_CLIENT_SECRET }}
   TIKTOK_ACCESS_TOKEN: ${{ secrets.TIKTOK_ACCESS_TOKEN }}
+  TIKTOK_REFRESH_TOKEN: ${{ secrets.TIKTOK_REFRESH_TOKEN }}
   # YouTube
   GOOGLE_CLIENT_SECRETS_FILE: secrets/client_secret.json
   YOUTUBE_TOKEN_DATA: ${{ secrets.YOUTUBE_TOKEN_DATA }}
+  YOUTUBE_CLIENT_SECRETS_DATA: ${{ secrets.YOUTUBE_CLIENT_SECRETS_DATA }}
   # Meta (Instagram / Facebook)
   IG_PAGE_ID: ${{ secrets.IG_PAGE_ID }}
   IG_PAGE_TOKEN: ${{ secrets.IG_PAGE_TOKEN }}
   IG_PUBLIC_VIDEOS_BASE_URL: ${{ secrets.IG_PUBLIC_VIDEOS_BASE_URL }}
   FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
   FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
+  # Optional: one message when a post fails or the watchdog sees a stall
+  CLIPFORGE_ALERTS_WEBHOOK: ${{ secrets.CLIPFORGE_ALERTS_WEBHOOK }}
 
 jobs:
   run:
@@ -36,33 +55,100 @@ jobs:
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
       - uses: awalsh128/cache-apt-pkgs-action@latest
         with:
           packages: ffmpeg
           version: 1.0
+
       - run: pip install -r requirements.txt
+
+      # ---------------------------------------------------------------- state ---
+      # data/state.json is the record of what was already published. If it is
+      # lost, the job happily re-posts clips from previous runs. It lives on a
+      # dedicated branch (one squashed commit, rewritten each run) because
+      # actions/cache is evicted after ~7 idle days — exactly when a paused
+      # pipeline would come back and duplicate everything.
+      - name: Restore post history
+        id: restore
+        run: |
+          set -euo pipefail
+          mkdir -p data
+          if git ls-remote --exit-code --heads origin "$STATE_BRANCH" >/dev/null 2>&1; then
+            echo "state branch found — restoring"
+            git fetch --depth=1 origin "$STATE_BRANCH"
+            git checkout FETCH_HEAD -- data/state.json
+            python - <<'PY'
+          import json, sys
+          d = json.load(open("data/state.json"))
+          clips = [k for k in d if not k.startswith("_")]
+          print(f"restored state: {len(clips)} clip record(s)")
+          PY
+          else
+            echo "first run: no state branch yet (nothing has ever been posted)"
+          fi
+
       - name: Decode YouTube client secrets
         if: env.YOUTUBE_CLIENT_SECRETS_DATA != ''
         run: mkdir -p secrets && echo "$YOUTUBE_CLIENT_SECRETS_DATA" | base64 -d > secrets/client_secret.json
-        env:
-          YOUTUBE_CLIENT_SECRETS_DATA: ${{ secrets.YOUTUBE_CLIENT_SECRETS_DATA }}
+
       - name: Restore YouTube auth token
         if: env.YOUTUBE_TOKEN_DATA != ''
-        run: echo "$YOUTUBE_TOKEN_DATA" > secrets/token_youtube.json
-      # state.json records what was already posted. Without this cache every
-      # scheduled run starts empty and re-posts the same clips.
-      - name: Restore post history
-        uses: actions/cache@v4
-        with:
-          path: data/state.json
-          key: clipforge-state-${{ github.run_id }}
-          restore-keys: |
-            clipforge-state-
+        run: mkdir -p secrets && echo "$YOUTUBE_TOKEN_DATA" > secrets/token_youtube.json
+
+      - name: Point alerts at the webhook secret
+        if: env.CLIPFORGE_ALERTS_WEBHOOK != ''
+        run: |
+          python - <<'PY'
+          import json, os
+          cfg = json.load(open("config.json"))
+          cfg.setdefault("alerts", {})["webhook_url"] = os.environ["CLIPFORGE_ALERTS_WEBHOOK"]
+          json.dump(cfg, open("config.json", "w"), indent=2)
+          PY
+
+      - name: Check that at least one platform can publish
+        run: |
+          if [ -z "${TIKTOK_ACCESS_TOKEN:-}" ] && [ -z "${YOUTUBE_TOKEN_DATA:-}" ] \
+             && [ -z "${IG_PAGE_TOKEN:-}" ] && [ -z "${FB_PAGE_TOKEN:-}" ]; then
+            echo "::error::No posting credentials. Add one of TIKTOK_ACCESS_TOKEN, YOUTUBE_TOKEN_DATA, IG_PAGE_TOKEN or FB_PAGE_TOKEN under Settings → Secrets and variables → Actions. Refusing to burn 55 minutes downloading for nothing."
+            exit 1
+          fi
+
+      - name: Which lane will this run use?
+        run: python main.py plan || true
+
       - name: Run one batch
-        run: python main.py once
-      - name: Cleanup workspace (avoid accumulating artifacts)
+        run: |
+          args=(once --limit 5 --max-posts "${MAX_POSTS}")
+          if [ "${DRY_RUN}" = "true" ]; then args+=(--no-post); fi
+          python main.py "${args[@]}"
+
+      # ------------------------------------------------------------- save state ---
+      # Runs on failure too: a run that published 1 of 3 clips must not lose the
+      # fact that it published, or the next run publishes it again.
+      - name: Save post history
+        if: always() && env.DRY_RUN != 'true'
+        run: |
+          set -euo pipefail
+          if [ ! -f data/state.json ]; then
+            echo "::warning::no data/state.json produced — nothing to save"
+            exit 0
+          fi
+          git config user.name "clipforge-bot"
+          git config user.email "clipforge-bot@users.noreply.github.com"
+          # orphan + force-push = the branch always holds exactly one commit,
+          # so months of runs cannot bloat the repository with state snapshots
+          git checkout --orphan state-write
+          git rm -rf --cached . >/dev/null
+          git add -f data/state.json
+          git commit -q -m "state: $(date -u +%Y-%m-%dT%H:%M:%SZ) [skip ci]" \
+            || { echo "state unchanged"; exit 0; }
+          git push -f origin HEAD:"$STATE_BRANCH"
+
+      - name: Cleanup workspace
         if: always()
         run: rm -rf data/raw data/out

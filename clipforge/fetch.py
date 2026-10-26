@@ -220,14 +220,17 @@ PEXELS_API = "https://api.pexels.com/videos/search"
 def fetch_stock(cfg: dict, limit: int) -> list[dict]:
     """Free-license videos from Pexels (and Pixabay if keys are set)."""
     out = []
-    stock_cfg = cfg["sources"]["stock"]
+    # A config without a stock section (or with it removed) must not crash the
+    # whole run: stock footage is optional, the whitelist is the pipeline.
+    stock_cfg = (cfg.get("sources") or {}).get("stock") or {}
     if not stock_cfg.get("enabled"):
         return out
+    queries = stock_cfg.get("queries") or []
 
     pexels_key = _cred("PEXELS_API_KEY")
-    if pexels_key:
-        per_query = max(1, limit // max(1, len(stock_cfg["queries"])))
-        for q in stock_cfg["queries"]:
+    if pexels_key and queries:
+        per_query = max(1, limit // max(1, len(queries)))
+        for q in queries:
             try:
                 r = requests.get(
                     PEXELS_API,
@@ -261,7 +264,8 @@ def fetch_stock(cfg: dict, limit: int) -> list[dict]:
 
 def _fetch_pixabay(cfg: dict, limit: int) -> list[dict]:
     out = []
-    for q in cfg["sources"]["stock"]["queries"][:limit]:
+    queries = ((cfg.get("sources") or {}).get("stock") or {}).get("queries") or []
+    for q in queries[:limit]:
         try:
             r = requests.get(
                 "https://pixabay.com/api/videos/",
