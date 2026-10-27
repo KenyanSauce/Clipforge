@@ -888,6 +888,16 @@ def main() -> int:
                     help="also auto-run the pipeline every HOURS (0 = off)")
     tr.add_argument("--config", default=None)
     args = p.parse_args()
+    # A menu launcher or a desktop shortcut starts us in $HOME. Every path the
+    # app owns — config.json, secrets/, data/ — must resolve inside the project
+    # or the window would open against an empty install (or crash on a missing
+    # config.json). CLI commands keep the caller's cwd so relative arguments
+    # like `highlight video.mp4` still mean what you typed.
+    if args.cmd in ("desktop", "tray"):
+        try:
+            os.chdir(Path(__file__).resolve().parent)
+        except OSError:
+            pass
 
     cfg = load_config(args.config) if hasattr(args, "config") and args.config else load_config()
     if args.cmd == "once":

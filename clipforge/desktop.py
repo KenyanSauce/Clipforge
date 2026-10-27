@@ -78,6 +78,7 @@ Name=ClipForge
 GenericName=Short-form clip studio
 Comment=Cut clips from your sources, review them, and publish
 Exec="{exe}" "{PROJECT / 'main.py'}" desktop
+Path={PROJECT}
 Icon=clipforge
 Terminal=false
 Categories=AudioVideo;

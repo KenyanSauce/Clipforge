@@ -60,6 +60,10 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("Terminal=false", text)
         self.assertIn("StartupWMClass=ClipForge", text)
 
+    def test_entry_sets_a_working_directory(self):
+        # without Path= the launcher runs in $HOME, where config.json is not
+        self.assertIn("\nPath=", desktop.launcher_entry())
+
     def test_install_writes_entry_and_icon(self):
         home = Path(tempfile.mkdtemp())
         self.assertEqual(desktop.install_launcher(home=home), 0)
@@ -70,6 +74,56 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue(icon.exists())
         with open(icon, "rb") as f:
             self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n", "icon must be a real PNG")
+
+
+class LaunchFromAnywhereTests(unittest.TestCase):
+    """A menu click starts the app in $HOME: it must still find its own install."""
+
+    def test_desktop_and_tray_move_into_the_project_first(self):
+        import os
+        import sys
+        from unittest import mock
+        import main as M
+        start = Path(tempfile.mkdtemp())
+        cwd = os.getcwd()
+        seen = {}
+        try:
+            for cmd in ("desktop", "tray"):
+                os.chdir(start)
+                with mock.patch.object(sys, "argv", ["main.py", cmd]), \
+                     mock.patch.object(M, "load_config",
+                                       side_effect=lambda *a, **k: (_ for _ in ()).throw(SystemExit(0))):
+                    try:
+                        M.main()
+                    except SystemExit:
+                        pass
+                    seen[cmd] = Path(os.getcwd())
+        finally:
+            os.chdir(cwd)
+        for cmd, where in seen.items():
+            self.assertEqual(where, Path(M.__file__).resolve().parent,
+                             f"{cmd} must chdir into the project, got {where}")
+
+    def test_plain_commands_keep_the_callers_directory(self):
+        import os
+        import sys
+        from unittest import mock
+        import main as M
+        start = Path(tempfile.mkdtemp())
+        cwd = os.getcwd()
+        try:
+            os.chdir(start)
+            with mock.patch.object(sys, "argv", ["main.py", "plan"]), \
+                 mock.patch.object(M, "load_config",
+                                   side_effect=lambda *a, **k: (_ for _ in ()).throw(SystemExit(0))):
+                try:
+                    M.main()
+                except SystemExit:
+                    pass
+            self.assertEqual(Path(os.getcwd()), start,
+                             "a CLI command must not silently relocate relative arguments")
+        finally:
+            os.chdir(cwd)
 
 
 if __name__ == "__main__":

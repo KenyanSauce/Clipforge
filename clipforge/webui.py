@@ -960,7 +960,7 @@ function renderSetup(s, c){
       <label class="empty"><input type="checkbox" ${checkbox('subs_enabled', c.subs_enabled)} onchange="chg('subs_enabled',this.checked)"> captions</label>
       <label class="empty"><input type="checkbox" ${checkbox('karaoke_enabled', c.karaoke)} onchange="chg('karaoke_enabled',this.checked)"> karaoke</label>
       <label class="empty" title="Blocks silent, black, duplicate or blocklisted clips before they publish (override per clip in the queue)"><input type="checkbox" ${checkbox('quality_enabled', c.quality)} onchange="chg('quality_enabled',this.checked)"> quality gate</label>
-      <label class="empty" title="Where failures and stalled runs are reported. any endpoint taking {&quot;text&quot;...}, or an ntfy topic like https://ntfy.sh/clipforge-yourname">alerts <input style="width:240px" placeholder="https://ntfy.sh/your-topic" value="${esc(dv('set_alerts')===''?(c.alerts_webhook||''):dv('set_alerts'))}" oninput="drafts['set_alerts']=this.value"></label>
+      <label class="empty" title="Where failures and stalled runs are reported: any endpoint that takes a JSON body (Discord/Slack get {text}), or an ntfy topic like https://ntfy.sh/clipforge-yourname — no account or key needed, subscribe to that topic in the ntfy app">alerts <input style="width:240px" placeholder="https://ntfy.sh/your-topic" value="${esc(dv('set_alerts')===''?(c.alerts_webhook||''):dv('set_alerts'))}" oninput="drafts['set_alerts']=this.value"></label>
       <button class="ghost" onclick="testAlert()">send test</button>`;
   }
   syncSources(s);
@@ -1114,6 +1114,15 @@ async function testAlert(){
   const m = document.getElementById('cfgmsg');
   m.textContent = 'sending…';
   try{
+    // the test posts to the *saved* webhook, so a URL typed but not yet saved
+    // would silently test the old one (or nothing) — save the draft first
+    if(dv('set_alerts') !== ''){
+      const sv = await saveConfig({alerts_webhook: dv('set_alerts')});
+      if(sv.error){ m.innerHTML = '<span class="err">'+esc(sv.error)+'</span>'; return; }
+      delete drafts['set_alerts'];
+      await refresh();
+      m.textContent = 'sending…';
+    }
     const r = await post('/api/alerts/test', {});
     m.innerHTML = r.sent ? '<span class="ok">sent — check your phone ✓</span>'
                          : '<span class="err">'+esc(r.error||'not sent — save a webhook first')+'</span>';
@@ -1919,7 +1928,11 @@ class Handler(BaseHTTPRequestHandler):
                                 f"test:{time.time()}", "ClipForge test alert",
                                 "If you can read this on your phone, alerts work.",
                                 min_interval=0)
-            return self._json({"sent": bool(ok)})
+            if not ok:
+                return self._json({"sent": False,
+                                   "error": "the endpoint did not accept it — check the URL "
+                                            "(the service log has the exact error)"}, 502)
+            return self._json({"sent": True})
         if self.path == "/api/sched/config":
             body = self._read_json()
             try:
