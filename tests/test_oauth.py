@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from clipforge import accounts, creds, oauth, tokens
+from clipforge.posters import tiktok
 
 
 class OAuthBase(unittest.TestCase):
@@ -100,6 +101,20 @@ class TikTokConnectTests(OAuthBase):
     def setUp(self):
         super().setUp()
         creds.set_many({"TIKTOK_CLIENT_KEY": "ck", "TIKTOK_CLIENT_SECRET": "cs"})
+        # connect asks TikTok what the account may post; stub it so no test
+        # ever talks to the real API and a public account is the baseline.
+        self.reach = mock.patch.object(tiktok, "postability", return_value={
+            "privacy_options": ["PUBLIC_TO_EVERYONE", "SELF_ONLY"],
+            "privacy_level": "PUBLIC_TO_EVERYONE", "public": True})
+        self.postability = self.reach.start()  # the MagicMock that replaced it
+        self.addCleanup(self.reach.stop)
+
+    def _connect(self, scope="user.info.basic,video.publish,video.upload"):
+        with mock.patch.object(oauth, "_await", return_value={"code": "c0de", "state": "s"}), \
+             mock.patch.object(oauth, "exchange_tiktok", return_value={
+                 "access_token": "act-1", "refresh_token": "rft-1",
+                 "open_id": "open-1", "scope": scope}):
+            return oauth.connect_tiktok()
 
     def test_a_connected_account_is_ready_and_renews_itself(self):
         with mock.patch.object(oauth, "_await", return_value={"code": "c0de", "state": "s"}), \
@@ -115,12 +130,32 @@ class TikTokConnectTests(OAuthBase):
         self.assertTrue(tokens.can_refresh("tiktok", "primary"))
 
     def test_a_token_without_the_publish_scope_warns_instead_of_pretending(self):
-        with mock.patch.object(oauth, "_await", return_value={"code": "c"}), \
-             mock.patch.object(oauth, "exchange_tiktok", return_value={
-                 "access_token": "a", "refresh_token": "r", "scope": "user.info.basic"}):
-            res = oauth.connect_tiktok()
+        res = self._connect(scope="user.info.basic")
         self.assertTrue(res["ok"])
         self.assertIn("video.publish", res["warn"])
+
+    def test_connect_says_which_privacy_level_the_posts_will_use(self):
+        res = self._connect()
+        self.assertTrue(res["ok"], res)
+        self.assertIn("PUBLIC_TO_EVERYONE", res["summary"])
+        self.assertEqual(res["warn"], "")
+        self.assertTrue(res["public"])
+
+    def test_a_private_account_is_caught_at_connect_time_not_at_post_time(self):
+        self.postability.return_value = {"privacy_options": ["SELF_ONLY"],
+                                         "privacy_level": "SELF_ONLY", "public": False}
+        res = self._connect()
+        self.assertTrue(res["ok"])
+        self.assertIn("SELF_ONLY", res["warn"])
+        self.assertIn("private", res["warn"])
+
+    def test_when_tiktok_cannot_be_asked_nothing_is_claimed(self):
+        self.postability.return_value = {"privacy_options": [], "privacy_level": "",
+                                         "public": None}
+        res = self._connect()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["warn"], "")
+        self.assertEqual(res["privacy_level"], "")
 
     def test_without_app_keys_it_says_which_to_save(self):
         creds.set_many({"TIKTOK_CLIENT_KEY": "", "TIKTOK_CLIENT_SECRET": ""})

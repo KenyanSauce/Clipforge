@@ -54,6 +54,25 @@ def _pick(options: list[str]) -> str:
     return options[0] if options else "PUBLIC_TO_EVERYONE"
 
 
+def postability(access_token: str) -> dict:
+    """What this app + account may post right now, straight from TikTok.
+
+    Asked at connect time so the dashboard can say which level the posts will
+    carry — and warn while the account is still being set up, rather than
+    burning a clip on a `privacy_level_option_mismatch`. `public` is None when
+    TikTok could not be reached, so nothing is guessed.
+    """
+    try:
+        options = _privacy_options(access_token) if access_token else []
+    except Exception:  # a probe must never sink a connection that just worked
+        options = []
+    return {
+        "privacy_options": options,
+        "privacy_level": _pick(options) if options else "",
+        "public": any(o != "SELF_ONLY" for o in options) if options else None,
+    }
+
+
 def post(video_path: str, caption: str = "", account: dict | None = None) -> str:
     """Upload with one account's token (`account` = resolved creds dict)."""
     tok = (account or {}).get("TIKTOK_ACCESS_TOKEN") or get("TIKTOK_ACCESS_TOKEN")

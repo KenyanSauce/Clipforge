@@ -816,7 +816,23 @@ def _detach_self(cfg: dict) -> int:
     return 0
 
 
+def _stream_output() -> None:
+    """Flush each line even when stdout is not a terminal (dashboard log files).
+
+    The dashboard runs this CLI as a subprocess with stdout redirected to a file,
+    where Python block-buffers: a run that prints every few seconds looks frozen
+    and the Connect URL does not appear until the process exits. Line buffering
+    puts it in the log the moment it happens.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(line_buffering=True)
+        except (AttributeError, ValueError):  # not a real stream (tests, wrappers)
+            pass
+
+
 def main() -> int:
+    _stream_output()
     p = ap.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("results", help="collect engagement metrics for posted clips, show winners")

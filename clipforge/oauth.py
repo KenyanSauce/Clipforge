@@ -135,7 +135,9 @@ def _await(url: str, redirect: str, state: str, timeout: float,
                          f"another Connect may still be open"}
     except ValueError as e:
         return {"error": str(e)}
-    print(f"\nOpen this page and approve ClipForge:\n{url}\n")
+    # flush so the URL shows in the dashboard's Connect log straight away — the
+    # browser may be blocked, and then this line is the only way in.
+    print(f"\nOpen this page and approve ClipForge:\n{url}\n", flush=True)
     if open_browser:
         try:
             webbrowser.open(url)
@@ -204,12 +206,28 @@ def connect_tiktok(account_id: str = "", open_browser: bool = True,
     })
     creds.set_many({"TIKTOK_CLIENT_KEY": client_key,
                     "TIKTOK_CLIENT_SECRET": client_secret})
+
+    # A token alone is not proof that a post will be accepted. Ask TikTok which
+    # privacy levels this account offers, so a private account is caught here
+    # instead of at the one moment it matters — when a clip is going out.
+    from .posters import tiktok as tiktok_api  # local import: keeps import light
+    reach = tiktok_api.postability(data.get("access_token", ""))
+    summary = "TikTok connected"
+    if reach["privacy_level"]:
+        summary += f" — posts go out as {reach['privacy_level']}"
+    summary += " — the 24h token now renews itself for 365 days"
+
     scope = data.get("scope") or ""
-    warn = "" if "video.publish" in scope else (
-        "this app was not granted video.publish, so TikTok will refuse to post")
+    if "video.publish" not in scope:
+        warn = "this app was not granted video.publish, so TikTok will refuse to post"
+    elif reach["public"] is False:
+        warn = ("TikTok offers this account only SELF_ONLY posts (it is a private "
+                "account) — flip the account public or the clips stay unlisted")
+    else:
+        warn = ""
     return {"ok": True, "platform": "tiktok", "account": aid,
-            "summary": "TikTok connected — the 24h token now renews itself for 365 days",
-            "warn": warn}
+            "summary": summary, "warn": warn, "renews": "refresh token lasts 365 days",
+            **reach}
 
 
 def _meta_error(payload: dict) -> str:

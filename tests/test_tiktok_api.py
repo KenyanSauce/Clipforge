@@ -165,5 +165,40 @@ class TikTokPostTests(unittest.TestCase):
         self.assertIn(tiktok._pick([]), tiktok.PREFERRED)
 
 
+class PostabilityTests(unittest.TestCase):
+    """The connect-time probe: real options in, no invented ones out."""
+
+    def _with(self, options):
+        with mock.patch.object(tiktok, "_privacy_options", return_value=options):
+            return tiktok.postability("tok")
+
+    def test_a_public_account_reports_the_widest_level(self):
+        got = self._with(["SELF_ONLY", "PUBLIC_TO_EVERYONE"])
+        self.assertTrue(got["public"])
+        self.assertEqual(got["privacy_level"], "PUBLIC_TO_EVERYONE")
+
+    def test_a_private_account_is_not_public(self):
+        got = self._with(["SELF_ONLY"])
+        self.assertFalse(got["public"])
+        self.assertEqual(got["privacy_level"], "SELF_ONLY")
+
+    def test_no_answer_is_reported_as_unknown_rather_than_public(self):
+        got = self._with([])
+        self.assertIsNone(got["public"])
+        self.assertEqual(got["privacy_level"], "")
+
+    def test_a_broken_probe_never_raises(self):
+        with mock.patch.object(tiktok, "_privacy_options", side_effect=RuntimeError("boom")):
+            got = tiktok.postability("tok")
+        self.assertEqual(got["privacy_options"], [])
+        self.assertIsNone(got["public"])
+
+    def test_no_token_means_no_call_at_all(self):
+        with mock.patch.object(tiktok, "_privacy_options") as probe:
+            got = tiktok.postability("")
+        probe.assert_not_called()
+        self.assertEqual(got["privacy_options"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
