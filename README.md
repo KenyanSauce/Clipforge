@@ -45,11 +45,29 @@ The card walks you through every step with per-platform instructions built in:
 
 | Connect | How (in the UI) | Stored in |
 |---|---|---|
-| **TikTok** | paste your access token → *Save account* → *Validate* | secrets/credentials.json |
+| **TikTok** | save the app key + app secret once (one free developer app serves every account), then press **Connect →** on an account and sign in on TikTok's own page | secrets/credentials.json |
 | **YouTube** | paste your `client_secret.json` contents once → *Save secret*, then **Connect this channel** per account (a browser window opens to authorize; each channel gets `secrets/token_youtube_<account>.json`) | secrets/ |
-| **Instagram** | page ID + long-lived page token + public base URL (Reels need the video at a public HTTPS URL — any free static host works) | secrets/credentials.json |
-| **Facebook** | numeric Page ID + long-lived Page token (raw upload, no hosting needed) | secrets/credentials.json |
+| **Instagram** | save the Meta app id + secret once, then **Connect →** — the app reads `/me/accounts` itself and files the page id + token (Reels still need a public base URL for the video) | secrets/credentials.json |
+| **Facebook** | save the Meta app id + secret once, then **Connect →** | secrets/credentials.json |
 | **Stock** | Pexels/Pixabay free API keys for zero-copyright filler clips | secrets/credentials.json |
+
+`python main.py connect tiktok|instagram|facebook [--account primary] [--page <id>]`
+does the same thing from a terminal. The sign-in happens on the provider's own
+page — ClipForge never asks for, sees or stores a password, so this keeps
+working when they change their login screen and cannot get an account flagged
+for automated logins. What it stores is a token that renews itself:
+
+- **TikTok** access token 24 h, refresh token 365 days, rotated on every refresh.
+  Register the redirect URI `http://127.0.0.1:8790/callback` in your app; override
+  with `CLIPFORGE_OAUTH_REDIRECT` if you registered something else.
+- **Meta** page token 60 days, renewed from the long-lived user token indefinitely.
+- **YouTube** refresh token, renewed automatically by the Google client.
+
+One limit worth knowing before you plan around it: TikTok only allows **public**
+posts from an app that has passed its content-posting **audit**. Until that audit
+lands, TikTok accepts the post but keeps it private (`unaudited_client_can_only_
+post_to_private_accounts`), and ClipForge tells you exactly that instead of
+quietly succeeding. YouTube Shorts has no such gate.
 
 Each block has a **Validate** button that live-checks the token against the
 platform's API (same checks as `doctor`), and an **include in pipeline runs**

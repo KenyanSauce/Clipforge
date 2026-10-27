@@ -16,7 +16,8 @@ import re
 # without "more" is worth more than tags). YouTube's title hard-caps at 100.
 MAX_LEN = {"tiktok": 150, "youtube": 90, "instagram": 300, "facebook": 400}
 # How many hashtags each network gets (already includes the always-on ones).
-TAG_COUNT = {"tiktok": 4, "youtube": 1, "instagram": 8, "facebook": 2}
+# YouTube keeps #Shorts plus one tag that actually describes the clip.
+TAG_COUNT = {"tiktok": 4, "youtube": 2, "instagram": 8, "facebook": 2}
 ALWAYS = {"tiktok": ["#fyp"], "youtube": ["#Shorts"], "instagram": [], "facebook": []}
 # YouTube titles read badly with emoji and CTAs; the rest like a light touch.
 EMOJI = {"tiktok": True, "youtube": False, "instagram": True, "facebook": False}
@@ -32,7 +33,63 @@ NICHE_TAGS = [
     "#clips", "#viral", "#trending", "#mustwatch", "#highlights",
     "#foryou", "#shorts", "#reels", "#watchtillend", "#storytime",
 ]
+# Words that would make a useless hashtag (#the, #official, #episode).
+STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "those", "these",
+    "you", "your", "yours", "his", "her", "hers", "its", "our", "ours",
+    "their", "was", "were", "are", "have", "has", "had", "not", "but",
+    "all", "any", "can", "will", "would", "could", "should", "just",
+    "into", "over", "out", "who", "what", "when", "where", "why", "how",
+    "here", "there", "then", "than", "also", "only", "much", "many",
+    "one", "two", "own", "same", "some", "more", "most", "very",
+    "really", "about", "after", "before", "again", "still", "even",
+    "back", "down", "off", "get", "got", "going", "went", "say", "said",
+    "see", "seen", "look", "like", "know", "think", "want", "need",
+    "make", "made", "take", "took", "come", "came", "first", "last",
+    "next", "end", "never", "ever", "nothing", "everything", "something",
+    "ep", "episode", "part", "full", "official", "video", "clip", "clips",
+    "hd", "4k", "new", "best", "top", "feat", "ft", "vs", "announcement",
+    "trailer", "teaser", "watch", "stream", "live",
+}
 _SEP = re.compile(r"\s*[|•·]\s*")
+
+
+def _uniq(tags: list[str]) -> list[str]:
+    """Drop repeats, including ones that differ only in case (#Shorts/#shorts)."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in tags:
+        k = t.lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(t)
+    return out
+
+
+def topical_tags(title: str = "", series: str = "", genre: str = "",
+                 limit: int = 2) -> list[str]:
+    """Tags people actually search for, taken from this clip.
+
+    A series name is the strongest signal (#dragnet), then the distinctive
+    words of the title, then the genre. Generic filler (#viral, #trending) only
+    fills what is left, so reach never comes at the cost of relevance.
+    """
+    out: list[str] = []
+    for text in (series or "", title or ""):
+        for word in re.findall(r"[A-Za-z][A-Za-z'\-]{2,}", text):
+            w = word.lower().strip("'-")
+            tag = "#" + re.sub(r"[^a-z0-9]", "", w)
+            if len(tag) < 4 or w in STOPWORDS or tag.lower() in {t.lower() for t in out}:
+                continue
+            out.append(tag)
+            if len(out) >= limit:
+                break
+        if len(out) >= limit:
+            break
+    g = (genre or "").strip().lower()
+    if g and g != "auto" and re.fullmatch(r"[a-z0-9]+", g) and "#" + g not in out:
+        out.append("#" + g)
+    return out[: limit + 1]
 
 
 def clean_title(title: str) -> str:
@@ -58,7 +115,7 @@ def _truncate(text: str, limit: int) -> str:
 
 
 def caption_for(platform: str, title: str, cfg: dict | None = None, key: str = "",
-                credit: str = "") -> str:
+                credit: str = "", genre: str = "", series: str = "") -> str:
     """Build the caption for one platform. `key` seeds the rotating choices.
 
     `credit` is an attribution line (e.g. "via streamex") for footage that comes
@@ -76,11 +133,16 @@ def caption_for(platform: str, title: str, cfg: dict | None = None, key: str = "
     limit = int(len_over.get(platform, MAX_LEN.get(platform, 200)))
     rng = random.Random(f"{key or head}|{platform}")
 
-    # hashtags: the network's always-on tag first, then a rotating niche mix
-    fixed = list(ALWAYS.get(platform, []))
-    pool = [t for t in (ccfg.get("niche_tags") or NICHE_TAGS) if t not in fixed]
+    # hashtags: the network's always-on tag, then tags drawn from this clip,
+    # then a rotating niche mix — in that order, so relevance beats filler
+    fixed = _uniq(list(ALWAYS.get(platform, [])))
+    taken = {t.lower() for t in fixed}
+    pool = [t for t in (ccfg.get("niche_tags") or NICHE_TAGS) if t.lower() not in taken]
     want = max(0, int(tag_over.get(platform, TAG_COUNT.get(platform, 3))) - len(fixed))
-    tags = fixed + rng.sample(pool, min(want, len(pool)))
+    topical = [t for t in topical_tags(head, series, genre)
+               if t.lower() not in taken | {p.lower() for p in pool}][:want]
+    rest = [t for t in pool if t.lower() not in {x.lower() for x in topical}]
+    tags = fixed + topical + rng.sample(rest, min(max(0, want - len(topical)), len(rest)))
 
     cta = ""
     if EMOJI.get(platform) and ccfg.get("emoji", True):

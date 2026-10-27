@@ -569,7 +569,9 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
                 tag = "token refreshed" if fresh else "token refresh failed"
                 print(f"[{ts()}] {platform} {tag} for {acct.get('label') or acct['id']}: {msg}")
             # every network gets its own length/tags/CTA instead of one shared line
-            caption = caption_for(platform, base, cfg, key=key, credit=_credit(cfg, item))
+            caption = caption_for(platform, base, cfg, key=key, credit=_credit(cfg, item),
+                                  genre=str(item.get("genre") or ""),
+                                  series=str(item.get("series") or ""))
             try:
                 res = POSTERS[platform].post(item["edited"], caption,
                                              accounts.resolved(platform, acct))
@@ -714,9 +716,25 @@ def cmd_youtube_auth(token_file: str | None = None) -> int:
     return 0
 
 
+def cmd_connect(args) -> int:
+    """Browser sign-in for TikTok/Meta. The password stays with the provider."""
+    from clipforge import oauth
+    redirect = (f"http://127.0.0.1:{args.port}/callback" if args.port else oauth.REDIRECT)
+    res = oauth.connect(args.platform, account_id=args.account, page=args.page,
+                        open_browser=not args.no_browser, redirect=redirect)
+    if not res.get("ok"):
+        print(f"connect failed: {res.get('error')}")
+        for p in res.get("pages") or []:
+            print(f"  page {p.get('id')}  {p.get('name')}")
+        return 1
+    print(res.get("summary", "connected"))
+    if res.get("warn"):
+        print(f"  note: {res['warn']}")
+    return 0
+
+
 def ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
-
 
 def _cgnat_from_ip_output(text: str) -> str | None:
     """Find a 100.64.0.0/10 address — the range Tailscale hands out."""
@@ -877,6 +895,14 @@ def main() -> int:
     dt.add_argument("--config", default=None)
     at = sub.add_parser("alert-test", help="send one alert now to check the webhook")
     at.add_argument("--config", default=None)
+    co = sub.add_parser("connect", help="sign in to TikTok / Meta in your browser and save "
+                                        "the tokens — no token pasting, no password stored")
+    co.add_argument("platform", choices=["tiktok", "instagram", "facebook"])
+    co.add_argument("--account", default="", help="account id to save into (default: primary)")
+    co.add_argument("--page", default="", help="Facebook page id when this login manages several")
+    co.add_argument("--port", type=int, default=0, help="local callback port (default 8790)")
+    co.add_argument("--no-browser", action="store_true", help="print the URL instead of opening it")
+    co.add_argument("--config", default=None)
     se.add_argument("--port", type=int, default=8787)
     se.add_argument("--host", default="127.0.0.1")
     se.add_argument("--every", type=float, default=0.0, metavar="HOURS",
@@ -904,6 +930,8 @@ def main() -> int:
         return cmd_once(cfg, args.limit, not args.no_post, args.max_posts, args.force)
     if args.cmd == "alert-test":
         return cmd_alert_test(cfg)
+    if args.cmd == "connect":
+        return cmd_connect(args)
     if args.cmd == "desktop":
         from clipforge.desktop import install_launcher, run_desktop
         if args.install:

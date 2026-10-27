@@ -15,8 +15,8 @@ class CaptionTests(unittest.TestCase):
     def test_youtube_stays_within_title_limit(self):
         c = caption_for("youtube", "A ridiculously long source title " * 8, ON, key="k1")
         self.assertLessEqual(len(c), 90)
-        self.assertTrue(c.endswith("#Shorts"))
-        self.assertEqual(tags(c), ["#Shorts"])
+        self.assertIn("#Shorts", tags(c))
+        self.assertLessEqual(len(tags(c)), 2, "YouTube gets #Shorts plus at most one real tag")
 
     def test_tiktok_gets_four_tags_and_a_cta(self):
         c = caption_for("tiktok", "Some moment", ON, key="k2")
@@ -59,6 +59,29 @@ class CaptionTests(unittest.TestCase):
     def test_disabled_uses_the_legacy_line(self):
         c = caption_for("tiktok", "Some moment", {"caption": {"enabled": False}}, key="k5")
         self.assertEqual(c, "Some moment #fyp #Shorts #reels")
+
+    def test_series_and_title_become_searchable_tags(self):
+        c = caption_for("tiktok", "Episode 4: the stakeout", ON, key="k7", series="Dragnet")
+        t = tags(c)
+        self.assertIn("#dragnet", t, "the series is the strongest search signal")
+        self.assertIn("#stakeout", t)
+        self.assertEqual(len(t), 4)
+
+    def test_useless_words_never_become_tags(self):
+        t = tags(caption_for("instagram", "The official full episode", ON, key="k8"))
+        for junk in ("#the", "#official", "#full", "#episode"):
+            self.assertNotIn(junk, t)
+
+    def test_genre_adds_a_tag_but_auto_does_not(self):
+        self.assertIn("#comedy", tags(caption_for("tiktok", "A quiet moment", ON,
+                                                 key="k9", genre="comedy")))
+        self.assertNotIn("#auto", tags(caption_for("tiktok", "A quiet moment", ON,
+                                                  key="k9", genre="auto")))
+
+    def test_no_tag_repeats_even_across_case(self):
+        t = [x.lower() for x in tags(caption_for("youtube", "Some shorts compilation",
+                                                ON, key="k10"))]
+        self.assertEqual(len(set(t)), len(t))
 
     def test_per_network_overrides(self):
         cfg = {"caption": {"enabled": True, "hashtags": {"tiktok": 2},

@@ -676,9 +676,10 @@ async function saveRecut(){
 // ==================== Setup & accounts (GUI linking) ====================
 const HOWTO = {
   tiktok: [
-    'Free developer account at <a href="https://developers.tiktok.com" target="_blank">developers.tiktok.com</a> → create an app.',
-    'Add the <b>Content Posting API</b> product and request the <b>video.publish</b> scope.',
-    'Generate an access token (long-lived) and paste it below, then Validate.'],
+    'One free app at <a href="https://developers.tiktok.com" target="_blank">developers.tiktok.com</a> serves every account — add the <b>Content Posting API</b> product with the <b>video.publish</b> scope.',
+    'In that app, register the redirect URI <code>http://127.0.0.1:8790/callback</code>, then save <b>app key</b> + <b>app secret</b> at the bottom of this card.',
+    'Press <b>Connect →</b> on an account: TikTok’s own login opens (email code, phone, 2FA — whatever that account uses). No password is stored here, and the token renews itself for 365 days.',
+    'TikTok only allows <b>public</b> posts from an audited app — until your app passes the content-posting audit, posts land privately.'],
   youtube: [
     'Free Google Cloud project → <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank">enable YouTube Data API v3</a>.',
     'OAuth consent screen → External → add your own Google account as a test user.',
@@ -686,13 +687,13 @@ const HOWTO = {
     'Paste that JSON below, <b>Save secret</b>, then hit <b>Connect YouTube</b> — a browser window opens to authorize. Free quota ≈ 6 uploads/day.'],
   instagram: [
     'Your IG account must be <b>Creator/Business</b> and linked to a Facebook Page (Meta Business Suite → Settings → Linked accounts).',
-    'Free app at <a href="https://developers.facebook.com" target="_blank">developers.facebook.com</a> → add the <b>Instagram Graph API</b> product.',
-    'Graph API Explorer → generate a long-lived <b>Page access token</b> for the page hosting the IG account.',
-    'Reels need the finished video at a public HTTPS URL — host on any free static host (Cloudflare R2, Netlify Drop) and set the base URL. No token = no IG posts.'],
+    'Free app at <a href="https://developers.facebook.com" target="_blank">developers.facebook.com</a> → add <b>Facebook Login</b> + the <b>Instagram Graph API</b> product, and register the redirect URI <code>http://127.0.0.1:8790/callback</code>.',
+    'Save <b>META_APP_ID</b> + <b>META_APP_SECRET</b> at the bottom of this card, then press <b>Connect →</b> — the app reads <b>/me/accounts</b> itself and files the page id + token.',
+    'Reels need the finished video at a public HTTPS URL — host on any free static host (Cloudflare R2, Netlify Drop) and set the base URL.'],
   facebook: [
-    'Free app at <a href="https://developers.facebook.com" target="_blank">developers.facebook.com</a> (type: Business).',
-    'Graph API Explorer → generate a user token with <b>pages_show_list</b> + <b>pages_manage_posts</b>.',
-    'Call <b>/me/accounts</b> with it — each row gives your numeric <b>Page ID</b> and that page’s own <b>Page token</b>. Paste both here.'],
+    'Free app at <a href="https://developers.facebook.com" target="_blank">developers.facebook.com</a> (type: Business) with <b>Facebook Login</b>, redirect URI <code>http://127.0.0.1:8790/callback</code>.',
+    'Save <b>META_APP_ID</b> + <b>META_APP_SECRET</b> at the bottom of this card.',
+    'Press <b>Connect →</b>: sign in once, and the app lists your pages, takes that page’s numeric id and token, and keeps the token renewed from the 60-day user token.'],
   stock: [
     'Free keys: <a href="https://www.pexels.com/api/" target="_blank">pexels.com/api</a> and <a href="https://pixabay.com/api/docs/" target="_blank">pixabay.com/api</a>.',
     'Free-license stock video — safe to post, no copyright risk. Works even with an empty sources list.'],
@@ -831,7 +832,8 @@ function acctBlock(key, a, s){
                title="max clips this account publishes per day (0 = no limit)"></label>
       <label class="empty"><input type="checkbox" ${a.enabled?'checked':''} onchange="acctSet('${key}','${a.id}',{enabled:this.checked})"> use in pipeline</label>
       ${a.token && a.token.can_refresh ? `<button onclick="refreshAcct('${key}','${a.id}')" title="mint a new access token now">Refresh token</button>` : ''}
-      ${key === 'youtube' ? '' : `<button onclick="saveAcct('${key}','${a.id}')">Save account</button>
+      ${key === 'youtube' ? '' : `<button class="primary" onclick="connectAcct('${key}','${a.id}')" title="opens TikTok's / Meta's own login page — nothing is typed into or stored by this app">Connect →</button>
+      <button onclick="saveAcct('${key}','${a.id}')">Save account</button>
       <button onclick="validateAcct('${key}','${a.id}')">Validate</button>
       ${a.is_default?'':`<button class="icon danger" onclick="delAcct('${key}','${a.id}')">Remove</button>`}
       <span class="msg" id="amsg-${a.id}">${acctMsgHTML(a.id)}</span>`}
@@ -1028,6 +1030,15 @@ async function ytConnect(id){
   refresh();
 }
 // -------- multi-account management --------
+async function connectAcct(key, id){
+  setAcctMsg(id, 'opening the sign-in page…');
+  try{
+    const r = await post('/api/setup/connect', {platform:key, account:id});
+    if(r.started) setAcctMsg(id, `browser opening — approve there and this account fills itself in · <a href="${r.log}" target="_blank">auth log</a>`, 'ok');
+    else setAcctMsg(id, esc(r.error||'could not start'), 'err');
+  }catch(e){ setAcctMsg(id, esc(String(e)), 'err'); }
+  refresh();
+}
 async function addAcct(key){
   const label = prompt(`Name this ${PLLBL[key]} account (e.g. "Main", "Sports clips")`);
   if(label === null) return;
@@ -1886,6 +1897,29 @@ class Handler(BaseHTTPRequestHandler):
             from . import tokens
             ok, msg = tokens.refresh(plat, aid)
             return self._json({"ok": ok, "msg": msg})
+        if self.path == "/api/setup/connect":
+            body = self._read_json()
+            plat = (body.get("platform") or "").strip()
+            if plat not in ("tiktok", "instagram", "facebook"):
+                return self._json({"started": False,
+                                   "error": "connect works for tiktok, instagram and facebook"}, 400)
+            proc = Handler.procs.get("connect")
+            if proc is not None and proc.poll() is None:
+                return self._json({"started": False,
+                                   "error": "a sign-in window is already open — finish it first"})
+            aid = (body.get("account") or "").strip()
+            logf = _open_log(Path(self.cfg["_paths"]["out"]).parent / "connect.log")
+            logf.write(f"\n===== connect {plat} {aid or 'primary'} {time.strftime('%F %T')} =====\n")
+            logf.flush()
+            cmd = [sys.executable, str(PROJECT / "main.py"), "connect", plat]
+            if aid:
+                cmd += ["--account", aid]
+            p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
+                                 start_new_session=True, cwd=str(PROJECT))
+            Handler.procs["connect"] = p
+            logf.close()
+            return self._json({"started": True, "log": "/logs/connect.log",
+                               "note": "your browser is opening the provider's sign-in page"})
         if self.path == "/api/setup/youtube/connect":
             sec, tok = _yt_files()
             if not sec.exists():
