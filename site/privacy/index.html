@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy Policy — KClips</title>
+<meta name="description" content="What KClips accesses, where it is stored, and how to have it deleted.">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/"><span class="dot"></span> KClips</a>
+    <nav class="main">
+      <a href="/">Overview</a>
+      <a href="/#how">How it works</a>
+      <a href="/#tiktok">TikTok</a>
+      <a href="/privacy/">Privacy Policy</a>
+      <a href="/terms/">Terms of Service</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+
+    <span class="updated">Effective 27 October 2026</span>
+    <h1>Privacy Policy</h1>
+
+    <p class="lede">KClips runs on your own computer. There is no KClips account, no KClips
+      server holding your videos, and no analytics or advertising trackers on this website.</p>
+
+    <div class="callout">
+      <p><strong>The short version.</strong> When you connect a TikTok account, KClips receives an
+        access token and a refresh token, plus your TikTok display name and avatar so the app can
+        show which account is connected. Those are stored only on your machine, in a file readable
+        only by your user account. KClips does not sell data, does not run advertising, and does
+        not send your information to us. You can revoke access from TikTok, or delete the
+        stored data yourself, at any time.</p>
+    </div>
+
+    <h2>1. Who is responsible</h2>
+    <p>
+      KClips is operated by an independent developer ("we", "us"). For the purposes of data
+      protection law, we are the controller of any personal data that reaches us, and you are the
+      controller of the data KClips processes on your own computer on your behalf. Contact:
+      <a href="mailto:orayliestorys@gmail.com">orayliestorys@gmail.com</a>.
+    </p>
+
+    <h2>2. What KClips accesses when you connect an account</h2>
+    <p>When you press <em>Connect</em> and approve the request on the platform's own authorisation
+      page, KClips receives:</p>
+    <ul>
+      <li><strong>From TikTok</strong> (<code>user.info.basic</code>): your TikTok
+        <code>open_id</code> (an app-specific identifier, not your username or phone number),
+        your display name and your avatar image URL.</li>
+      <li><strong>From TikTok</strong> (<code>video.publish</code>, <code>video.upload</code>):
+        the ability to upload and publish the video files and captions you select. The content
+        itself is data you choose to publish, not data we collect.</li>
+      <li><strong>Credentials for that authorisation</strong>: an access token (valid 24 hours)
+        and a refresh token (valid 365 days), which KClips uses to keep the connection alive
+        without asking you to sign in again.</li>
+    </ul>
+    <p>
+      If you also connect YouTube/Google or Meta/Instagram/Facebook accounts, KClips receives the
+      equivalent information for those platforms: an identifier for the connected channel or page,
+      its display name, and the tokens needed to publish to it.
+    </p>
+
+    <h3>What KClips never collects</h3>
+    <ul>
+      <li>Your TikTok, Google or Meta password. Sign-in happens on the platform's own page;
+        KClips only ever receives the token that comes back.</li>
+      <li>Your phone number, email address, contacts, direct messages, followers, watch history
+        or precise location.</li>
+      <li>Payment details — KClips does not process payments.</li>
+      <li>Analytics, advertising identifiers, or tracking cookies on this website. It is a set of
+        static pages: it sets no cookies and loads no third-party scripts.</li>
+    </ul>
+
+    <h2>3. Where your data is stored</h2>
+    <ul>
+      <li><strong>On your computer only.</strong> Tokens and any API keys you enter are written to
+        a local credential file (<code>secrets/credentials.json</code>) with permissions set so
+        that only your user account can read it.</li>
+      <li><strong>Not on our servers.</strong> We operate no database of users. Nothing is
+        uploaded to us; the only outbound traffic is the HTTPS requests to the platform you asked
+        KClips to publish to, and to the source you asked it to fetch from.</li>
+      <li><strong>Video files</strong> stay in your local data folder until you delete them.</li>
+    </ul>
+
+    <h2>4. Why we use it</h2>
+    <ul>
+      <li>to authenticate the account you connected, and to refresh that authorisation;</li>
+      <li>to upload and publish the specific clips you have chosen, to the specific account you
+        chose;</li>
+      <li>to show the connection status — which account is connected, and which platform features
+        it supports;</li>
+      <li>to avoid publishing the same clip twice, using a local record of what was already
+        published.</li>
+    </ul>
+    <p>We do not use this information for advertising, profiling or automated decision-making
+      about you.</p>
+
+    <h2>5. Sharing with third parties</h2>
+    <p>
+      We do not sell, rent or trade personal data, and we do not share it with data brokers or
+      advertising networks. Data leaves your computer only in these cases:
+    </p>
+    <ul>
+      <li><strong>The platform you publish to.</strong> The video, its caption and your token are
+        sent over HTTPS to the API of TikTok, Google (YouTube) or Meta. What that platform then
+        does with the content is governed by its own privacy policy — for TikTok, the
+        <a href="https://www.tiktok.com/legal/privacy-policy" target="_blank" rel="noopener">TikTok
+        Privacy Policy</a>.</li>
+      <li><strong>The source you fetch from</strong>, when you ask KClips to download a video you
+        have the right to use.</li>
+      <li><strong>Legal obligation.</strong> If we are compelled by valid legal process to
+        disclose information, we will do so, and will tell you unless we are prohibited from
+        doing so.</li>
+    </ul>
+
+    <h3>Google / YouTube — Limited Use</h3>
+    <p>
+      KClips's use of information received from Google APIs adheres to the
+      <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener">Google
+      API Services User Data Policy</a>, including the Limited Use requirements. Information
+      obtained through Google APIs is used only to provide the publishing feature you asked for,
+      is not transferred to others except as necessary to provide that feature or as required by
+      law, is not used for advertising, and is not read by humans unless you give explicit
+      permission, it is necessary for security or legal reasons, or it is required to provide
+      the feature.
+    </p>
+
+    <h2>6. How long it is kept</h2>
+    <ul>
+      <li><strong>Access token</strong>: 24 hours, then replaced automatically.</li>
+      <li><strong>Refresh token</strong>: up to 365 days, rotated each time it is used, or until
+        you revoke access.</li>
+      <li><strong>Stored credentials</strong>: until you delete them, disconnect the account, or
+        uninstall KClips.</li>
+      <li><strong>Local post history</strong> (a record of which clip went where, to prevent
+        duplicates): until you delete it.</li>
+    </ul>
+
+    <h2 id="delete">7. Your choices and how to delete your data</h2>
+    <p>You do not need to contact us to delete your data — you can do all of it yourself:</p>
+    <ul>
+      <li><strong>Revoke the app's access</strong> in TikTok: <em>Settings and privacy → Security
+        and permissions → Manage app permissions</em>, then remove KClips. The tokens stop working
+        immediately.</li>
+      <li><strong>Delete the stored tokens</strong> by disconnecting the account in KClips, or by
+        deleting the credentials file from the application's <code>secrets</code> folder.</li>
+      <li><strong>Delete the clips</strong> from your local data folder.</li>
+    </ul>
+    <p>
+      You may also email <a href="mailto:orayliestorys@gmail.com">orayliestorys@gmail.com</a> with
+      the subject "data deletion". Because KClips has no user database, we hold no copy of your
+      content to delete, but we will confirm in writing what, if anything, we hold and will delete
+      it within 30 days. You have the right to ask what data we hold about you, to have it
+      corrected or erased, to object to its processing, and to complain to your local data
+      protection authority.
+    </p>
+
+    <h2>8. Security</h2>
+    <p>
+      Tokens are stored with owner-only file permissions, and all traffic to platforms is over
+      HTTPS. No system is perfectly secure: if you believe the credentials on your machine have
+      been exposed, revoke the app's access on the platform, delete the local credentials file,
+      and connect the account again.
+    </p>
+
+    <h2>9. Children</h2>
+    <p>
+      KClips is not directed at children. It requires a social account that itself requires the
+      account holder to be at least 13 (or older where local law sets a higher age), and we do not
+      knowingly collect data from anyone below that age.
+    </p>
+
+    <h2>10. International transfers</h2>
+    <p>
+      Your data stays on your own computer. When you publish, the content and token are sent to
+      the platform's servers, which may be outside your country; those transfers are described in
+      that platform's privacy policy and governed by its safeguards.
+    </p>
+
+    <h2>11. Changes to this policy</h2>
+    <p>
+      If this policy changes, the new version appears on this page with a new effective date.
+      Material changes will be noted in the release notes of the application.
+    </p>
+
+    <h2 id="contact">12. Contact</h2>
+    <p>
+      <a href="mailto:orayliestorys@gmail.com">orayliestorys@gmail.com</a> — for privacy questions,
+      data requests, or anything in this policy.
+    </p>
+
+  </div>
+</main>
+
+<footer class="bottom">
+  <div class="wrap">
+    <div class="links">
+      <a href="/">Overview</a>
+      <a href="/terms/">Terms of Service</a>
+      <a href="mailto:orayliestorys@gmail.com">orayliestorys@gmail.com</a>
+    </div>
+    <p>KClips is an independent desktop tool. It is not affiliated with, endorsed by or
+      sponsored by TikTok, Google, YouTube, Instagram or Meta.</p>
+    <p>© 2026 KClips.</p>
+  </div>
+</footer>
+
+</body>
+</html>

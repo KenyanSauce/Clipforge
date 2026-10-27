@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KClips — turn long videos into vertical clips and publish them</title>
+<meta name="description" content="KClips is a desktop tool that cuts long videos into vertical clips and publishes them to the TikTok, YouTube, Instagram and Facebook accounts you own — using each platform's own official API.">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/"><span class="dot"></span> KClips</a>
+    <nav class="main">
+      <a href="#what">What it does</a>
+      <a href="#how">How it works</a>
+      <a href="#tiktok">TikTok</a>
+      <a href="#rights">Content rights</a>
+      <a href="/privacy/">Privacy Policy</a>
+      <a href="/terms/">Terms of Service</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+
+    <h1>Long video in. Vertical clips out. Published where you decide.</h1>
+    <p class="lede">
+      KClips is a desktop application that takes a long video from a source you have the
+      right to use, finds its strongest moments, cuts them to 9:16 for vertical feeds, and
+      publishes them to the social accounts you own through each platform's official
+      posting API.
+    </p>
+
+    <div class="cta-row">
+      <a class="button primary" href="#how">See how it works</a>
+      <a class="button" href="/privacy/">Privacy Policy</a>
+      <a class="button" href="/terms/">Terms of Service</a>
+    </div>
+
+    <h2 id="what">What it does</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>Finds the moment</h3>
+        <p>Scans a long recording for its self-contained highlights — a reveal, a punchline,
+          a strong statement — instead of cutting at fixed intervals.</p>
+      </div>
+      <div class="card">
+        <h3>Reframes to vertical</h3>
+        <p>Crops and zooms to 9:16 for TikTok, Reels and Shorts, with optional burned-in
+          captions and a watermark you choose.</p>
+      </div>
+      <div class="card">
+        <h3>Writes the caption</h3>
+        <p>Composes a caption and hashtags per platform, respecting each network's length,
+          tone and tagging conventions.</p>
+      </div>
+      <div class="card">
+        <h3>Publishes officially</h3>
+        <p>Uploads through TikTok's Content Posting API, the YouTube Data API, and the Meta
+          Graph API — no password sharing and no screen-scraping bots.</p>
+      </div>
+    </div>
+
+    <h2 id="how">How it works</h2>
+    <ol class="steps">
+      <li><strong>You add a source you are allowed to use.</strong> Either your own footage,
+        a recording whose owner invites clipping, or free-licence stock video. KClips ships
+        with a source list you control, and it will not fetch from anything else.</li>
+      <li><strong>KClips fetches the video</strong> and puts it through a pre-publish check —
+        audio present, picture not black, not a duplicate of something already posted.</li>
+      <li><strong>It cuts and reframes</strong> the best moments into vertical clips, using
+        FFmpeg on your own machine.</li>
+      <li><strong>You review the plan.</strong> By default KClips shows you exactly which clip
+        is going to which account, and waits for your go-ahead before anything is published.</li>
+      <li><strong>It publishes over HTTPS</strong> to each account you have connected, then
+        records what it posted so the same clip is never published twice.</li>
+    </ol>
+
+    <h2 id="tiktok">How TikTok accounts are connected</h2>
+    <p>
+      KClips uses TikTok's <strong>Login Kit</strong> and <strong>Content Posting API</strong>.
+      Pressing <em>Connect</em> opens TikTok's own authorisation page in your browser. You sign
+      in there, exactly as you normally would, and approve the scopes the app requests:
+    </p>
+    <ul>
+      <li><code>user.info.basic</code> — so KClips can show which TikTok account is connected.</li>
+      <li><code>video.publish</code> and <code>video.upload</code> — so KClips can post the clips
+        you have chosen to that account.</li>
+    </ul>
+    <div class="callout">
+      <p><strong>KClips never asks for, sees or stores your TikTok password.</strong> The sign-in
+        happens on TikTok's page. What KClips receives is an access token (valid 24 hours) and a
+        refresh token (valid 365 days), which are stored on your own computer, readable only by
+        your user account, so connected accounts keep working without you signing in again.</p>
+      <p>You can revoke access at any time from TikTok: <em>Settings and privacy → Security and
+        permissions → Manage app permissions</em>. You can also read how KClips handles your data
+        in the <a href="/privacy/">Privacy Policy</a>.</p>
+    </div>
+
+    <h2 id="rights">Content rights</h2>
+    <p>
+      KClips is built for people who make or license the video they publish. It does not
+      download from arbitrary websites, it does not strip watermarks, and it does not bypass any
+      platform's rules. Whatever you publish is your responsibility, and it must comply with the
+      rules of the platform you publish it to.
+    </p>
+
+    <h2>Questions</h2>
+    <p>
+      Write to <a href="mailto:orayliestorys@gmail.com">orayliestorys@gmail.com</a> — including
+      any request to delete data KClips holds about you.
+    </p>
+
+  </div>
+</main>
+
+<footer class="bottom">
+  <div class="wrap">
+    <div class="links">
+      <a href="/privacy/">Privacy Policy</a>
+      <a href="/terms/">Terms of Service</a>
+      <a href="mailto:orayliestorys@gmail.com">orayliestorys@gmail.com</a>
+    </div>
+    <p>KClips is an independent desktop tool. It is not affiliated with, endorsed by or
+      sponsored by TikTok, Google, YouTube, Instagram or Meta.</p>
+    <p>© 2026 KClips.</p>
+  </div>
+</footer>
+
+</body>
+</html>
