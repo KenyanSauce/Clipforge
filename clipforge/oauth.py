@@ -17,7 +17,6 @@ The exchange is the standard authorization code flow:
 TikTok access tokens last 24 h, but the refresh token lives 365 days and renews
 without a human, so a connected account keeps posting on its own.
 """
-import base64
 import hashlib
 import os
 import secrets as _rand
@@ -30,7 +29,8 @@ from . import accounts, creds
 
 PORT = int(os.environ.get("CLIPFORGE_OAUTH_PORT", "8790"))
 # Must match a redirect URI registered in the provider's app, character for
-# character — including the port.
+# character — including the port. TikTok accepts only localhost / 127.0.0.1
+# redirect URIs with an explicit port, which is exactly what this is.
 REDIRECT = os.environ.get("CLIPFORGE_OAUTH_REDIRECT",
                           f"http://127.0.0.1:{PORT}/callback")
 TIMEOUT_S = float(os.environ.get("CLIPFORGE_OAUTH_TIMEOUT", "300"))
@@ -48,10 +48,14 @@ PAGE_FIELDS = "id,name,access_token,instagram_business_account"
 
 
 def pkce_pair() -> tuple[str, str]:
-    """(verifier, S256 challenge) — TikTok requires PKCE for desktop apps."""
-    verifier = _rand.token_urlsafe(48)
-    digest = hashlib.sha256(verifier.encode()).digest()
-    return verifier, base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+    """(verifier, challenge) for TikTok's desktop flow.
+
+    Note the encoding: TikTok's desktop docs ask for the **hex** SHA-256 of the
+    verifier, not the base64url form RFC 7636 uses. Sending base64url is
+    rejected at the token endpoint, so this follows TikTok's spec.
+    """
+    verifier = _rand.token_urlsafe(48)      # 64 unreserved chars, 43-128 allowed
+    return verifier, hashlib.sha256(verifier.encode()).hexdigest()
 
 
 def tiktok_url(client_key: str, redirect: str, state: str, challenge: str) -> str:

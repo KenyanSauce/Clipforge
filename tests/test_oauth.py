@@ -1,5 +1,4 @@
 """The Connect flows: consent URL, local callback, token exchange, storage."""
-import base64
 import hashlib
 import json
 import os
@@ -31,12 +30,13 @@ class OAuthBase(unittest.TestCase):
 
 
 class UrlTests(unittest.TestCase):
-    def test_pkce_challenge_is_the_sha256_of_the_verifier(self):
+    def test_pkce_challenge_is_the_hex_sha256_tiktok_asks_for(self):
         verifier, challenge = oauth.pkce_pair()
-        want = base64.urlsafe_b64encode(
-            hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-        self.assertEqual(challenge, want)
-        self.assertNotIn("=", challenge)
+        self.assertEqual(challenge, hashlib.sha256(verifier.encode()).hexdigest())
+        self.assertRegex(challenge, r"^[0-9a-f]{64}$",
+                         "TikTok's desktop flow wants hex, not base64url")
+        self.assertGreaterEqual(len(verifier), 43)
+        self.assertLessEqual(len(verifier), 128)
         self.assertNotEqual(oauth.pkce_pair()[0], verifier)
 
     def test_tiktok_url_asks_for_publishing_and_uses_pkce(self):
