@@ -104,6 +104,107 @@ class LaunchFromAnywhereTests(unittest.TestCase):
             self.assertEqual(where, Path(M.__file__).resolve().parent,
                              f"{cmd} must chdir into the project, got {where}")
 
+    def test_secret_store_is_shared_by_desktop_and_web(self):
+        # `desktop` chdirs into the project but `serve` keeps the caller's
+        # directory. A relative secrets/ path would then save a secret in one
+        # place while the desktop window and pipeline runs read another.
+        import os
+        from unittest import mock
+        from clipforge import accounts, creds, webui
+        from clipforge.posters import youtube
+        start = Path(tempfile.mkdtemp())
+        cwd = os.getcwd()
+        keys = ("CLIPFORGE_CREDS_FILE", "CLIPFORGE_ACCOUNTS_FILE",
+                "GOOGLE_CLIENT_SECRETS_FILE", "YOUTUBE_TOKEN_FILE")
+        env = {k: os.environ.get(k) for k in keys}
+        try:
+            for k in keys:
+                os.environ.pop(k, None)
+            os.chdir(start)
+            project = Path(__file__).resolve().parent.parent
+            self.assertEqual(creds.store_path(), project / "secrets/credentials.json")
+            self.assertEqual(accounts.store_path(), project / "secrets/accounts.json")
+            sec, tok = webui._yt_files()
+            self.assertEqual(sec, project / "secrets/client_secret.json")
+            self.assertEqual(tok, project / "secrets/token_youtube.json")
+            with mock.patch.object(youtube, "CLIENT_SECRETS", "secrets/client_secret.json"), \
+                 mock.patch.object(youtube, "TOKEN_FILE", "secrets/token_youtube.json"):
+                self.assertEqual(youtube._client_secrets_path(), sec)
+                self.assertEqual(youtube._token_path(), tok)
+            override = start / "elsewhere.json"
+            with mock.patch.dict(os.environ, {"CLIPFORGE_CREDS_FILE": str(override)}):
+                self.assertEqual(creds.store_path(), override)
+        finally:
+            os.chdir(cwd)
+            for k, v in env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_config_and_data_paths_follow_the_install(self):
+        # `serve` keeps the caller's directory: the default config and a
+        # relative data_dir must still resolve inside the install, so every
+        # launch mode reads the same queue/state files.
+        import os
+        from clipforge.config import load_config
+        start = Path(tempfile.mkdtemp())
+        cwd = os.getcwd()
+        saved = os.environ.get("CLIPFORGE_CONFIG")
+        try:
+            os.environ.pop("CLIPFORGE_CONFIG", None)
+            os.chdir(start)
+            project = Path(__file__).resolve().parent.parent
+            raw = json.loads((project / "config.json").read_text()).get("data_dir", "data")
+            expected = Path(raw) if Path(raw).is_absolute() else project / raw
+            cfg = load_config()
+            self.assertTrue(Path(cfg["_paths"]["data"]).is_absolute())
+            self.assertEqual(Path(cfg["_paths"]["data"]), expected)
+            self.assertEqual(Path(cfg["_paths"]["state"]), expected / "state.json")
+            self.assertEqual(Path(cfg["_config_path"]), project / "config.json")
+
+            cfg_file = start / "custom.json"
+            cfg_file.write_text(json.dumps({"data_dir": "queue"}))
+            custom = load_config(str(cfg_file))
+            self.assertEqual(Path(custom["_paths"]["data"]), start / "queue")
+            self.assertEqual(Path(custom["_config_path"]), cfg_file)
+        finally:
+            os.chdir(cwd)
+            if saved is None:
+                os.environ.pop("CLIPFORGE_CONFIG", None)
+            else:
+                os.environ["CLIPFORGE_CONFIG"] = saved
+
+    def test_path_warnings_flag_settings_outside_the_install(self):
+        from clipforge.webui import _path_warnings
+        project = Path(__file__).resolve().parent.parent
+        inside = {"_config_path": project / "config.json",
+                  "_paths": {"data": project / "data"}}
+        self.assertEqual(_path_warnings(inside), [])
+        outside = {"_config_path": Path(tempfile.mkdtemp()) / "config.json",
+                   "_paths": {"data": Path(tempfile.mkdtemp()) / "data"}}
+        warnings = _path_warnings(outside)
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(all("outside the install" in w for w in warnings))
+
+    def test_dashboard_reports_data_and_state_paths(self):
+        from clipforge.webui import _state_payload
+        tmp = Path(tempfile.mkdtemp())
+        cfg = {"data_dir": str(tmp), "post": {}, "sources": {"whitelist": []},
+               "_paths": {"data": tmp, "raw": tmp / "raw", "out": tmp / "out",
+                          "state": tmp / "state.json"}}
+        payload = _state_payload(cfg)
+        self.assertEqual(Path(payload["paths"]["data"]), tmp)
+        self.assertEqual(Path(payload["paths"]["state"]), tmp / "state.json")
+        self.assertTrue(Path(payload["paths"]["state"]).is_absolute())
+
+    def test_dashboard_reports_the_secret_file_locations(self):
+        from clipforge import webui
+        paths = webui._secret_paths()
+        self.assertEqual(set(paths), {"credentials", "accounts", "client_secret"})
+        for name, path in paths.items():
+            self.assertTrue(Path(path).is_absolute(), f"{name} must be absolute: {path}")
+
     def test_plain_commands_keep_the_callers_directory(self):
         import os
         import sys

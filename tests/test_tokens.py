@@ -16,12 +16,12 @@ class TokenTests(unittest.TestCase):
         self._env = {k: os.environ.get(k) for k in
                      ("CLIPFORGE_ACCOUNTS_FILE", "CLIPFORGE_CREDS_FILE",
                       "CLIPFORGE_TOKEN_META", "TIKTOK_ACCESS_TOKEN", "TIKTOK_REFRESH_TOKEN",
-                      "TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET")}
+                      "TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET", "YOUTUBE_TOKEN_FILE")}
         os.environ["CLIPFORGE_ACCOUNTS_FILE"] = str(self.dir / "accounts.json")
         os.environ["CLIPFORGE_CREDS_FILE"] = str(self.dir / "credentials.json")
         os.environ["CLIPFORGE_TOKEN_META"] = str(self.dir / "token_meta.json")
         for k in ("TIKTOK_ACCESS_TOKEN", "TIKTOK_REFRESH_TOKEN",
-                  "TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET"):
+                  "TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET", "YOUTUBE_TOKEN_FILE"):
             os.environ.pop(k, None)
         self.calls = []
         self._real_post = tokens._http_post
@@ -121,6 +121,22 @@ class TokenTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertNotEqual(msg, "fresh")
         self.assertEqual(len(self.calls), 1)
+
+    def test_youtube_token_age_comes_from_the_token_file(self):
+        tok = self.dir / "youtube.json"
+        tok.write_text('{"token": "t", "refresh_token": "r"}')
+        os.environ["YOUTUBE_TOKEN_FILE"] = str(tok)
+        h = tokens.health("youtube", "default")
+        self.assertFalse(h["can_refresh"])   # Google tokens renew themselves
+        self.assertIsNotNone(h["age_h"])
+        self.assertLess(h["age_h"], 0.1)
+        self.assertIsNone(h["expires_in_h"])
+        self.assertFalse(h["old"])
+        old = time.time() - 40 * 24 * 3600
+        os.utime(tok, (old, old))
+        self.assertTrue(tokens.health("youtube", "default")["old"])
+        os.environ["YOUTUBE_TOKEN_FILE"] = str(self.dir / "missing.json")
+        self.assertIsNone(tokens.health("youtube", "default")["age_h"])
 
 
 class MetaRefreshTests(unittest.TestCase):
@@ -240,7 +256,10 @@ class PostingRefreshTests(unittest.TestCase):
             "post": {"approve": False, "max_per_day": 0, "spacing_minutes": 0, "max_per_run": 0,
                      "tiktok": {"enabled": True, "max_per_day": 2}},
             "caption": {"enabled": True},
-            "quality": {"enabled": False},
+            # the gate must stay ON for automatic publishing (publishing.py
+            # refuses an unreviewed auto pass); the clip file is absent, so the
+            # gate passes it without probing — these tests are about tokens
+            "quality": {"enabled": True},
         }
         self.st = State(self.cfg["_paths"]["state"])
         self.seen_tokens = []

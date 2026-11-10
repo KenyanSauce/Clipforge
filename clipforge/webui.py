@@ -17,6 +17,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import publishing
+
 PROJECT = Path(__file__).resolve().parent.parent
 
 # --- accounts & setup (GUI linking) ------------------------------------------
@@ -32,11 +34,41 @@ _PLATFORMS = {
 
 
 def _yt_files():
-    from .creds import store_path
-    sec = Path(os.environ.get("GOOGLE_CLIENT_SECRETS_FILE",
-                              str(store_path().parent / "client_secret.json")))
-    tok = Path(os.environ.get("YOUTUBE_TOKEN_FILE", "secrets/token_youtube.json"))
-    return sec, tok
+    """client_secret + primary token, resolved the same way every process does."""
+    from .accounts import default_token_file
+    from .creds import path_from_env
+    sec = path_from_env("GOOGLE_CLIENT_SECRETS_FILE", "secrets/client_secret.json")
+    return sec, default_token_file()
+
+
+def _secret_paths() -> dict:
+    """Exactly which files hold credentials — shown in the dashboard."""
+    from .accounts import store_path as _accounts_store
+    from .creds import store_path as _creds_store
+    sec, _tok = _yt_files()
+    return {"credentials": str(_creds_store()),
+            "accounts": str(_accounts_store()),
+            "client_secret": str(sec)}
+
+
+def _path_warnings(cfg: dict) -> list[str]:
+    """Settings/queue files outside the install make desktop and web diverge."""
+    def outside(value) -> bool:
+        try:
+            Path(value).resolve().relative_to(PROJECT)
+            return False
+        except (ValueError, OSError):
+            return True
+    out = []
+    cfg_path = cfg.get("_config_path")
+    if cfg_path and outside(cfg_path):
+        out.append(f"config {cfg_path} is outside the install — the desktop app "
+                   "and web dashboard may use different settings")
+    data = (cfg.get("_paths") or {}).get("data")
+    if data and outside(data):
+        out.append(f"data folder {data} is outside the install — the desktop app "
+                   "and web dashboard may use different queues")
+    return out
 
 # --- shared run/process registry --------------------------------------------
 _SCHED = {"every_h": 0.0, "paused": False, "next": 0.0, "wake": threading.Event()}
@@ -271,12 +303,15 @@ _GLANG = """<!doctype html>
     <div class="pill" id="tick">live</div>
   </header>
 
+  <div id="path-banner"></div>
+
   <div class="grid">
     <div class="card">
       <h2>Setup &amp; accounts <span id="setup-sum" style="float:right;text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
       <div id="setup-banner"></div>
       <div id="plat-rows"></div>
       <div id="stock-block"></div>
+      <div class="empty" id="secret-paths" style="margin-top:10px"></div>
       <div style="margin-top:18px;border-top:1px solid var(--line);padding-top:14px">
         <h2 style="margin-bottom:8px">Sources — channels you're allowed to clip</h2>
         <div id="sources"></div>
@@ -387,7 +422,7 @@ _GLANG = """<!doctype html>
     <div class="msg" id="viddata"></div>
   </dialog>
 
-  <footer>ClipForge — free autopost pipeline · state: data/state.json · nothing here posts without tokens (doctor validates them)</footer>
+  <footer>ClipForge — free autopost pipeline · state: see System health · nothing here posts without tokens (doctor validates them)</footer>
 </div>
 <script>
 const fmtChips = (posted, links={}) => Object.entries(posted||{}).map(([k,v]) => {
@@ -403,6 +438,10 @@ async function refresh(){
   try{
     const s = await (await fetch('/api/state')).json();
     document.getElementById('tick').textContent = 'live · ' + new Date(s.time).toLocaleTimeString();
+    const pw = s.path_warnings || [];
+    document.getElementById('path-banner').innerHTML = pw.length
+      ? `<div class="callout" style="border-color:#ffd16655;background:rgba(255,209,102,.10);margin-bottom:16px">⚠ ${pw.map(esc).join(' · ')}</div>`
+      : '';
     // scheduler card (auto-pilot: on/off + interval, persisted in config)
     const sc = s.scheduler;
     const schedEl = document.getElementById('sched');
@@ -435,7 +474,8 @@ async function refresh(){
     // queue table (sorted by results in the backend)
     const q = s.queue;
     allClips = q;  // preview()/editClip() look clips up here
-    const approveMode = c.approve;
+    // manual publishing = every clip needs your ✓; auto = the quality gate reviews it
+    const approveMode = c.mode === 'manual';
     // previews gallery (rendered, not-yet-expired clips)
     const avail = q.filter(r=>!r.expired);
     document.getElementById('strip').innerHTML = avail.length
@@ -453,16 +493,18 @@ async function refresh(){
         <td>${esc(r.title||'—')}${r.expired?' <span class="chip dim">expired</span>':''}</td>
         <td>${r.views ? `<b>${r.views.toLocaleString()}</b> views${r.likes?` · ${r.likes} ♥`:''}`
                      : (fmtChips(r.posted).match(/✓/)?'awaiting collect':'—')}</td>
-        <td>${fmtChips(r.posted, r.links)}${approveMode && !r.done ? `<span class="chip ${r.approved?'return':'warn'}">${r.approved?'approved':'needs ✓'}</span>` : ''}${r.gate_ok===false ? `<span class="chip ${r.gate_override?'dim':'warn'}" title="${esc((r.gate_reasons||[]).join(' · '))}">${r.gate_override?'gate overridden':'gate blocked'}</span>` : ''}</td>
-        <td>${approveMode && !r.done && !r.approved
-          ? `<button class="icon" onclick="approve('${r.key}');" title="Approve for posting">✅</button>` : ''}
+        <td>${fmtChips(r.posted, r.links)}${approveMode && !r.done ? `<span class="chip ${r.approved?'return':'warn'}">${r.approved?'approved':'needs ✓'}</span>` : ''}${r.review_in>0 ? `<span class="chip warn" title="Inside its review window — ✅ posts it now, 🗑 skips it">posts in ${r.review_in}m</span>` : ''}${r.gate_ok===false ? `<span class="chip ${r.gate_override?'dim':'warn'}" title="${esc((r.gate_reasons||[]).join(' · '))}">${r.gate_override?'gate overridden':'gate blocked'}</span>` : ''}</td>
+        <td>${!r.done && !r.approved && (approveMode || r.review_in>0)
+          ? `<button class="icon" onclick="approve('${r.key}');" title="${approveMode?'Approve for posting':'Post it now, without waiting out the review window'}">✅</button>` : ''}
            ${r.gate_ok===false && !r.gate_override ? `<button class="icon" onclick="gateOverride('${r.key}',true)" title="Quality gate blocked this clip — post it anyway">⚠</button>` : ''}
            ${r.views&&!r.expired ? `<button class="icon" onclick="reclip('${r.key}')" title="Winner! Cut more from this source">⏭</button>` : ''}
            ${!r.expired ? `<button class="icon" onclick="editClip('${r.key}')" title="Manual edit: trim + effects">✂</button>` : ''}
            <button class="icon danger" onclick="askDel('${r.key}')" title="Delete clip">🗑</button></td>
       </tr>`).join('')}</table>
       ${st.winners.length ? `<div class="empty">⭐ top performer${st.winners.length>1?'s':''}: ${st.winners.join(', ')} — ⏭ re-clips the source for more</div>` : ''}
-      ${approveMode ? `<div class="empty">Hold-for-approve is ON: nothing posts until you hit ✅, then <b>Post approved now</b>.</div>` : ''}`
+      ${c.mode_fallback ? `<div class="empty">⚠ Automatic publishing is held for your ✓ because the <b>quality gate</b> is switched off — turn it back on below to let the pipeline post on its own.</div>`
+        : (approveMode ? `<div class="empty">Manual publishing is ON: nothing posts until you hit ✅ on a clip, then <b>Post approved now</b>.</div>`
+        : `<div class="empty">Automatic publishing is ON: the next run posts queued clips by itself after the <b>quality gate</b> passes each one${c.review_minutes>0?`, holding it ${c.review_minutes} min first so you can ✅ it early or 🗑 skip it`:', with no review window (review min = 0)'}. Anything the gate blocks waits here for your ⚠ override.</div>`)}`
       : `<div class="empty">Nothing queued yet — run <b>once</b>, or add whitelist entries to config.json.</div>`;
     // config (c already declared above)
     const wl = c.whitelist.map(w=>`<span class="chip dim">${typeof w==='string'?w:w.url}</span>`).join(' ');
@@ -492,6 +534,7 @@ async function refresh(){
     const h = s.health || {};
     const ago = (h.last_post_h === null || h.last_post_h === undefined) ? 'never'
               : (h.last_post_h < 1 ? 'under an hour ago' : `${h.last_post_h}h ago`);
+    dataPaths = s.paths || {};
     document.getElementById('health').innerHTML = `
       <div class="stats">
         <div class="stat"><b>${ago}</b><span>since last successful post</span></div>
@@ -500,6 +543,10 @@ async function refresh(){
         <div class="stat"><b>${Object.keys(h.failed||{}).length}</b><span>failed posts</span></div>
         <div class="stat"><b>${h.state_mb ?? 0} MB</b><span>state · ${h.raw_mb ?? 0} MB raw sources</span></div>
       </div>
+      ${(s.paths && s.paths.state) ? `<div class="empty" style="margin-top:10px">queue <span class="mono">${esc(s.paths.state)}</span> · media <span class="mono">${esc(s.paths.out||'')}</span> · data <span class="mono">${esc(s.paths.data||'')}</span>
+        <button class="icon" id="copy-data-paths" onclick="copyDataPaths()" title="copy these file paths">${esc(dataCopyMsg||'📋 copy')}</button>
+        <button class="icon" onclick="openFolder('data')" title="open the data folder in your file manager">📂 open</button></div>` : ''}
+      <div id="health-path-warnings">${(s.path_warnings||[]).length ? `<div class="callout">⚠ ${s.path_warnings.map(esc).join(' · ')}</div>` : ''}</div>
       ${(h.token_warnings||[]).length ? `<div class="callout">⚠ ${h.token_warnings.map(esc).join(' · ')}</div>` : ''}
       ${(h.blocked||[]).length ? `<div class="empty">${h.blocked.length} clip(s) held by the quality gate — see Needs attention below.</div>` : ''}
       ${(!h.state_backup) ? `<div class="empty">No state backup yet — it is created on the next successful save.</div>` : ''}`;
@@ -715,6 +762,7 @@ const STOCKF = [
 const PLICON = {tiktok:'🎵',youtube:'▶️',instagram:'📸',facebook:'👥'};
 const PLLBL = {tiktok:'TikTok',youtube:'YouTube Shorts',instagram:'Instagram Reels',facebook:'Facebook Page'};
 let lastState = null;
+let secretPaths = {}, secretCopyMsg = '', dataPaths = {}, dataCopyMsg = '';
 const drafts = {}, platOn = {}, checkDraft = {};
 let credsSig = '', settingsSig = '', srcRows = null, srcServerJson = null, srcDirty = false;
 
@@ -739,9 +787,9 @@ function credField(c, name, label, type){
       ${tail}
     </span></div>`;
 }
-function platChips(key, p){
+function platChips(key, p, connectedText){
   const chips = [];
-  chips.push(p.connected ? '<span class="chip return">credentials saved</span>'
+  chips.push(p.connected ? `<span class="chip return">${connectedText||'credentials saved'}</span>`
                           : '<span class="chip warn">not connected</span>');
   chips.push(p.enabled ? '<span class="chip return">in pipeline</span>' : '<span class="chip dim">off</span>');
   if((p.account_count||1) > 1) chips.push(`<span class="chip dim">${p.account_count} accounts</span>`);
@@ -767,11 +815,12 @@ function saveBtns(key, extra=''){
 }
 const adk = (id, name) => `acct:${id}:${name}`;
 const acctMsg = {};
-function acctMsgHTML(id){ const m = acctMsg[id]; return m ? `<span class="${m.cls||''}">${m.html}</span>` : ''; }
-function setAcctMsg(id, html, cls=''){
-  acctMsg[id] = {html, cls};
-  const el = document.getElementById('amsg-' + id);
-  if(el) el.innerHTML = acctMsgHTML(id);
+const amk = (key, id) => `${key}:${id}`;  // account ids repeat across platforms
+function acctMsgHTML(key, id){ const m = acctMsg[amk(key, id)]; return m ? `<span class="${m.cls||''}">${m.html}</span>` : ''; }
+function setAcctMsg(key, id, html, cls=''){
+  acctMsg[amk(key, id)] = {html, cls};
+  const el = document.getElementById(`amsg-${key}-${id}`);
+  if(el) el.innerHTML = acctMsgHTML(key, id);
 }
 function acctCredField(key, a, name, label, type){
   const k = adk(a.id, name);
@@ -785,6 +834,13 @@ function acctCredField(key, a, name, label, type){
 }
 function tokenChip(a){
   const t = a.token || {};
+  if(!t.can_refresh && t.expires_in_h === null && t.age_h !== null && t.age_h !== undefined){
+    const age = t.age_h < 1 ? 'just saved'
+              : (t.age_h < 48 ? `${Math.round(t.age_h)}h old` : `${Math.round(t.age_h/24)}d old`);
+    const cls = t.old ? 'warn' : 'dim';
+    const tip = t.old ? ' title="older than 30 days — re-authorize this channel if posts start failing"' : '';
+    return `<span class="chip ${cls}"${tip}>token ${age}</span>`;
+  }
   if(!t.can_refresh && t.expires_in_h === null) return '<span class="chip dim">token age unknown</span>';
   if(t.can_refresh){
     const left = t.expires_in_h === null ? 'renews automatically'
@@ -794,12 +850,13 @@ function tokenChip(a){
   }
   return '';
 }
-function appKeyRow(s, names, label, hint, buttonLabel){
+function appKeyRow(s, names, psk, hint, buttonLabel){
   return `<div class="row" style="margin-top:8px">
     ${names.map(n=>`<label class="empty">${esc(n.replace(/_/g,' ').toLowerCase())}
       <input style="width:150px" value="${esc(dv(n))}" placeholder="${(s.creds[n]||{}).set?'saved — leave empty to keep':'not set'}" oninput="drafts['${n}']=this.value"></label>`).join('')}
-    <button onclick="saveAppKeys(${JSON.stringify(names).replace(/"/g,'&quot;')})">${esc(buttonLabel)}</button>
+    <button onclick="saveAppKeys(${JSON.stringify(names).replace(/"/g,'&quot;')}, '${psk}')">${esc(buttonLabel)}</button>
     <span class="empty">${hint}</span>
+    <span class="msg" id="amsg-${psk}-${names[0]}">${acctMsgHTML(psk, names[0])}</span>
   </div>`;
 }
 function acctChips(a){
@@ -807,21 +864,23 @@ function acctChips(a){
                          : `<span class="chip warn">missing: ${esc(a.missing.join(', '))}</span>`];
   chips.push(`<span class="chip ${a.max_per_day && a.posted_today>=a.max_per_day ? 'warn':'dim'}">${a.posted_today}/${a.max_per_day||'∞'} today</span>`);
   chips.push(tokenChip(a));
+  if(a.token && a.token.old) chips.push(`<a class="forget" onclick="event.stopPropagation();ytConnect('${a.id}',true)" title="this token is over 30 days old — open Google sign-in to renew it">re-authorize</a>`);
   if(!a.enabled) chips.push('<span class="chip dim">off</span>');
   if(a.is_default) chips.push('<span class="chip dim">primary</span>');
   return `<span class="platchips">${chips.join('')}</span>`;
 }
 function acctBlock(key, a, s){
   const fields = (CREDF[key]||[]).map(f=>acctCredField(key, a, f[0], f[1], f[2])).join('');
+  const oldToken = !!(a.token && a.token.old);
   const yt = key === 'youtube'
     ? `<div class="row" style="margin-top:8px">
-         <button class="primary" onclick="ytConnect('${a.id}')">Connect this channel →</button>
-         <span class="empty">opens Google sign-in and saves a token for <b>${esc(a.label)}</b></span>
+         <button class="primary" onclick="ytConnect('${a.id}',${oldToken?'true':'false'})">${oldToken?'Re-authorize this channel →':'Connect this channel →'}</button>
+         <span class="empty">${oldToken?'this token is over 30 days old — sign in again to renew it':'opens Google sign-in and saves a token for <b>'+esc(a.label)+'</b>'}</span>
        </div>
        <div class="row" style="margin-top:6px">
          <button onclick="validateAcct('${key}','${a.id}')">Validate</button>
          ${a.is_default?'':`<button class="icon danger" onclick="delAcct('${key}','${a.id}')">Remove</button>`}
-         <span class="msg" id="amsg-${a.id}">${acctMsgHTML(a.id)}</span>
+         <span class="msg" id="amsg-${key}-${a.id}">${acctMsgHTML(key, a.id)}</span>
        </div>` : '';
   return `<details class="acct"><summary>👤 ${esc(a.label)} ${acctChips(a)}</summary>
     ${fields}${yt}
@@ -836,7 +895,7 @@ function acctBlock(key, a, s){
       <button onclick="saveAcct('${key}','${a.id}')">Save account</button>
       <button onclick="validateAcct('${key}','${a.id}')">Validate</button>
       ${a.is_default?'':`<button class="icon danger" onclick="delAcct('${key}','${a.id}')">Remove</button>`}
-      <span class="msg" id="amsg-${a.id}">${acctMsgHTML(a.id)}</span>`}
+      <span class="msg" id="amsg-${key}-${a.id}">${acctMsgHTML(key, a.id)}</span>`}
     </div>
     <div class="acctfilters">
       <label class="empty">only genres
@@ -866,7 +925,7 @@ function platBlock(s,key){
     ${key === 'tiktok' ? appKeyRow(s, ['TIKTOK_CLIENT_KEY','TIKTOK_CLIENT_SECRET'], 'tiktok',
         'shared by all accounts — lets the 24h access token renew itself', 'Save app keys') : ''}
     ${(key === 'facebook' || key === 'instagram') ? appKeyRow(s,
-        ['META_APP_ID','META_APP_SECRET','META_USER_TOKEN'], 'meta',
+        ['META_APP_ID','META_APP_SECRET','META_USER_TOKEN'], key,
         'shared Meta app + a user token — renews page tokens before their 60-day expiry', 'Save Meta keys') : ''}
     <div class="row" style="margin-top:10px">
       <label class="empty"><input type="checkbox" ${(key in platOn)?(platOn[key]?'checked':''):(p.enabled?'checked':'')} onchange="chgPlat('${key}',this.checked)"> include in pipeline runs</label>
@@ -877,7 +936,12 @@ function platBlock(s,key){
 function ytBlock(s){
   const p = s.platforms.youtube;
   const hasSecret = !p.missing.includes('client_secret.json');
-  return `<details><summary>${PLICON.youtube} ${PLLBL.youtube} ${platChips('youtube',p)}</summary>
+  const linked = (p.accounts||[]).filter(a=>a.ready).length;
+  const old = (p.accounts||[]).filter(a=>((a.token||{}).old)).length;
+  return `<details><summary>${PLICON.youtube} ${PLLBL.youtube} ${platChips('youtube',p,'channel connected')}
+    <span class="chip ${hasSecret?'return':'warn'}">${hasSecret?'client_secret saved':'client_secret missing'}</span>
+    ${linked>1?`<span class="chip dim">${linked} channels linked</span>`:''}
+    ${old?`<span class="chip warn" title="Google tokens older than 30 days may need re-authorizing">${old} token${old===1?'':'s'} older than 30d</span>`:''}</summary>
     <div class="howto"><ol>${HOWTO.youtube.map(x=>`<li>${x}</li>`).join('')}</ol></div>
     <div class="frow">
       <span class="fieldname">client_secret.json — one OAuth Desktop client shared by all your channels</span>
@@ -887,6 +951,7 @@ function ytBlock(s){
     <div class="row" style="margin-top:10px">
       <button onclick="saveYtSecret()">Save secret</button>
       <span class="empty">then use <b>Connect this channel</b> inside each account below — one token per channel</span>
+      <span class="msg" id="amsg-youtube-ytsecret">${acctMsgHTML('youtube', 'ytsecret')}</span>
     </div>
     ${(p.accounts||[]).map(a=>acctBlock('youtube', a, s)).join('')}
     <div class="row" style="margin-top:10px">
@@ -938,6 +1003,14 @@ function renderSetup(s, c){
     `${ready} account${ready===1?'':'s'} ready · ${on}/4 platforms in pipeline`;
   // banner: now = new Date(); not needed here
   renderBanner(s);
+  const sp = s.secret_paths || {};
+  secretPaths = sp;
+  const spEl = document.getElementById('secret-paths');
+  if(spEl) spEl.innerHTML = sp.credentials
+    ? `Credentials are stored at <span class="mono">${esc(sp.credentials)}</span> · accounts <span class="mono">${esc(sp.accounts||'')}</span> · Google client <span class="mono">${esc(sp.client_secret||'')}</span>
+       <button class="icon" id="copy-secret-paths" onclick="copySecretPaths()" title="copy these file paths">${esc(secretCopyMsg||'📋 copy')}</button>
+       <button class="icon" onclick="openFolder('secrets')" title="open the secrets folder in your file manager">📂 open</button>`
+    : '';
   const sig = JSON.stringify([s.creds, s.platforms]);
   if(sig !== credsSig && !setupBusy()){
     credsSig = sig;
@@ -948,7 +1021,7 @@ function renderSetup(s, c){
     restore();
     document.getElementById('stock-block').innerHTML = stockBlock(s);
   }
-  const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.approve, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality, c.alerts_webhook]);
+  const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.mode, c.mode_fallback, c.review_minutes, c.youtube_privacy, c.discover, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality, c.alerts_webhook]);
   if(sig2 !== settingsSig){
     settingsSig = sig2;
     document.getElementById('settings-row').innerHTML = `
@@ -957,10 +1030,13 @@ function renderSetup(s, c){
       <label class="empty">clips/run <input style="width:58px" type="number" min="1" max="10" value="${dv('set_cpr')===''?c.clips_per_run:dv('set_cpr')}" oninput="drafts['set_cpr']=this.value"></label>
       <label class="empty">min gap <input style="width:64px" type="number" min="0" max="1440" value="${dv('set_spacing')===''?c.spacing_minutes:dv('set_spacing')}" oninput="drafts['set_spacing']=this.value"></label>
       <label class="empty">max/run <input style="width:58px" type="number" min="0" max="20" value="${dv('set_maxrun')===''?c.max_per_run:dv('set_maxrun')}" oninput="drafts['set_maxrun']=this.value"></label>
-      <label class="empty"><input type="checkbox" ${checkbox('approve', c.approve)} onchange="chg('approve',this.checked)"> hold-for-approve</label>
+      <label class="empty" title="manual = nothing posts until you hit ✅ on a clip (recommended while an account is new) · auto = the pipeline posts on its own, but every clip must pass the quality gate first">publishing <select onchange="chg('mode',this.value)">${['manual','auto'].map(m=>`<option value="${m}" ${((('mode' in checkDraft) ? checkDraft['mode'] : c.mode)===m)?'selected':''}>${m==='manual'?'manual (you press ✅)':'automatic'}</option>`).join('')}</select></label>
       <label class="empty"><input type="checkbox" ${checkbox('hook_enabled', c.hook.enabled)} onchange="chg('hook_enabled',this.checked)"> hook voice</label>
       <label class="empty"><input type="checkbox" ${checkbox('subs_enabled', c.subs_enabled)} onchange="chg('subs_enabled',this.checked)"> captions</label>
       <label class="empty"><input type="checkbox" ${checkbox('karaoke_enabled', c.karaoke)} onchange="chg('karaoke_enabled',this.checked)"> karaoke</label>
+      <label class="empty" title="Automatic mode only: how long a fresh clip waits before it posts itself, so you can veto it. 0 = no review window, post as soon as the gate passes.">review min <input style="width:56px" type="number" min="0" max="1440" value="${dv('set_review')===''?c.review_minutes:dv('set_review')}" oninput="drafts['set_review']=this.value"></label>
+      <label class="empty" title="YouTube upload visibility. 'private' = a draft only you can see: an automatic run uploads it, you publish it by hand in Studio.">yt <select onchange="chg('youtube_privacy',this.value)">${['public','unlisted','private'].map(p=>`<option value="${p}" ${(c.youtube_privacy||'public')===p?'selected':''}>${p}</option>`).join('')}</select></label>
+      <label class="empty" title="Find footage by itself each run: searches the genres below and accepts only Creative Commons / public-domain videos, credited in the caption. Leave it off if you only want the sources you listed."><input type="checkbox" ${checkbox('discover', c.discover)} onchange="chg('discover',this.checked)"> self-source</label>
       <label class="empty" title="Blocks silent, black, duplicate or blocklisted clips before they publish (override per clip in the queue)"><input type="checkbox" ${checkbox('quality_enabled', c.quality)} onchange="chg('quality_enabled',this.checked)"> quality gate</label>
       <label class="empty" title="Where failures and stalled runs are reported: any endpoint that takes a JSON body (Discord/Slack get {text}), or an ntfy topic like https://ntfy.sh/clipforge-yourname — no account or key needed, subscribe to that topic in the ntfy app">alerts <input style="width:240px" placeholder="https://ntfy.sh/your-topic" value="${esc(dv('set_alerts')===''?(c.alerts_webhook||''):dv('set_alerts'))}" oninput="drafts['set_alerts']=this.value"></label>
       <button class="ghost" onclick="testAlert()">send test</button>`;
@@ -1014,29 +1090,85 @@ async function savePlatform(key){
   refresh();
 }
 async function saveYtSecret(){
-  if(dv('_ytsecret')===''){ setAcctMsg('default','paste the client_secret.json contents first','err'); return; }
-  setAcctMsg('default', 'saving…');
-  const r = await post('/api/setup/creds', {values: {GOOGLE_CLIENT_SECRETS_DATA: dv('_ytsecret')}});
-  if(r.saved){ setAcctMsg('default','client_secret saved ✓ now click <b>Connect this channel</b>','ok'); drafts['_ytsecret']=''; }
-  else setAcctMsg('default', esc(r.error||'save failed'), 'err');
-  refresh();
+  const val = (dv('_ytsecret')||'').trim();
+  if(val===''){ setAcctMsg('youtube', 'ytsecret', 'paste the client_secret.json contents first', 'err'); return; }
+  const btn = [...document.querySelectorAll('button')].find(b=>b.getAttribute('onclick')==='saveYtSecret()');
+  if(btn) btn.disabled = true;  // a slow write must not queue up twice
+  setAcctMsg('youtube', 'ytsecret', 'saving…');
+  try{
+    const r = await post('/api/setup/creds', {values: {GOOGLE_CLIENT_SECRETS_DATA: val}});
+    if(r.saved && r.verified !== false){
+      delete drafts['_ytsecret'];
+      const ta = document.getElementById('yt-secret'); if(ta) ta.value = '';
+      setAcctMsg('youtube', 'ytsecret', 'client_secret saved ✓ now click <b>Connect this channel</b>', 'ok');
+      await refresh();  // pick up the new “already saved” state immediately
+    } else {
+      setAcctMsg('youtube', 'ytsecret', esc(r.error||'save failed — the server did not confirm it'), 'err');
+      refresh();
+    }
+  }catch(e){ setAcctMsg('youtube', 'ytsecret', esc(String(e)), 'err'); }
+  if(btn) btn.disabled = false;
 }
-async function ytConnect(id){
+async function writeClipboard(text){
+  let ok = false;
+  // execCommand first: the desktop window's WebKit supports it without a
+  // clipboard permission prompt. The Clipboard API is the fallback.
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  try{ ok = document.execCommand('copy'); }catch(e){ ok = false; }
+  ta.remove();
+  if(!ok && navigator.clipboard && navigator.clipboard.writeText){
+    try{
+      await Promise.race([
+        navigator.clipboard.writeText(text),
+        new Promise((_, reject)=>setTimeout(()=>reject(new Error('clipboard timeout')), 1200))
+      ]);
+      ok = true;
+    }catch(e){ ok = false; }
+  }
+  return ok;
+}
+async function copyPaths(kind, btnId){
+  const p = kind === 'data' ? (dataPaths||{}) : (secretPaths||{});
+  const pairs = kind === 'data'
+    ? [['queue', p.state], ['media', p.out], ['data', p.data]]
+    : [['credentials', p.credentials], ['accounts', p.accounts], ['client_secret', p.client_secret]];
+  const text = pairs.map(([k,v])=>`${k}: ${v||''}`).join('\\n');
+  const ok = await writeClipboard(text);
+  if(kind === 'data') dataCopyMsg = ok ? '✓ copied' : 'copy failed';
+  else secretCopyMsg = ok ? '✓ copied' : 'copy failed';
+  const btn = document.getElementById(btnId);
+  if(btn) btn.textContent = kind === 'data' ? dataCopyMsg : secretCopyMsg;
+  setTimeout(()=>{
+    if(kind === 'data') dataCopyMsg = ''; else secretCopyMsg = '';
+    const b = document.getElementById(btnId); if(b) b.textContent = '📋 copy';
+  }, 1600);
+}
+async function copySecretPaths(){ await copyPaths('secret', 'copy-secret-paths'); }
+async function copyDataPaths(){ await copyPaths('data', 'copy-data-paths'); }
+async function openFolder(which){
+  try{
+    const r = await post('/api/open', {which});
+    if(!r.opened) alert(r.error || 'could not open the folder');
+  }catch(e){ alert(String(e)); }
+}
+async function ytConnect(id, force){
   const who = id || 'default';
-  setAcctMsg(who, 'opening Google authorization…');
-  const r = await post('/api/setup/youtube/connect', id ? {account:id} : {});
-  if(r.started) setAcctMsg(who, `browser window should open — pick that channel — <a href="${r.log}" target="_blank">auth log</a>`, 'ok');
-  else setAcctMsg(who, esc(r.error||'failed'), 'err');
+  setAcctMsg('youtube', who, force ? 'opening Google authorization to renew this token…' : 'opening Google authorization…');
+  const r = await post('/api/setup/youtube/connect', Object.assign(id ? {account:id} : {}, force ? {reauthorize:true} : {}));
+  if(r.started) setAcctMsg('youtube', who, `browser window should open — pick that channel — <a href="${r.log}" target="_blank">auth log</a>`, 'ok');
+  else setAcctMsg('youtube', who, esc(r.error||'failed'), 'err');
   refresh();
 }
 // -------- multi-account management --------
 async function connectAcct(key, id){
-  setAcctMsg(id, 'opening the sign-in page…');
+  setAcctMsg(key, id, 'opening the sign-in page…');
   try{
     const r = await post('/api/setup/connect', {platform:key, account:id});
-    if(r.started) setAcctMsg(id, `browser opening — approve there and this account fills itself in · <a href="${r.log}" target="_blank">auth log</a>`, 'ok');
-    else setAcctMsg(id, esc(r.error||'could not start'), 'err');
-  }catch(e){ setAcctMsg(id, esc(String(e)), 'err'); }
+    if(r.started) setAcctMsg(key, id, `browser opening — approve there and this account fills itself in · <a href="${r.log}" target="_blank">auth log</a>`, 'ok');
+    else setAcctMsg(key, id, esc(r.error||'could not start'), 'err');
+  }catch(e){ setAcctMsg(key, id, esc(String(e)), 'err'); }
   refresh();
 }
 async function addAcct(key){
@@ -1060,16 +1192,16 @@ async function acctSet(key, id, fields){
 async function saveAcct(key, id){
   const values = {};
   (CREDF[key]||[]).forEach(f=>{ const v = dv(adk(id, f[0])); if(v !== '') values[f[0]] = v; });
-  if(!Object.keys(values).length){ setAcctMsg(id, 'type a value first', 'err'); return; }
-  setAcctMsg(id, 'saving…');
+  if(!Object.keys(values).length){ setAcctMsg(key, id, 'type a value first', 'err'); return; }
+  setAcctMsg(key, id, 'saving…');
   try{
     const r = await post('/api/accounts/creds', {platform:key, id, values});
     if(r.ok){
-      setAcctMsg(id, r.missing.length ? 'saved ✓ still missing: ' + esc(r.missing.join(', ')) : 'saved ✓ ready to post',
+      setAcctMsg(key, id, r.missing.length ? 'saved ✓ still missing: ' + esc(r.missing.join(', ')) : 'saved ✓ ready to post',
                  r.missing.length ? '' : 'ok');
       (CREDF[key]||[]).forEach(f=>delete drafts[adk(id, f[0])]);
-    } else setAcctMsg(id, esc(r.error||'failed'), 'err');
-  }catch(e){ setAcctMsg(id, esc(String(e)), 'err'); }
+    } else setAcctMsg(key, id, esc(r.error||'failed'), 'err');
+  }catch(e){ setAcctMsg(key, id, esc(String(e)), 'err'); }
   refresh();
 }
 async function acctAccepts(key, id, field, value){
@@ -1082,31 +1214,32 @@ async function acctAccepts(key, id, field, value){
   refresh();
 }
 async function refreshAcct(key, id){
-  setAcctMsg(id, 'refreshing…');
+  setAcctMsg(key, id, 'refreshing…');
   try{
     const r = await post('/api/accounts/refresh', {platform:key, id});
-    setAcctMsg(id, (r.ok?'✓ ':'✗ ') + esc(r.msg||''), r.ok?'ok':'err');
-  }catch(e){ setAcctMsg(id, esc(String(e)), 'err'); }
+    setAcctMsg(key, id, (r.ok?'✓ ':'✗ ') + esc(r.msg||''), r.ok?'ok':'err');
+  }catch(e){ setAcctMsg(key, id, esc(String(e)), 'err'); }
   refresh();
 }
-async function saveAppKeys(names){
+async function saveAppKeys(names, psk){
   const values = {};
+  const id = (names||[])[0] || 'appkeys';
   (names||[]).forEach(n=>{ if(dv(n)!=='') values[n]=dv(n); });
-  if(!Object.keys(values).length){ setAcctMsg('default','type the keys first','err'); return; }
+  if(!Object.keys(values).length){ setAcctMsg(psk, id, 'type the keys first', 'err'); return; }
   try{
     const r = await post('/api/setup/creds', {values});
-    if(r.saved){ setAcctMsg('default','app keys saved ✓ tokens can now renew themselves','ok');
+    if(r.saved){ setAcctMsg(psk, id, 'app keys saved ✓ tokens can now renew themselves', 'ok');
       Object.keys(values).forEach(n=>delete drafts[n]); }
-    else setAcctMsg('default', esc(r.error||'save failed'), 'err');
-  }catch(e){ setAcctMsg('default', esc(String(e)), 'err'); }
+    else setAcctMsg(psk, id, esc(r.error||'save failed'), 'err');
+  }catch(e){ setAcctMsg(psk, id, esc(String(e)), 'err'); }
   refresh();
 }
 async function validateAcct(key, id){
-  setAcctMsg(id, 'checking…');
+  setAcctMsg(key, id, 'checking…');
   try{
     const r = await post('/api/setup/validate', {platform:key, account:id});
-    setAcctMsg(id, esc(r.msg||'') + (r.ok===true?' ✓':''), r.ok===true?'ok':(r.ok===false?'err':''));
-  }catch(e){ setAcctMsg(id, esc(String(e)), 'err'); }
+    setAcctMsg(key, id, esc(r.msg||'') + (r.ok===true?' ✓':''), r.ok===true?'ok':(r.ok===false?'err':''));
+  }catch(e){ setAcctMsg(key, id, esc(String(e)), 'err'); }
   refresh();
 }
 async function validatePlat(key){
@@ -1143,7 +1276,8 @@ async function saveSettings(){
   const m = document.getElementById('cfgmsg');
   const body = {};
   const txt = [['set_watermark','watermark'],['set_maxpd','max_per_day'],['set_cpr','clips_per_run'],
-               ['set_spacing','spacing_minutes'],['set_maxrun','max_per_run'],['set_alerts','alerts_webhook']];
+               ['set_spacing','spacing_minutes'],['set_maxrun','max_per_run'],['set_alerts','alerts_webhook'],
+               ['set_review','review_minutes']];
   txt.forEach(([d,k])=>{ if(dv(d)!==''){ body[k] = (d==='set_watermark'||d==='set_alerts')?dv(d):Number(dv(d)); delete drafts[d]; } });
   m.textContent = 'saving…';
   const r = await saveConfig(body);
@@ -1327,21 +1461,55 @@ def _validate_platform(plat: str, account_id: str | None = None) -> dict:
     return _err(f"unknown platform {plat}")
 
 
+def _folder_targets(cfg: dict) -> dict:
+    """Folders the dashboard may reveal in the OS file manager (allowlist)."""
+    return {"secrets": Path(_secret_paths()["credentials"]).parent,
+            "data": Path(cfg["_paths"]["data"]),
+            "out": Path(cfg["_paths"]["out"])}
+
+
+def _open_folder(path: Path) -> tuple[bool, str]:
+    """Open a folder in the desktop file manager (browser or desktop app)."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        if sys.platform.startswith("win"):
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+        return True, ""
+    except (OSError, AttributeError) as e:
+        return False, f"could not open {path}: {e}"
+
+
+def _youtube_auth_cmd(account_id: str = "", force: bool = False) -> list[str]:
+    cmd = [sys.executable, str(PROJECT / "main.py"), "youtube-auth"]
+    if force:
+        cmd.append("--force")
+    if account_id:
+        from . import accounts as _accounts
+        cmd += ["--token-file", str(_accounts.token_file_for(account_id))]
+    return cmd
+
+
 def _save_credentials(body: dict) -> dict:
     """GUI account linking: save one or many named credentials.
 
     GOOGLE_CLIENT_SECRETS_DATA is special: the pasted client_secret.json is
     validated and written to secrets/client_secret.json, not stored raw."""
-    from .creds import KNOWN, set_many
+    from .creds import KNOWN, set_many, stored
     values = body.get("values") or {}
-    clear = [n for n in (body.get("clear") or []) if n]
+    if not isinstance(values, dict):
+        return {"saved": False, "error": "values must be an object of credential name → value"}
+    clear = [str(n) for n in (body.get("clear") or []) if n]
     if not values and not clear:
         return {"saved": False, "error": "nothing to save — type at least one value first"}
     data: dict = {}
     for name, value in values.items():
         if name not in KNOWN:
             return {"saved": False, "error": f"unknown credential {name}"}
-        value = (value or "").strip()
+        value = str(value or "").strip()
         if not value:
             continue
         if name == "GOOGLE_CLIENT_SECRETS_DATA":
@@ -1352,18 +1520,34 @@ def _save_credentials(body: dict) -> dict:
             if "installed" not in parsed and "web" not in parsed:
                 return {"saved": False, "error": "not a Google OAuth client file (needs 'installed' section)"}
             sec, _ = _yt_files()
-            sec.parent.mkdir(parents=True, exist_ok=True)
-            sec.write_text(json.dumps(parsed, indent=2, ensure_ascii=False))
             try:
-                os.chmod(sec, 0o600)
-            except OSError:
-                pass
+                sec.parent.mkdir(parents=True, exist_ok=True)
+                sec.write_text(json.dumps(parsed, indent=2, ensure_ascii=False))
+                try:
+                    os.chmod(sec, 0o600)
+                except OSError:
+                    pass
+            except OSError as e:
+                return {"saved": False, "error": f"could not write {sec}: {e}"}
+            if not sec.exists():  # never claim success the disk did not confirm
+                return {"saved": False, "error": f"the save did not stick — {sec} is missing"}
             continue
         data[name] = value
-    set_many(data, clear_empty=False)  # empty field = keep what's saved; clear button removes
-    if clear:
-        set_many({name: "" for name in clear}, clear_empty=True)
-    return {"saved": True}
+    try:
+        set_many(data, clear_empty=False)  # empty field = keep what's saved; clear button removes
+        if clear:
+            set_many({name: "" for name in clear}, clear_empty=True)
+    except OSError as e:
+        return {"saved": False, "error": f"could not write the credential store: {e}"}
+    # Confirm against the file itself (not the env-overlaid view): a save that
+    # silently did not stick must be reported, never shown as a green checkmark.
+    not_stuck = [name for name, value in data.items()
+                 if name not in clear and stored(name) != value]
+    still_there = [name for name in clear if stored(name)]
+    if not_stuck or still_there:
+        return {"saved": False,
+                "error": f"the save did not stick for {', '.join(not_stuck + still_there)}"}
+    return {"saved": True, "verified": True, "names": sorted(data)}
 
 
 def _save_config_updates(path: Path, body: dict) -> dict:
@@ -1380,8 +1564,17 @@ def _save_config_updates(path: Path, body: dict) -> dict:
             if url and not url.startswith("http"):
                 return {"saved": False, "error": "the alert webhook must be an http(s) URL"}
             raw.setdefault("alerts", {})["webhook_url"] = url
-        if "approve" in body:
-            raw.setdefault("post", {})["approve"] = bool(body["approve"])
+        if "mode" in body:
+            m = str(body["mode"] or "").strip().lower()
+            if m not in ("manual", "auto"):
+                return {"saved": False, "error": "publishing mode must be 'manual' or 'auto'"}
+            post = raw.setdefault("post", {})
+            post["mode"] = m
+            post.pop("approve", None)  # one switch, not two that can disagree
+        if "approve" in body:  # legacy dashboard/builds: approve:true means manual
+            post = raw.setdefault("post", {})
+            post["mode"] = "manual" if body["approve"] else "auto"
+            post.pop("approve", None)
         if "max_per_day" in body:
             v = int(body["max_per_day"])
             if not 0 <= v <= 100:
@@ -1407,6 +1600,20 @@ def _save_config_updates(path: Path, body: dict) -> dict:
             if not 0 <= v <= 20:
                 return {"saved": False, "error": "max per run must be 0-20 (0 = no cap)"}
             raw.setdefault("post", {})["max_per_run"] = v
+        if "review_minutes" in body:
+            v = float(body["review_minutes"])
+            if not 0 <= v <= 1440:
+                return {"saved": False, "error": "review window must be 0-1440 minutes (0 = post without review)"}
+            raw.setdefault("post", {})["review_minutes"] = v
+        if "discover" in body:
+            src = raw.setdefault("sources", {}).setdefault("discover", {})
+            src["enabled"] = bool(body["discover"])
+            src.setdefault("require_cc", True)  # the UI may not soften the licence guard
+        if "youtube_privacy" in body:
+            v = str(body["youtube_privacy"] or "").strip().lower()
+            if v not in ("public", "unlisted", "private"):
+                return {"saved": False, "error": "YouTube visibility must be public, unlisted or private"}
+            raw.setdefault("post", {}).setdefault("youtube", {})["privacy"] = v
         if "quality_enabled" in body:
             raw.setdefault("quality", {})["enabled"] = bool(body["quality_enabled"])
         if "stock_enabled" in body:
@@ -1477,9 +1684,21 @@ def _save_config_updates(path: Path, body: dict) -> dict:
     return {"saved": True}
 
 
+def _config_file(cfg: dict | None, config_path: str | None = None) -> Path:
+    """The config file this process should actually read and write.
+
+    `serve` may be launched from any directory, so never fall back to a bare
+    relative "config.json" (that would edit a file next to the shell instead of
+    the one the dashboard loaded). An explicit --config wins, then the resolved
+    path recorded by load_config(), then the project default.
+    """
+    chosen = config_path or (cfg or {}).get("_config_path") or os.environ.get("CLIPFORGE_CONFIG")
+    return Path(chosen) if chosen else PROJECT / "config.json"
+
+
 def _apply_config(handler, body: dict) -> dict:
     """Persist GUI settings via _save_config_updates, then hot-reload Handler.cfg."""
-    res = _save_config_updates(handler.config_path or Path("config.json"), body)
+    res = _save_config_updates(handler.config_path or _config_file(handler.cfg), body)
     if res.get("saved"):
         try:
             from .config import load_config
@@ -1529,6 +1748,7 @@ def _state_payload(cfg: dict) -> dict:
             "approved": bool(v.get("approved")),
             "thumb": bool(v.get("thumb")),
             "expired": not Path(v.get("edited", "")).exists(),
+            "review_in": publishing.review_minutes_left(cfg, v),
             "gate_ok": (v.get("gate") or {}).get("ok"),
             "gate_reasons": (v.get("gate") or {}).get("reasons") or [],
             "gate_override": bool(v.get("gate_override")),
@@ -1550,7 +1770,12 @@ def _state_payload(cfg: dict) -> dict:
         "hook": cfg.get("hook", {}),
         "music": cfg.get("edit", {}).get("music", {}).get("path") if cfg.get("edit", {}).get("music") else None,
         "karaoke": cfg.get("edit", {}).get("karaoke", {}).get("enabled", False),
-        "approve": bool(cfg.get("post", {}).get("approve")),
+        "mode": publishing.effective(cfg),
+        "mode_fallback": publishing.gate_off_fallback(cfg),
+        "review_minutes": float((cfg.get("post") or {}).get("review_minutes", 30) or 0),
+        "discover": bool(((cfg.get("sources") or {}).get("discover") or {}).get("enabled")),
+        "youtube_privacy": str(((cfg.get("post") or {}).get("youtube") or {})
+                               .get("privacy") or "public"),
         "watermark": cfg.get("edit", {}).get("watermark"),
         "alerts_webhook": (cfg.get("alerts") or {}).get("webhook_url", ""),
         "genres": _genre_mix(cfg),
@@ -1586,6 +1811,11 @@ def _state_payload(cfg: dict) -> dict:
     from . import learn
     payload["creds"] = masked_snapshot()
     payload["platforms"] = _platform_status(cfg, posted_today_acct)
+    payload["secret_paths"] = _secret_paths()
+    payload["paths"] = {"data": str(cfg["_paths"]["data"]),
+                        "state": str(cfg["_paths"]["state"]),
+                        "out": str(cfg["_paths"]["out"])}
+    payload["path_warnings"] = _path_warnings(cfg)
     payload["insights"] = learn.summary(st)  # which hooks are earning views
     from . import metrics as _metrics
     payload["pages"] = _metrics.page_summary(st)  # which page earns the views
@@ -1837,6 +2067,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"started": True, "key": key, "log": "/logs/recut.log"})
         if self.path == "/api/setup/creds":
             return self._json(_save_credentials(self._read_json()))
+        if self.path == "/api/open":
+            body = self._read_json()
+            which = (body.get("which") or "").strip().lower()
+            target = _folder_targets(self.cfg).get(which)
+            if target is None:
+                return self._json({"opened": False, "error": "unknown folder"}, 400)
+            ok, err = _open_folder(target)
+            return self._json({"opened": ok, "path": str(target),
+                               **({"error": err} if err else {})})
         if self.path == "/api/setup/validate":
             body = self._read_json()
             plat = (body.get("platform") or "").strip()
@@ -1936,13 +2175,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"started": False, "error": "an authorization window is already open"})
             body = self._read_json()
             aid = (body.get("account") or "").strip()
+            force = bool(body.get("reauthorize"))
             logf = _open_log(Path(self.cfg["_paths"]["out"]).parent / "ytauth.log")
-            logf.write(f"\n===== youtube connect {aid or 'primary'} {time.strftime('%F %T')} =====\n")
+            logf.write(f"\n===== youtube {'re-authorize' if force else 'connect'} {aid or 'primary'} {time.strftime('%F %T')} =====\n")
             logf.flush()
-            cmd = [sys.executable, str(PROJECT / "main.py"), "youtube-auth"]
-            if aid:
-                from . import accounts as _accounts
-                cmd += ["--token-file", str(_accounts.token_file_for(aid))]
+            cmd = _youtube_auth_cmd(aid, force)
             p = subprocess.Popen(
                 cmd, stdout=logf, stderr=subprocess.STDOUT,
                 start_new_session=True, cwd=str(PROJECT))
@@ -2022,7 +2259,7 @@ def _retention_loop(cfg: dict) -> None:
 def serve(cfg: dict, host: str = "127.0.0.1", port: int = 8787,
           every_h: float = 0.0, config_path: str | None = None) -> None:
     Handler.cfg = cfg
-    Handler.config_path = Path(config_path or os.environ.get("CLIPFORGE_CONFIG", "config.json"))
+    Handler.config_path = _config_file(cfg, config_path)
     threading.Thread(target=_retention_loop, args=(cfg,), daemon=True).start()
     # Auto-pilot setting persists in config["schedule"]["every_h"] so a
     # dashboard toggle survives a restart; --every still wins when given.

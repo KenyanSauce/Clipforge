@@ -61,7 +61,8 @@ class State:
             "posted": {"tiktok": true, ...},
             "links": {"tiktok": "https://...", ...},
             "metrics": {"youtube": {"likes": 12, "views": 1000, ...}},
-            "approved": bool,           # for hold-for-approve mode
+            "approved": bool,           # manual ✓ (post mode "manual", or release a clip early)
+            "edited_at": epoch,         # render time: starts the auto review window
             "thumb": str|None,          # poster frame path
             "fetched_at": epoch         # last time this source was polled
         }
@@ -109,6 +110,8 @@ class State:
 
     def mark_edited(self, key: str, out_path: str) -> None:
         self.d[key]["edited"] = out_path
+        # when it was rendered: the optional auto-mode review window counts from here
+        self.d[key]["edited_at"] = int(time.time())
         self._save()
 
     def set_posted(self, key: str, platform: str, ok: bool, url: str = "",

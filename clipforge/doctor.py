@@ -1,5 +1,4 @@
 """`main.py doctor` — verify deps and every poster credential before a live run."""
-import os
 from collections import Counter
 from pathlib import Path
 from shutil import which
@@ -85,7 +84,8 @@ def run_doctor() -> int:
         print(f"  tiktok:         {label}: {'token VALID' if r.ok else f'TOKEN REJECTED (HTTP {r.status_code})'}"
               f" ({len(tiktok)} ready account(s))")
 
-    sec = Path(os.environ.get("GOOGLE_CLIENT_SECRETS_FILE", "secrets/client_secret.json"))
+    from . import creds as _creds
+    sec = _creds.path_from_env("GOOGLE_CLIENT_SECRETS_FILE", "secrets/client_secret.json")
     tok_y = _accounts.default_token_file()
     if not sec.exists() or not tok_y.exists():
         print("  youtube:        missing client_secret/token file -> dashboard Setup & accounts (paste JSON, Connect this channel) or `python main.py youtube-auth`")
@@ -125,6 +125,19 @@ def run_doctor() -> int:
             warn += 1
         else:
             print(f"  post cap:      OK ({int(max_day)} posts/day{' — UNCAPPED' if not max_day else ''})")
+        from . import publishing
+        raw_mode = post.get("mode")
+        if raw_mode is not None and str(raw_mode).strip().lower() not in publishing.VALID:
+            print(f"  post.mode:     INVALID ({raw_mode!r} — use 'manual' or 'auto')")
+            warn += 1
+        elif publishing.gate_off_fallback(cfg):
+            print("  post.mode:     auto, but the quality gate is OFF — automatic "
+                  "publishing is held for your ✓ until it is switched back on")
+            warn += 1
+        elif publishing.automatic(cfg):
+            print("  publishing:    OK (auto — the quality gate reviews every clip before it posts)")
+        else:
+            print("  publishing:    OK (manual — nothing posts until you ✓ each clip)")
         keep_h = (cfg.get("storage") or {}).get("keep_hours", 24)
         if not (isinstance(keep_h, (int, float)) and keep_h > 0):
             print(f"  keep_hours:    INVALID ({keep_h!r} — must be > 0)")
@@ -178,6 +191,11 @@ def run_doctor() -> int:
             warn += 1
         else:
             print(f"  posters:       {', '.join(enabled)}")
+        from . import compliance
+        print("\n[compliance]")
+        for row in compliance.checks(cfg):
+            mark = {"risk": "✗", "warn": "⚠", "info": "·", "ok": "✓"}.get(row["level"], "·")
+            print(f"  {mark} {row['area']:<13} {row['message']}")
         q = cfg.get("quality") or {}
         if q.get("enabled", True):
             words = len(q.get("block_words") or [])

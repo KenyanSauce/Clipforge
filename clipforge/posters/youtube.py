@@ -9,26 +9,37 @@ Quota: 1 upload = 1600 units of the free 10,000/day, so ~6 uploads/day free
 import os
 from pathlib import Path
 
+from .. import creds
+
 CLIENT_SECRETS = os.environ.get("GOOGLE_CLIENT_SECRETS_FILE", "secrets/client_secret.json")
 TOKEN_FILE = os.environ.get("YOUTUBE_TOKEN_FILE", "secrets/token_youtube.json")
+
+
+def _client_secrets_path() -> Path:
+    """The pasted client_secret.json, anchored like the dashboard saves it."""
+    return creds.project_path(CLIENT_SECRETS)
+
+
+def _token_path(token_file: str | None = None) -> Path:
+    return creds.project_path(token_file or TOKEN_FILE)
 
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
           "https://www.googleapis.com/auth/youtube.readonly"]  # read = stats back
 
 
-def _creds(token_file: str | None = None):
+def _creds(token_file: str | None = None, force: bool = False):
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
     from google_auth_oauthlib.flow import InstalledAppFlow
 
-    token_path = Path(token_file or TOKEN_FILE)
+    token_path = _token_path(token_file)
     creds = None
-    if token_path.exists():
+    if token_path.exists() and not force:
         creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
     if creds and creds.expired and creds.refresh_token:
         creds.refresh(Request())
-    if not creds or not creds.valid:
-        flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRETS, SCOPES)
+    if force or not creds or not creds.valid:
+        flow = InstalledAppFlow.from_client_secrets_file(str(_client_secrets_path()), SCOPES)
         creds = flow.run_local_server(port=0)
         token_path.parent.mkdir(parents=True, exist_ok=True)
         token_path.write_text(creds.to_json())
@@ -39,21 +50,35 @@ def _creds(token_file: str | None = None):
     return creds
 
 
-def _service(token_file: str | None = None):
+def _service(token_file: str | None = None, force: bool = False):
     from googleapiclient.discovery import build
-    return build("youtube", "v3", credentials=_creds(token_file))
+    return build("youtube", "v3", credentials=_creds(token_file, force=force))
 
 
-def post(video_path: str, caption: str = "", account: dict | None = None) -> str:
-    if not Path(CLIENT_SECRETS).exists():
+PRIVACY = ("public", "unlisted", "private")
+
+
+def post(video_path: str, caption: str = "", account: dict | None = None,
+         opts: dict | None = None) -> str:
+    """Upload one clip. `opts["privacy"]` is public (default), unlisted or private.
+
+    `private` is the draft path: the upload lands in your channel's Studio as a
+    private video that only you can see, so you review it and publish by hand —
+    the safest setting while a channel has no history, and the only way to keep
+    an automatic run from going live on its own.
+    """
+    if not _client_secrets_path().exists():
         return "skip(no GOOGLE_CLIENT_SECRETS_FILE)"
     from googleapiclient.http import MediaFileUpload
 
+    privacy = str((opts or {}).get("privacy") or "public").strip().lower()
+    if privacy not in PRIVACY:
+        privacy = "public"
     token_file = (account or {}).get("YOUTUBE_TOKEN_FILE") or TOKEN_FILE
     body = {
         "snippet": {"title": (caption or "clip")[:90], "description": caption[:180],
                     "tags": ["shorts"], "categoryId": "22"},
-        "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
+        "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False},
     }
     media = MediaFileUpload(video_path, chunksize=8 * 1024 * 1024, resumable=True, mimetype="video/mp4")
     req = _service(token_file).videos().insert(part="snippet,status", body=body, media_body=media)
@@ -63,4 +88,5 @@ def post(video_path: str, caption: str = "", account: dict | None = None) -> str
             resp = req.next_chunk()
         except Exception as e:
             return f"fail(upload: {e})"
-    return f"ok(https://youtu.be/{resp['id']})"
+    url = f"https://youtu.be/{resp['id']}"
+    return f"ok({url})" if privacy == "public" else f"ok({url} {privacy})"

@@ -6,6 +6,7 @@
 """
 import argparse as ap
 import calendar
+import inspect
 import os
 import re
 import shutil
@@ -19,8 +20,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from clipforge.config import load_config, ensure_dirs
 from clipforge.state import State
-from clipforge import (accounts, alerts, housekeeping, learn, quality, tokens,
-                       watchdog, fetch as F, edit as E, subtitles as S)
+from clipforge import (accounts, alerts, discover, housekeeping, learn, publishing,
+                       quality, tokens, watchdog, fetch as F, edit as E, subtitles as S)
 from clipforge.caption import caption_for
 from clipforge.posters import POSTERS
 
@@ -74,12 +75,14 @@ def cmd_pull(cfg: dict, url: str, max_clips: int | None = None, genre: str = "au
     sid = str(info.get("id") or "paste").replace(":", "_")
     title = info.get("title") or url
     srcdir = Path(cfg["_paths"]["out"]) / sid
-    from clipforge.highlight import make_highlights
+    from clipforge.highlight import length_from_config, make_highlights
     st = State(cfg["_paths"]["state"])
     recent, _voice = _hook_history(st)
+    lo, hi = length_from_config(hcfg)
     outs = make_highlights(src, out_dir=str(srcdir),
                            max_clips=max(1, int(max_clips or hcfg.get("max_per_video", 2))),
                            min_score=hcfg.get("min_score", 0),
+                           min_seconds=lo, max_seconds=hi,
                            hook_cfg=cfg.get("hook"), genre=genre,
                            source_title=title,
                            music=cfg.get("edit", {}).get("music"),
@@ -212,6 +215,18 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
         watchdog.check(cfg, st)
         return 0
 
+    # 0) self-sourcing: find reusable footage for the configured genres, so a
+    # run does not depend on someone pasting a URL every day. Pasting still
+    # works (`main.py pull` / the dashboard box) and the whitelist still rules.
+    if discover.enabled(cfg):
+        found = discover.find(cfg, limit=discover.settings(cfg).get("per_run", 2), state=st)
+        if found:
+            print(f"[{ts()}] discovered {len(found)} reusable source(s): "
+                  + ", ".join(f"{e['genre']} · {e['source_name']}" for e in found))
+            cfg = discover.merge(cfg, found)
+        else:
+            print(f"[{ts()}] discovery is on but found nothing reusable this run")
+
     # 1) gather candidates that are not in state yet
     cands = (F.fetch_youtube_whitelist(cfg, limit * 2, state=st)
              + F.fetch_stock(cfg, limit * 2))
@@ -293,13 +308,15 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
             print(f"[{ts()}] {c['id']} too long for a short ({dur:.0f}s), highlights off -> skipped")
             continue
         if too_long:
-            from clipforge.highlight import make_highlights
+            from clipforge.highlight import length_from_config, make_highlights
             srcdir = Path(cfg["_paths"]["out"]) / c["id"].replace(":", "_")
             print(f"[{ts()}] {c['id']} is a long video ({dur:.0f}s) -> extracting top highlights")
             recent, _voice = _hook_history(st)
+            lo, hi = length_from_config(hcfg)
             outs = make_highlights(
                 dl, out_dir=str(srcdir),
                 max_clips=hcfg.get("max_per_video", 2), min_score=hcfg.get("min_score", 0),
+                min_seconds=lo, max_seconds=hi,
                 hook_cfg=cfg.get("hook"), source_title=c.get("title", ""), genre=genre,
                 music=cfg.get("edit", {}).get("music"),
                 karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
@@ -447,6 +464,29 @@ def _posted_today(st: State) -> dict[str, int]:
     return out
 
 
+def publish_opts(cfg: dict, platform: str) -> dict:
+    """Per-platform options a poster understands (today: YouTube visibility)."""
+    if platform != "youtube":
+        return {}
+    pc = (cfg.get("post") or {}).get("youtube") or {}
+    privacy = str(pc.get("privacy") or "public").strip().lower()
+    if privacy not in ("public", "unlisted", "private"):
+        privacy = "public"
+    return {"privacy": privacy}
+
+
+def _post_one(platform: str, path: str, caption: str, acct: dict, cfg: dict) -> str:
+    """Call a poster, passing `opts` only to the ones that accept it."""
+    poster = POSTERS[platform]
+    try:
+        params = inspect.signature(poster.post).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "opts" in params:
+        return poster.post(path, caption, acct, opts=publish_opts(cfg, platform))
+    return poster.post(path, caption, acct)
+
+
 def _credit(cfg: dict, item: dict) -> str:
     """Attribution line for licensed footage (caption.credit, e.g. 'via {source}')."""
     src = str(item.get("source_name") or "").strip()
@@ -473,10 +513,29 @@ def _default_account_cap(post_cfg: dict, platform: str) -> int:
 
 def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
                 hard_cap: int = 0) -> None:
-    """Post pending items (approve-gated when post.approve is on), remembering
+    """Post pending items (approve-gated in manual publishing mode), remembering
     the platform link/ID of every success so metrics can track results later."""
-    hold = bool(cfg["post"].get("approve"))
+    hold = publishing.requires_approval(cfg)
     pending = st.pending_posts(targets, require_approved=hold)
+    if pending and publishing.gate_off_fallback(cfg):
+        print(f"[{ts()}] publishing: {publishing.summary(cfg)}"
+              " — turn quality.enabled back on to publish automatically")
+    # optional review window: in automatic mode a fresh clip hands you a few
+    # minutes to look at it before it goes out on its own (post.auto_review)
+    in_review = 0
+    if not hold and pending:
+        waiting = []
+        for key, item in pending:
+            left = publishing.review_left(cfg, item)
+            if left > 0:
+                in_review += 1
+            else:
+                waiting.append((key, item))
+        if in_review:
+            mins = int(publishing.review_window_seconds(cfg) // 60)
+            print(f"[{ts()}] review window: {in_review} clip(s) still inside the "
+                  f"{mins} min window — ✓ one to post it now, or delete it to skip")
+        pending = waiting
     post_cfg = cfg["post"]
     # release pacing: one slot per spacing window, plus a per-run ceiling
     if pacing:
@@ -573,8 +632,8 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
                                   genre=str(item.get("genre") or ""),
                                   series=str(item.get("series") or ""))
             try:
-                res = POSTERS[platform].post(item["edited"], caption,
-                                             accounts.resolved(platform, acct))
+                res = _post_one(platform, item["edited"], caption,
+                                accounts.resolved(platform, acct), cfg)
             except Exception as e:
                 res = f"fail({e})"
             ok = res.startswith("ok(")
@@ -607,7 +666,9 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
     left = len(st.pending_posts(targets))
     if left:
         if hold:
-            print(f"[{ts()}] hold-for-approve: {left} clip(s) still queued for your ✓ in the dashboard")
+            print(f"[{ts()}] manual publishing: {left} clip(s) still queued for your ✓ in the dashboard")
+        elif in_review:
+            print(f"[{ts()}] {left} clip(s) queued ({in_review} inside the review window)")
         elif pacing:
             print(f"[{ts()}] {left} clip(s) held for the next release slot")
 
@@ -624,7 +685,7 @@ def _post_results(cfg: dict, st: State, targets: list[str]) -> list[dict]:
 
 
 def cmd_post(cfg: dict) -> int:
-    """Post now: everything pending (approved-only when hold-for-approve is on)."""
+    """Post now: everything pending (approved-only in manual publishing mode)."""
     ensure_dirs(cfg)
     st = State(cfg["_paths"]["state"])
     targets = [p for p, pc in cfg["post"].items() if isinstance(pc, dict) and pc.get("enabled")]
@@ -684,10 +745,13 @@ def cmd_reclip(cfg: dict, key: str) -> int:
     hcfg = cfg.get("long_video_highlights", {"enabled": True, "max_per_video": 2, "min_score": 0})
     srcdir = Path(cfg["_paths"]["out"]) / base.replace(":", "_")
     recent, _voice = _hook_history(st)
+    from clipforge.highlight import length_from_config
+    lo, hi = length_from_config(hcfg)
     outs = __import__("clipforge.highlight", fromlist=["make_highlights"]).make_highlights(
         dl, out_dir=str(srcdir),
         max_clips=hcfg.get("max_per_video", 2) + 1,
         min_score=hcfg.get("min_score", 0),
+        min_seconds=lo, max_seconds=hi,
         hook_cfg=cfg.get("hook"), source_title=item.get("title", ""), genre=genre,
         music=cfg.get("edit", {}).get("music"),
         karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
@@ -708,11 +772,12 @@ def cmd_reclip(cfg: dict, key: str) -> int:
     return 0
 
 
-def cmd_youtube_auth(token_file: str | None = None) -> int:
+def cmd_youtube_auth(token_file: str | None = None, force: bool = False) -> int:
+    from clipforge.accounts import default_token_file
     from clipforge.posters.youtube import _service
-    _service(token_file)
+    _service(token_file, force=force)
     print("YouTube OAuth ready — token saved to",
-          token_file or os.environ.get("YOUTUBE_TOKEN_FILE", "secrets/token_youtube.json"))
+          token_file or default_token_file())
     return 0
 
 
@@ -836,7 +901,7 @@ def main() -> int:
     p = ap.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("results", help="collect engagement metrics for posted clips, show winners")
-    sub.add_parser("post", help="post pending clips now (approve-gated if post.approve is on)")
+    sub.add_parser("post", help="post pending clips now (approve-gated in manual publishing mode)")
     rp = sub.add_parser("reclip", help="winners loop: cut more highlights from a winning clip's source")
     rp.add_argument("key", help="state key of the winning clip, e.g. yt:abc123#hl01")
     rp.add_argument("--config", default=None)
@@ -868,6 +933,8 @@ def main() -> int:
     ya = sub.add_parser("youtube-auth", help="authorize one YouTube channel (token per account)")
     ya.add_argument("--token-file", default=None,
                     help="where to save this account's OAuth token (default secrets/token_youtube.json)")
+    ya.add_argument("--force", action="store_true",
+                    help="renew an existing token: open Google sign-in even if the saved token still works")
     cs = sub.add_parser("check-source", help="will this URL work as a source, and which page feeds on it?")
     cs.add_argument("url")
     cs.add_argument("--genre", default="auto",
@@ -966,7 +1033,7 @@ def main() -> int:
     if args.cmd == "recut":
         return cmd_recut(cfg, args.key, args.start, args.dur, args.grade, not args.no_zoom)
     if args.cmd == "youtube-auth":
-        return cmd_youtube_auth(args.token_file)
+        return cmd_youtube_auth(args.token_file, args.force)
     if args.cmd == "check-source":
         from clipforge.sourcecheck import check as check_source
         return check_source(cfg, args.url, args.genre, args.content_type, args.series,
@@ -988,8 +1055,10 @@ def main() -> int:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(src, download=True)
             src = ydl.prepare_filename(info)
-        from clipforge.highlight import make_highlights, print_summary
+        from clipforge.highlight import length_from_config, make_highlights, print_summary
+        lo, hi = length_from_config(cfg.get("long_video_highlights"))
         rows = make_highlights(src, args.out_dir, args.max_clips, args.min_score,
+                               min_seconds=lo, max_seconds=hi,
                                hook_cfg=cfg.get("hook"), genre=args.genre,
                                source_title=Path(src).stem,
                                music=cfg.get("edit", {}).get("music"),

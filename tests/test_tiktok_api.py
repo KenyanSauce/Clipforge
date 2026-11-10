@@ -4,6 +4,7 @@ Everything here goes over real HTTP, so the request shape is what TikTok
 receives: the privacy_level enum, the error codes, and the upload headers.
 """
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -11,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+from clipforge import accounts, creds
 from clipforge.posters import tiktok
 
 
@@ -24,6 +26,7 @@ class FakeTikTok:
         self.init_status = init_status
         self.sent: dict | None = None
         self.upload_headers: dict | None = None
+        self.auth_headers: list[str | None] = []
         self.creator_calls = 0
         fake = self
 
@@ -39,6 +42,7 @@ class FakeTikTok:
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n) or b"{}")
+                fake.auth_headers.append(self.headers.get("Authorization"))
                 if "creator_info" in self.path:
                     fake.creator_calls += 1
                     return self._json(200, {"data": {"privacy_level_options": fake.options},
@@ -198,6 +202,43 @@ class PostabilityTests(unittest.TestCase):
             got = tiktok.postability("")
         probe.assert_not_called()
         self.assertEqual(got["privacy_options"], [])
+
+
+class SavedCredentialTests(unittest.TestCase):
+    """A token typed into the dashboard store is the token the poster sends."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self._patch = mock.patch.dict(os.environ, {
+            "CLIPFORGE_CREDS_FILE": str(self.tmp / "credentials.json"),
+            "CLIPFORGE_ACCOUNTS_FILE": str(self.tmp / "accounts.json"),
+            "CLIPFORGE_TOKEN_META": str(self.tmp / "token_meta.json"),
+        })
+        self._patch.start()
+        self._env_token = os.environ.pop("TIKTOK_ACCESS_TOKEN", None)
+        self.clip = self.tmp / "clip.mp4"
+        self.clip.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"x" * 500)
+
+    def tearDown(self):
+        self._patch.stop()
+        if self._env_token is not None:
+            os.environ["TIKTOK_ACCESS_TOKEN"] = self._env_token
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_token_saved_in_the_store_is_the_one_used_to_post(self):
+        creds.set_many({"TIKTOK_ACCESS_TOKEN": "tok-from-store"})
+        self.assertEqual(accounts.missing("tiktok", {"id": "default"}), [])
+        resolved = accounts.resolved("tiktok", {"id": "default"})
+        self.assertEqual(resolved["TIKTOK_ACCESS_TOKEN"], "tok-from-store")
+        fake = FakeTikTok()
+        try:
+            with fake.patch():
+                out = tiktok.post(str(self.clip), "hello", resolved)
+        finally:
+            fake.stop()
+        self.assertEqual(out, "ok(v_pub_file~1)")
+        self.assertIn("Bearer tok-from-store", fake.auth_headers)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ three questions that matter before leaving the thing running for weeks:
 """
 import time
 
-from . import accounts
+from . import accounts, publishing
 from .fetch import _due, _normalize_source
 from .state import State
 
@@ -37,7 +37,7 @@ def run(cfg: dict, out=print) -> int:
     st = State(cfg["_paths"]["state"])
     post = cfg.get("post") or {}
     targets = [p for p, pc in post.items() if isinstance(pc, dict) and pc.get("enabled")]
-    hold = bool(post.get("approve"))
+    hold = publishing.requires_approval(cfg)
     entries = [_normalize_source(w) for w in (cfg.get("sources", {}).get("whitelist") or [])]
 
     out("ClipForge plan — nothing is downloaded, rendered or posted by this command.")
@@ -58,7 +58,7 @@ def run(cfg: dict, out=print) -> int:
 
     # ---------------------------------------------------------------- queue ---
     out(f"\n[queue] {len(pending)} clip(s) waiting"
-        + (" — hold-for-approve is ON, only ✅ clips post" if hold else ""))
+        + (" — manual publishing is ON, only ✅ clips post" if hold else ""))
     if unapproved:
         out(f"  ({unapproved} more rendered clip(s) are waiting for ✅ in the dashboard)")
     used = _posted_today_by_account(st)
@@ -111,6 +111,15 @@ def run(cfg: dict, out=print) -> int:
     if max_run > 0 and budget > max_run:
         notes.append(f"per-run ceiling: an automatic run releases {max_run} at a time")
         budget = max_run
+    # automatic mode's optional review window holds fresh clips for a while, so
+    # they are not part of what the next run may release
+    in_window = [k for k, v in pending if publishing.review_left(cfg, v) > 0]
+    if in_window:
+        mins = publishing.review_window_seconds(cfg) / 60
+        notes.append(f"review window: {len(in_window)} clip(s) are still inside their "
+                     f"{mins:g} min window — they post themselves after that unless you "
+                     "✓ them or delete them first")
+        budget = max(0, budget - len(in_window))
     spacing = float(post.get("spacing_minutes", 0) or 0)
     last = _last_post_epoch(st)
     if spacing > 0 and last is not None:
@@ -122,6 +131,7 @@ def run(cfg: dict, out=print) -> int:
             budget = 0
     out(f"\n[would post] {min(budget, routable)} clip(s) on the next automatic run"
         + (f" · last post {_fmt_ago((time.time() - last) / 3600)}" if last else " · nothing posted yet"))
+    out(f"  · publishing mode: {publishing.summary(cfg)}")
     for note in notes:
         out(f"  · {note}")
     for platform, n in quota.items():

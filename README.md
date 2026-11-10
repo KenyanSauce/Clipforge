@@ -24,7 +24,7 @@ clipforge/
   learn.py           hook performance loop (learns which openers earn views)
   locking.py         cross-process posting lock (no double posts)
   fetch.py           yt-dlp whitelist + Pexels/Pixabay stock
-  highlight.py       one long video → its best 30–60 s moments (no LLM)
+  highlight.py       one long video → its best 62–95 s moments (no LLM)
   edit.py            9:16 crop, punch-in zoom, watermark (ffmpeg)
   subtitles.py       optional burned-in captions (faster-whisper)
   posters/           tiktok.py youtube.py instagram.py facebook.py
@@ -80,9 +80,9 @@ The same card contains the rest of the setup:
 - **Sources** — add/remove whitelisted channels (any yt-dlp URL, or
   `ytsearch3:topic`), pick a genre (`auto / ted / sitcom / action`), opt into
   full-episode posting, and set per-source poll pacing — all saved into
-  `config.json` for you.
+  `config.json` for you. **self-source** turns on genre discovery (below).
 - **Pipeline settings** — watermark text, daily post cap, clips per run,
-  hold-for-approve, hook voiceover, captions, karaoke: one click to save.
+  publishing mode (manual/automatic), hook voiceover, captions, karaoke: one click to save.
 - **Accounts** — up to **10 accounts per platform**, each with its own
   credentials, on/off switch and **posts/day** (0–10), all from the same card.
   Every account row shows how much of today's quota it has used.
@@ -208,10 +208,64 @@ The dashboard then ranks clips by views (⭐ top performer) and any viewed clip 
 refresh automatically after every `once` run (and after every post). Clips whose files were
 cleaned up after posting stay in the list with their metrics, marked **expired**.
 
-## Hold-for-approve (nothing posts until you say so)
+## Who publishes: you, or the pipeline (`post.mode`)
 
-Set `"post": {"approve": true}`. Clips render and queue, but nothing publishes until you hit ✅
-in the dashboard and press **Post approved now**. Great for your first week.
+A rendered clip only goes public through one of two reviewed paths. Pick one in
+**Pipeline settings → publishing** (or `"post": {"mode": "..."}`):
+
+- **`manual`** (default, and what to run first) — nothing publishes until you hit ✅ on a
+  clip in the dashboard, then **Post approved now**. You see every clip before it exists
+  on your page.
+- **`auto`** — the scheduled run publishes on its own, but every clip must first pass the
+  pre-publish quality gate: sane duration, audio present and audible, not mostly black,
+  not a near-duplicate of something you already published, no blocked words in the title.
+  A clip the gate blocks stays queued with the reason and a **Post anyway** override.
+
+Automatic mode also has an optional **review window** (`post.review_minutes`, default 30,
+set in Pipeline settings as *review min*). A fresh clip sits in the queue that long before
+it may publish itself — long enough to look at it and either ✅ it (post now) or 🗑 delete it
+(skip). Set it to `0` and clips go out as soon as the gate passes them: the gate still
+reviews every clip, you just stop being the second reviewer.
+
+**YouTube draft uploads**: set `post.youtube.privacy` to `private` (`public` / `unlisted` /
+`private`, also in Pipeline settings as *yt*). A `private` upload lands in your Studio as a
+draft only you can see, so an automatic run can do the uploading and you press publish —
+the lowest-risk setting for a new channel. Drafts earn nothing until you publish them.
+
+Both modes are reviewed — manual by you per clip, automatic by the gate per clip. There is
+one combination that would leave automatic publishing with no review at all, `mode: auto`
+with `quality.enabled: false`, and it is refused: the pass falls back to waiting for your ✅,
+logs why, and `doctor` flags it.
+
+`"post": {"approve": true}` still works as a legacy spelling of `mode: "manual"`; writing
+the mode in the dashboard replaces it.
+
+## Finding its own sources (`sources.discover`)
+
+You do not have to paste a URL every day, and you do not have to accept whatever a
+search returns either. With `sources.discover.enabled` on (dashboard: **self-source**),
+each run searches YouTube for the genres you configured and adds footage you may actually
+reuse:
+
+- the search is restricted to the Creative Commons filter, **and** each candidate's
+  licence is read from its own metadata — only Creative Commons / public domain is
+  accepted; an unreadable licence is skipped, never assumed;
+- accepted videos carry the uploader in `source_name`, so `caption.credit` prints
+  `via CC · <uploader>`;
+- discoveries are **per run** (`clipforge/discover.py` merges them into a copy of the
+  config), so a lucky find never silently becomes a permanent source;
+- ids already used are remembered in state, so the same video is not re-clipped.
+
+```json
+"discover": {
+  "enabled": true, "per_run": 2, "per_genre": 1, "require_cc": true,
+  "queries": {"movie": ["public domain full movie"], "ted": ["creative commons talk"]}
+}
+```
+
+`require_cc: false` is refused by `doctor` as a compliance risk, and the dashboard has no
+way to set it. **Pasting a specific video still works** and is unaffected: dashboard
+*Paste a URL* or `python main.py pull <url>` cuts that one video on demand.
 
 ## Poll pacing
 
@@ -224,14 +278,14 @@ Every rendered clip gets a poster frame (auto-grabbed ~35% in) shown in the dash
 
 ## Highlight mode (one video → its best clips)
 
-Turns ONE video into multiple 30–60 s virality-ranked clips — pure regex heuristics, no LLM, no API keys:
+Turns ONE video into multiple virality-ranked clips — pure regex heuristics, no LLM, no API keys:
 
 ```bash
 python main.py highlight "https://youtube.com/watch?v=VIDEO_ID"   # or a local .mp4
 python main.py highlight clip.mp4 --max-clips 3 --min-score 2
 ```
 
-Windows the transcript on sentence boundaries, scores each 30–60 s window (question openers, strong phrases, emotion words, laughter markers, speech-pace spikes, `!` density), and cuts the top ones to **1080×1920** center-crop mp4s with white/black-outline captions burned in via `drawtext` (bottom third). Prints a per-clip summary with durations + scores.
+Windows the transcript on sentence boundaries, scores each 62–95 s window (question openers, strong phrases, emotion words, laughter markers, speech-pace spikes, `!` density), and cuts the top ones to **1080×1920** center-crop mp4s with white/black-outline captions burned in via `drawtext` (bottom third). Prints a per-clip summary with durations + scores.
 
 Requires `pip install -r requirements-subtitles.txt` (faster-whisper tiny/int8, ~500 MB peak RAM; first run downloads the ≈75 MB model once). Windows users: install ffmpeg with `winget install Gyan.FFmpeg`.
 
@@ -267,8 +321,10 @@ still posts without the VO rather than crashing the run.
 ## Long-video videos are handled automatically
 
 A whitelisted upload longer than `max_source_duration_seconds` is never posted raw:
-Whisper transcribes it, the heuristic scorer finds its best 30–60 s windows
-(`long_video_highlights` in config.json — default top 2 per video), cuts them to
+Whisper transcribes it, the heuristic scorer finds its best 62–95 s windows
+(`long_video_highlights` in config.json — default top 2 per video;
+`min_clip_seconds` / `max_clip_seconds` set the window, and 62 s is the default
+because TikTok's Creator Rewards Program only pays for videos over a minute), cuts them to
 1080×1920 with captions, and queues those for the autoposters. Set
 `"enabled": false` to skip long videos entirely.
 
@@ -323,7 +379,7 @@ to paste, and which of your pages would accept the result. If no page accepts it
 it says so and why, before a single clip is cut.
 
 - **`content_type`** — how the download is used:
-  - `clip` (default) — find the best 30–60 s moment and cut it vertically.
+  - `clip` (default) — find the best 62–95 s moment and cut it vertically.
   - `promo` — a 15–25 s teaser: 3 cuts spread across the runtime, a hook line, a
     trailer voice-over, and a big **“COMING THIS MONDAY”** card (texts rotate
     from `formats.promo.ctas`).
@@ -567,6 +623,11 @@ file.
   how many clips one automatic run may publish. A backlog then trickles out over
   the next runs instead of dropping at once. Both are editable in the dashboard
   Pipeline settings; the manual **Post approved now** button bypasses pacing.
+- `post.review_minutes` (default 30, automatic mode only): how long a fresh clip
+  waits before it may publish itself, so you can ✅ or 🗑 it first. 0 = no review
+  window (the quality gate still checks every clip).
+- `post.youtube.privacy` (`public` / `unlisted` / `private`): `private` turns the
+  run into an uploader that leaves a draft in Studio for you to publish.
 - `storage.keep_hours` (default 24): finished videos stay previewable for a day
   after their last post, then their files are auto-deleted (state + metrics
   history are kept; rows show *expired*).
@@ -585,13 +646,14 @@ python main.py plan
 ```
 
 ```
-[queue] 2 clip(s) waiting — hold-for-approve is ON, only ✅ clips post
+[queue] 2 clip(s) waiting — manual publishing is ON, only ✅ clips post
   (1 more rendered clip(s) are waiting for ✅ in the dashboard)
   Blockbuster teaser        [promo · movie · Streamex] -> tiktok/Trailers
   The fax machine scene     [clip · sitcom · Corner Office] -> tiktok: the page that
                             accepts it is not ready (credentials missing or switched off)
 
 [would post] 0 clip(s) on the next automatic run · last post under an hour ago
+  · publishing mode: manual — nothing posts until you hit ✅ on a clip in the dashboard
   · release pacing: last post under an hour ago — an automatic run would wait 20 min
   ("Post now" in the dashboard ignores pacing)
 

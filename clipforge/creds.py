@@ -10,6 +10,7 @@ import os
 import threading
 from pathlib import Path
 
+PROJECT = Path(__file__).resolve().parent.parent
 _LOCK = threading.Lock()
 
 # Every credential the GUI can set: name -> where it is used
@@ -24,8 +25,25 @@ KNOWN = [
 ]
 
 
+def project_path(value: str | Path) -> Path:
+    """Resolve a file against the install, not the shell's current directory.
+
+    The desktop/tray entry points chdir into the project, but `serve` keeps the
+    caller's directory. Anchoring relative paths here means the dashboard, the
+    desktop window and every spawned pipeline run read and write one secrets/
+    folder no matter where the process was started from.
+    """
+    p = Path(value)
+    return p if p.is_absolute() else PROJECT / p
+
+
+def path_from_env(env_var: str, default: str) -> Path:
+    """A configurable file path; relative values stay inside the project."""
+    return project_path(os.environ.get(env_var, default))
+
+
 def store_path() -> Path:
-    return Path(os.environ.get("CLIPFORGE_CREDS_FILE", "secrets/credentials.json"))
+    return path_from_env("CLIPFORGE_CREDS_FILE", "secrets/credentials.json")
 
 
 def get(name: str) -> str | None:
@@ -42,12 +60,17 @@ def has(name: str) -> bool:
     return bool(get(name))
 
 
+def stored(name: str) -> str | None:
+    """The value in the store itself, ignoring environment overrides."""
+    return _load().get(name) or None
+
+
 def set_many(values: dict[str, str], clear_empty: bool = True) -> None:
     """Save credentials from the GUI. Empty value = remove that entry."""
     with _LOCK:
         data = _load()
         for name, value in (values or {}).items():
-            value = (value or "").strip()
+            value = str(value or "").strip()
             if value:
                 data[name] = value
             elif clear_empty:
@@ -79,11 +102,20 @@ def _load() -> dict:
 def _write(data: dict) -> None:
     p = store_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, indent=1))
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1))
     try:
-        os.chmod(p, 0o600)  # only the owner may read it
+        os.chmod(tmp, 0o600)  # only the owner may read it
     except OSError:
         pass
+    try:
+        os.replace(tmp, p)  # a crash can never leave a half-written store
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _mask(v: str) -> str:

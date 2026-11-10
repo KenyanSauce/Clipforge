@@ -7,23 +7,14 @@
         "genre": "movie",
         "content_type": "promo",
         "source_name": "Public domain (archive.org)",
-        "every": 24
-      },
-      {
-        "url": "https://archive.org/details/CarnivalofSouls",
-        "genre": "movie",
-        "content_type": "recap",
-        "source_name": "Public domain (archive.org)",
-        "every": 24
+        "every": 24.0
       },
       {
         "url": "https://archive.org/details/Dragnet1951",
-        "genre": "auto",
-        "content_type": "episode",
         "series": "Dragnet",
         "source_name": "Public domain (archive.org)",
         "pick": "random",
-        "every": 24
+        "every": 24.0
       }
     ],
     "_comment_whitelist": "Any source you have the right to use: a channel that invites clipping, a studio/library playlist, or a single movie/episode. Per source you can set content_type (clip = best moments, promo = 'coming this Monday' teaser with trailer voice + card, recap = montage of the best beats, full = the whole upload, episode = one series episode), genre (movie, series, action, ted, sitcom…), series (label used for routing), source_name (the library you license from — used for caption credit) and every (poll interval in hours).",
@@ -34,6 +25,42 @@
       "series": "",
       "source_name": "streamex",
       "every": 24
+    },
+    "discover": {
+      "enabled": true,
+      "per_run": 2,
+      "per_genre": 1,
+      "require_cc": true,
+      "_comment": "Self-sourcing: with this on, each run searches YouTube for the genres below and adds footage it may actually reuse. Only videos whose own metadata says Creative Commons or public domain are accepted, and the uploader is credited in the caption; anything with an unreadable licence is skipped. Discoveries are per-run (config.json is never rewritten), so they do not quietly become permanent sources. Leave require_cc on. The paste-a-URL box and the whitelist above still work exactly as before.",
+      "queries": {
+        "movie": [
+          "public domain full movie"
+        ],
+        "series": [
+          "public domain tv series episode"
+        ],
+        "comedy": [
+          "public domain comedy film"
+        ],
+        "action": [
+          "public domain action film"
+        ],
+        "sitcom": [
+          "public domain sitcom episode"
+        ],
+        "ted": [
+          "creative commons talk"
+        ],
+        "news": [
+          "creative commons news report"
+        ],
+        "celebrity": [
+          "creative commons interview"
+        ],
+        "auto": [
+          "public domain film"
+        ]
+      }
     },
     "stock": {
       "enabled": false,
@@ -57,9 +84,12 @@
   "long_video_highlights": {
     "enabled": true,
     "max_per_video": 2,
-    "min_score": 0
+    "min_score": 0,
+    "min_clip_seconds": 62,
+    "max_clip_seconds": 95
   },
-  "_comment_highlights": "When a whitelisted video exceeds max_source_duration_seconds, Whisper scores its best 30-60s moments and queues those for posting instead.",
+  "_comment_highlights": "When a whitelisted video exceeds max_source_duration_seconds, Whisper scores its best moments and queues those for posting instead.",
+  "_comment_clip_len": "Clip length in seconds (62-95 by default). TikTok's Creator Rewards Program only pays for videos of at least 1 minute, so the window starts just above it. Lower it (e.g. 30 and 60) if short-form reach matters more to you than TikTok payout — python main.py doctor flags the trade-off.",
   "hook": {
     "enabled": true,
     "voice": "en-US-ChristopherNeural",
@@ -164,14 +194,16 @@
     }
   },
   "post": {
-    "approve": false,
-    "max_per_day": 8,
+    "mode": "manual",
+    "_comment_mode": "Who publishes. 'manual' = nothing posts until you hit ✅ on a clip in the dashboard, then 'Post approved now' — recommended while your accounts are new. 'auto' = the pipeline publishes on its own schedule, but every clip must first pass the pre-publish quality gate (quality.enabled) and anything the gate blocks waits for your override in the queue. Both modes are reviewed: manual by you on every clip, auto by the gate on every clip. 'auto' with quality.enabled false is refused and falls back to manual.",
+    "max_per_day": 2,
     "_comment_max": "Daily safety cap: at most this many successful platform posts per calendar day (your 5–10/day target lives here). Set 0 to disable the cap.",
     "spacing_minutes": 20.0,
     "_comment_spacing": "Release pacing for automatic runs (auto-pilot / CI): wait at least this many minutes after the last post before releasing more, so a backlog doesn't all drop at once. 0 = no gap. Manual 'Post approved now' ignores it.",
-    "max_per_run": 3,
+    "max_per_run": 2,
     "_comment_max_run": "How many queued clips one automatic run may release (0 = no cap). Both pacing knobs live in the dashboard Pipeline settings too.",
-    "_comment_approve": "Hold-for-approve: when true, nothing posts until you press ✅ on a clip in the dashboard, then 'Post approved now'. Recommended for your first week.",
+    "review_minutes": 30.0,
+    "_comment_review": "Automatic mode only: how long a freshly rendered clip is held before it publishes itself, so you can look at it and either ✓ it (post now) or delete it (skip). 0 = no review window — clips post as soon as the quality gate passes them.",
     "_comment_accounts": "max_per_day is per ACCOUNT: how many clips this platform may publish on one calendar day (UTC). 1-10 is a healthy range, 0 = no per-account limit. The cap above still applies across all accounts combined.",
     "tiktok": {
       "enabled": false,
@@ -180,8 +212,10 @@
     },
     "youtube": {
       "enabled": false,
-      "max_per_day": 3
+      "max_per_day": 3,
+      "privacy": "public"
     },
+    "_comment_privacy": "YouTube upload visibility: 'public' (normal), 'unlisted', or 'private' = draft — the clip lands in your Studio as a private video only you can see, so an automatic run can upload it and you publish by hand after checking it. Draft uploads earn nothing until you publish them.",
     "instagram": {
       "enabled": false,
       "max_per_day": 3

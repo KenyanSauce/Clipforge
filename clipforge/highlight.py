@@ -24,8 +24,12 @@ OPENERS = (
 )
 STRONG_STOP = re.compile(r"[.!?]\s*$")
 
-MAX_CLIP_SECONDS = 60
-MIN_CLIP_SECONDS = 30
+# TikTok's Creator Rewards Program only pays for videos of at least 1 minute, so
+# the default window sits just above it (62-95 s) instead of the old 30-60 s.
+# Configurable via long_video_highlights.{min,max}_clip_seconds — drop back to
+# 30/60 if reach matters more to you than monetisation.
+MAX_CLIP_SECONDS = 95
+MIN_CLIP_SECONDS = 62
 
 
 # --- audio field analysis (no ML, pure ffmpeg metadata) ----------------------
@@ -227,8 +231,9 @@ def score_window(sents: list[dict], pace_avg: float) -> float:
     return round(sc, 2)
 
 
-def find_windows(sents: list[dict]) -> tuple[list[list[dict]], float]:
-    """Greedy 30-60 s windows anchored to sentence boundaries."""
+def find_windows(sents: list[dict], min_seconds: float = MIN_CLIP_SECONDS,
+                 max_seconds: float = MAX_CLIP_SECONDS) -> tuple[list[list[dict]], float]:
+    """Greedy sentence-anchored windows, `min_seconds` to `max_seconds` long."""
     total_words = sum(s["words"] for s in sents)
     total_dur = max(1.0, sents[-1]["end"] - sents[0]["start"]) if sents else 1.0
     pace_avg = total_words / total_dur
@@ -236,23 +241,40 @@ def find_windows(sents: list[dict]) -> tuple[list[list[dict]], float]:
     windows, i = [], 0
     while i < len(sents):
         j = i
-        while j < len(sents) and sents[j]["end"] - sents[i]["start"] < MIN_CLIP_SECONDS:
+        while j < len(sents) and sents[j]["end"] - sents[i]["start"] < min_seconds:
             j += 1
-        # extend to first sentence-end within the 60s cap
-        while j < len(sents) and sents[j]["end"] - sents[i]["start"] <= MAX_CLIP_SECONDS:
-            if STRONG_STOP.search(sents[j]["text"]) and sents[j]["end"] - sents[i]["start"] >= MIN_CLIP_SECONDS:
+        # extend to first sentence-end within the cap
+        while j < len(sents) and sents[j]["end"] - sents[i]["start"] <= max_seconds:
+            if STRONG_STOP.search(sents[j]["text"]) and sents[j]["end"] - sents[i]["start"] >= min_seconds:
                 break
             j += 1
-        if j < len(sents) and sents[j]["end"] - sents[i]["start"] <= MAX_CLIP_SECONDS:
+        if j < len(sents) and sents[j]["end"] - sents[i]["start"] <= max_seconds:
             j += 1
         if j <= i:
-            # oversized single sentence (>= MAX): cap it to one item and always
+            # oversized single sentence (>= max): cap it to one item and always
             # advance i — guarantees termination. Encoding length is bounded
-            # downstream by dur = min(MAX_CLIP_SECONDS, end - start).
+            # downstream by dur = min(max_seconds, end - start).
             j = min(i + 1, len(sents))
         windows.append(sents[i:j])
         i = j
     return windows, round(pace_avg, 2)
+
+
+def length_from_config(hcfg: dict | None) -> tuple[float, float]:
+    """(min, max) clip seconds from `long_video_highlights`.
+
+    Defaults to the 62-95 s window above (over TikTok's 1-minute Creator
+    Rewards floor). A config can lower it — `{"min_clip_seconds": 30,
+    "max_clip_seconds": 60}` buys reach at the cost of TikTok payout.
+    """
+    h = hcfg or {}
+    try:
+        lo = float(h.get("min_clip_seconds", MIN_CLIP_SECONDS))
+        hi = float(h.get("max_clip_seconds", MAX_CLIP_SECONDS))
+    except (TypeError, ValueError):
+        lo, hi = float(MIN_CLIP_SECONDS), float(MAX_CLIP_SECONDS)
+    lo = max(1.0, lo)
+    return lo, max(lo, hi)
 
 
 def _write_caption(text: str, path: Path) -> None:
@@ -449,9 +471,11 @@ def scene_cuts(src: str, threshold: float = 0.35) -> list[float]:
     return cuts
 
 
-def _genre_windows(sents: list[dict], genre: str, src: str) -> tuple[list[list[dict]], str]:
+def _genre_windows(sents: list[dict], genre: str, src: str,
+                   min_seconds: float = MIN_CLIP_SECONDS,
+                   max_seconds: float = MAX_CLIP_SECONDS) -> tuple[list[list[dict]], str]:
     """Genre-aware window generation + scoring note."""
-    general_windows, pace_avg = find_windows(sents)
+    general_windows, pace_avg = find_windows(sents, min_seconds, max_seconds)
     notes: dict = {}
     if genre == "sitcom":
         laughs = laughter_peaks(src)
@@ -507,6 +531,8 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
                     source_title: str = "", genre: str = "auto",
                     music: dict | None = None,
                     karaoke_cfg: dict | None = None,
+                    min_seconds: float = MIN_CLIP_SECONDS,
+                    max_seconds: float = MAX_CLIP_SECONDS,
                     recent_hooks: list[str] | None = None,
                     hook_weights: dict[str, float] | None = None) -> list[dict]:
     """Full highlight pass on one local file. Returns summary rows.
@@ -537,7 +563,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
         print("Not enough speech detected for highlight splitting.")
         return []
 
-    windows, pace_avg = _genre_windows(sents, genre, src)
+    windows, pace_avg = _genre_windows(sents, genre, src, min_seconds, max_seconds)
     scored = sorted(
         [{"sents": w, "score": score_window(w, pace_avg)} for w in windows],
         key=lambda x: -x["score"],
@@ -553,7 +579,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
             break
         sents = item["sents"]
         start, end = sents[0]["start"], sents[-1]["end"]
-        dur = min(MAX_CLIP_SECONDS, end - start)
+        dur = min(max_seconds, end - start)
         clip_end = start + dur
         # overlap dedupe: skip windows that share >40% of their span with an
         # already-selected clip (e.g. a 30s window and a 60s window covering it)

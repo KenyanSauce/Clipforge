@@ -111,8 +111,25 @@ def stale(platform: str, account_id: str | None) -> bool:
     return age is None or age >= ttl * REFRESH_AT
 
 
+def _youtube_health(account_id: str | None) -> dict:
+    """YouTube OAuth tokens are files: the file's mtime is when it was saved."""
+    path = accounts.token_file_for(account_id or accounts.DEFAULT_ID)
+    try:
+        age = (max(0.0, (time.time() - path.stat().st_mtime) / 3600.0)
+               if path.exists() else None)
+    except OSError:
+        age = None
+    old = age is not None and age >= 30 * 24.0
+    return {"can_refresh": False, "stale": False, "old": old,
+            "age_h": round(age, 1) if age is not None else None,
+            "expires_in_h": None, "expires_in_days": None,
+            "ttl_h": None, "unit": "hours"}
+
+
 def health(platform: str, account_id: str | None) -> dict:
     """Dashboard/doctor view of one account's token."""
+    if platform == "youtube":
+        return _youtube_health(account_id)
     ttl = TTL_HOURS.get(platform)
     age = age_hours(platform, account_id)
     days = bool(ttl and ttl >= 48)

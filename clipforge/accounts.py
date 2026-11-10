@@ -42,13 +42,12 @@ _LOCK = threading.Lock()
 
 
 def store_path() -> Path:
-    return Path(os.environ.get("CLIPFORGE_ACCOUNTS_FILE", "secrets/accounts.json"))
+    return creds.path_from_env("CLIPFORGE_ACCOUNTS_FILE", "secrets/accounts.json")
 
 
 def default_token_file() -> Path:
     """Where the primary YouTube account's OAuth token lives."""
-    env = os.environ.get("YOUTUBE_TOKEN_FILE")
-    return Path(env) if env else creds.store_path().parent / "token_youtube.json"
+    return creds.path_from_env("YOUTUBE_TOKEN_FILE", "secrets/token_youtube.json")
 
 
 def token_file_for(account_id: str) -> Path:
