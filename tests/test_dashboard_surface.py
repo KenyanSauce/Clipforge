@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +22,24 @@ class DashboardSurfaceTests(unittest.TestCase):
         self.assertEqual(webui._config_file({"_config_path": loaded}, str(tmp / "x.json")),
                          tmp / "x.json")
         self.assertEqual(webui._config_file({}), webui.PROJECT / "config.json")
+
+    def test_revision_changes_when_any_shared_file_changes(self):
+        tmp = Path(tempfile.mkdtemp())
+        secrets = tmp / "secrets"
+        secrets.mkdir()
+        env = {"CLIPFORGE_CREDS_FILE": str(secrets / "credentials.json"),
+               "CLIPFORGE_ACCOUNTS_FILE": str(secrets / "accounts.json"),
+               "GOOGLE_CLIENT_SECRETS_FILE": str(secrets / "client_secret.json")}
+        cfg = {"_paths": {"state": tmp / "state.json"}}
+        with mock.patch.dict(os.environ, env):
+            before = webui._file_revision(cfg)
+            (secrets / "credentials.json").write_text('{"TIKTOK_ACCESS_TOKEN": "tok"}')
+            after_cred = webui._file_revision(cfg)
+            (tmp / "state.json").write_text('{}')
+            after_state = webui._file_revision(cfg)
+        self.assertNotEqual(before, after_cred)
+        self.assertNotEqual(after_cred, after_state)
+        self.assertEqual(webui._file_revision(cfg), webui._file_revision(cfg))
 
     def test_folder_targets_are_the_shared_paths(self):
         tmp = Path(tempfile.mkdtemp())

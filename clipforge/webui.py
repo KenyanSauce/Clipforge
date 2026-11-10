@@ -8,6 +8,7 @@ page that reads pipeline state live, streams clip previews, deletes unwanted
 clips, triggers runs, and (optionally) houses the built-in scheduler that the
 system-tray app also drives. Nothing posts without poster tokens.
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -49,6 +50,38 @@ def _secret_paths() -> dict:
     return {"credentials": str(_creds_store()),
             "accounts": str(_accounts_store()),
             "client_secret": str(sec)}
+
+
+def _shared_files(cfg: dict | None) -> list[Path]:
+    """Every file whose change both dashboards must see immediately."""
+    from .accounts import default_token_file, store_path as _accounts_store
+    from .creds import path_from_env, store_path as _creds_store
+    cfg = cfg or {}
+    paths = [Path(cfg["_config_path"])] if cfg.get("_config_path") else []
+    paths += [_creds_store(), _accounts_store(),
+              path_from_env("GOOGLE_CLIENT_SECRETS_FILE", "secrets/client_secret.json"),
+              default_token_file()]
+    if cfg.get("_paths"):
+        paths.append(Path(cfg["_paths"]["state"]))
+    # One token file per linked channel, plus anything else the setup card writes.
+    secrets = _creds_store().parent
+    try:
+        paths += sorted(p for p in secrets.glob("*.json") if p.is_file())
+    except OSError:
+        pass
+    return paths
+
+
+def _file_revision(cfg: dict | None) -> str:
+    """A cheap fingerprint of shared files, identical in every process."""
+    parts = []
+    for path in _shared_files(cfg):
+        try:
+            st = path.stat()
+            parts.append(f"{path}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append(f"{path}:-")
+    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
 
 
 def _path_warnings(cfg: dict) -> list[str]:
@@ -434,9 +467,11 @@ const fmtChips = (posted, links={}) => Object.entries(posted||{}).map(([k,v]) =>
     : `<span class="${cls}">${lbl}</span>`;
 }).join('');
 
+let lastRev = '';
 async function refresh(){
   try{
     const s = await (await fetch('/api/state')).json();
+    if(s.rev) lastRev = s.rev;
     document.getElementById('tick').textContent = 'live · ' + new Date(s.time).toLocaleTimeString();
     const pw = s.path_warnings || [];
     document.getElementById('path-banner').innerHTML = pw.length
@@ -1333,7 +1368,27 @@ async function saveSources(){
   refresh();
 }
 
-refresh(); setInterval(refresh, 5000);
+// Both the desktop window and every browser tab listen for file changes shared
+// by the server(s). A save in one — account, page, secret, app key, source,
+// queue action — wakes the others immediately instead of on the 5 s poll.
+let watching = false;
+async function watchChanges(){
+  if(watching) return;
+  watching = true;
+  while(true){
+    try{
+      const r = await fetch('/api/changes?rev=' + encodeURIComponent(lastRev), {cache:'no-store'});
+      if(!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      lastRev = j.rev || lastRev;
+      if(j.changed) await refresh();
+    }catch(e){
+      await new Promise(res => setTimeout(res, 2000));
+    }
+  }
+}
+refresh().then(watchChanges);
+setInterval(refresh, 5000);  // fallback if a proxy buffers the long-poll
 </script></body></html>"""
 
 
@@ -1838,9 +1893,36 @@ def _genre_mix(cfg: dict) -> str:
 class Handler(BaseHTTPRequestHandler):
     cfg: dict = {}
     procs: dict = {}
+    _cfg_sig: tuple[int, int] | None = None
+    _cfg_lock = threading.Lock()
 
     def log_message(self, *a):  # silence request spam
         pass
+
+    def _reload_config(self) -> dict:
+        """Pick up a config.json another process (or the user) just wrote.
+
+        Each dashboard process caches its config. Without this, a source or
+        account setting saved in the web dashboard stayed invisible to a
+        desktop server until restart, even though the window refreshed.
+        """
+        path = self.config_path
+        if path is None:
+            return self.cfg
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return self.cfg
+        with Handler._cfg_lock:
+            if Handler._cfg_sig != sig:
+                try:
+                    from .config import load_config
+                    Handler.cfg = load_config(str(path))
+                    Handler._cfg_sig = sig
+                except Exception as e:
+                    print(f"[dashboard] config reload skipped: {e}", flush=True)
+        return Handler.cfg
 
     def _send(self, code: int, body: str, ctype: str, extra: dict | None = None) -> None:
         self.send_response(code)
@@ -1858,13 +1940,31 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/index.html"):
             return self._send(200, _GLANG, "text/html; charset=utf-8")
+        cfg = self._reload_config()
         if self.path == "/api/plan":
-            return self._json({"text": _plan_text(self.cfg)})
+            return self._json({"text": _plan_text(cfg)})
         if self.path == "/api/state":
             try:
-                return self._json(_state_payload(self.cfg))
+                payload = _state_payload(cfg)
+                payload["rev"] = _file_revision(cfg)
+                return self._json(payload)
             except Exception as e:
                 return self._json({"error": str(e)}, 500)
+        if self.path.startswith("/api/changes"):
+            # Long-poll: both dashboards wait here instead of only looking every
+            # 5 s. The files are shared between the desktop and web servers, so
+            # a save in either process wakes every open window.
+            from urllib.parse import parse_qs, urlparse
+            since = (parse_qs(urlparse(self.path).query).get("rev") or [""])[0]
+            deadline = time.time() + 20.0
+            now_rev = _file_revision(cfg)
+            while now_rev == since and time.time() < deadline:
+                time.sleep(0.35)
+                now_rev = _file_revision(self._reload_config())
+            try:
+                return self._json({"rev": now_rev, "changed": now_rev != since})
+            except (BrokenPipeError, ConnectionResetError):
+                return
         if self.path.startswith("/api/thumb/"):
             return self._stream_small("thumb", "image/jpeg")
         if self.path.startswith("/api/clip/"):
