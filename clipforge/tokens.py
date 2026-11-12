@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from . import accounts, creds
+from .locking import store_lock
 
 # Access-token lifetime per platform (hours). Only TikTok expires quickly;
 # Meta page tokens and YouTube OAuth refresh last weeks/months.
@@ -58,7 +59,7 @@ def _id(platform: str, account_id: str | None) -> str:
 
 def mark_saved(platform: str, account_id: str | None) -> None:
     """Called whenever an account's credentials are written: the clock starts."""
-    with _LOCK:
+    with _LOCK, store_lock(meta_path()):
         data = _load()
         data[_id(platform, account_id)] = {"saved_at": time.time()}
         _write(data)

@@ -2,6 +2,8 @@
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,6 +81,24 @@ class CredentialFlowTests(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(get.call_args.kwargs["headers"]["Authorization"],
                          "Bearer tok-validate")
+
+    def test_concurrent_dashboard_processes_do_not_lose_credential_saves(self):
+        """Two servers may save at once; each write must keep the other's keys."""
+        code = (
+            "import sys\n"
+            "from clipforge import creds\n"
+            "for i in range(20):\n"
+            "    creds.set_many({f'TIKTOK_ACCESS_TOKEN__{sys.argv[1]}-{i}': 'tok'})\n"
+        )
+        env = os.environ.copy()
+        procs = [subprocess.Popen([sys.executable, "-c", code, f"p{n}"], env=env,
+                                  cwd=str(Path(__file__).resolve().parent.parent))
+                 for n in range(4)]
+        for proc in procs:
+            self.assertEqual(proc.wait(timeout=30), 0)
+        saved = json.loads((self.tmp / "credentials.json").read_text())
+        keys = [k for k in saved if k.startswith("TIKTOK_ACCESS_TOKEN__p")]
+        self.assertEqual(len(keys), 80, "a concurrent save overwrote another process's keys")
 
     def test_account_credentials_are_saved_per_account_and_resolved(self):
         acct = accounts.add("tiktok", "Second")

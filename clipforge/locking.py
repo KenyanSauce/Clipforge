@@ -16,22 +16,31 @@ class LockBusy(RuntimeError):
 
 
 class FileLock:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, blocking: bool = False):
         self.path = Path(path)
+        self.blocking = blocking
         self._fh = None
 
     def acquire(self) -> bool:
-        """Try to take the lock; False when another run holds it."""
+        """Take the lock.
+
+        Posting uses the default non-blocking mode: a second pass should skip,
+        not queue behind the first. Store writes use blocking=True, so two
+        dashboards saving at the same instant wait for each other and neither
+        read-modify-write loses the other's change.
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fh = open(self.path, "a+")
         try:
             if os.name == "nt":
                 import msvcrt
                 fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fh.fileno(),
+                               msvcrt.LK_LOCK if self.blocking else msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                mode = fcntl.LOCK_EX if self.blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(fh.fileno(), mode)
         except OSError:
             fh.close()
             return False
@@ -65,3 +74,13 @@ class FileLock:
 def posting_lock(cfg: dict) -> FileLock:
     """The lock guarding a posting pass for this data directory."""
     return FileLock(Path(cfg["_paths"]["data"]) / "posting.lock")
+
+
+def store_lock(path: str | Path) -> FileLock:
+    """Blocking lock beside a JSON store (credentials, accounts, token meta).
+
+    The lock file lives next to the store, not inside it, so it never shows up
+    as a credential file or changes the dashboard's revision fingerprint.
+    """
+    p = Path(path)
+    return FileLock(p.with_name(p.name + ".lock"), blocking=True)

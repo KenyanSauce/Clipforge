@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -22,6 +23,22 @@ class DashboardSurfaceTests(unittest.TestCase):
         self.assertEqual(webui._config_file({"_config_path": loaded}, str(tmp / "x.json")),
                          tmp / "x.json")
         self.assertEqual(webui._config_file({}), webui.PROJECT / "config.json")
+
+    def test_reload_picks_up_a_config_written_by_another_dashboard(self):
+        from clipforge.config import load_config
+        tmp = Path(tempfile.mkdtemp())
+        path = tmp / "config.json"
+        path.write_text(json.dumps({"data_dir": "data", "edit": {"watermark": "before"}}))
+        first = load_config(str(path))
+        path.write_text(json.dumps({"data_dir": "data", "edit": {"watermark": "after"},
+                                    "schedule": {"every_h": 3}}))
+        with mock.patch.object(webui.Handler, "config_path", path), \
+                mock.patch.object(webui.Handler, "cfg", first), \
+                mock.patch.object(webui.Handler, "_cfg_sig", None):
+            reloaded = webui.Handler._reload_config()
+        self.assertEqual(reloaded["edit"]["watermark"], "after")
+        self.assertEqual(reloaded["schedule"]["every_h"], 3)
+        self.assertEqual(reloaded["_paths"]["state"], tmp / "data" / "state.json")
 
     def test_revision_changes_when_any_shared_file_changes(self):
         tmp = Path(tempfile.mkdtemp())

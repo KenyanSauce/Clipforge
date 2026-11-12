@@ -163,7 +163,9 @@ before you ever post one.
      `client_secret.json` → add it as secret `GOOGLE_CLIENT_SECRETS_DATA` after
      base64-ing it. Run `python main.py youtube-auth` locally once, base64 the
      saved `secrets/token_youtube.json`, add as secret `YOUTUBE_TOKEN_DATA`.
-     (Free daily quota supports ~6 posts.)
+     (Free daily quota supports ~6 posts. If Google shows **403: org_internal**,
+     the OAuth consent screen is set to Internal — change its audience to External,
+     or authorize with an account inside that Workspace.)
    - Instagram Reels: free Graph API token for a creator/business account. Needs
      the finished video at a public HTTPS URL → set `IG_PUBLIC_VIDEOS_BASE_URL`
      (e.g. free Cloudflare R2 static host, or paste the *original* source URL to

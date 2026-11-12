@@ -10,6 +10,8 @@ import os
 import threading
 from pathlib import Path
 
+from .locking import store_lock
+
 PROJECT = Path(__file__).resolve().parent.parent
 _LOCK = threading.Lock()
 
@@ -66,8 +68,14 @@ def stored(name: str) -> str | None:
 
 
 def set_many(values: dict[str, str], clear_empty: bool = True) -> None:
-    """Save credentials from the GUI. Empty value = remove that entry."""
-    with _LOCK:
+    """Save credentials from the GUI. Empty value = remove that entry.
+
+    The thread lock only covers this process; the sidecar file lock covers the
+    desktop and web dashboard when they are separate server processes. The
+    store is re-read *inside* the lock so a save in one cannot overwrite a key
+    saved in the other a moment earlier.
+    """
+    with _LOCK, store_lock(store_path()):
         data = _load()
         for name, value in (values or {}).items():
             value = str(value or "").strip()

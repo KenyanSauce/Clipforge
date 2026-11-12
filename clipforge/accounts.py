@@ -23,6 +23,7 @@ import threading
 from pathlib import Path
 
 from . import creds
+from .locking import store_lock
 
 # Credentials each platform needs to post, per account.
 ACCOUNT_CREDS = {
@@ -118,7 +119,7 @@ def add(platform: str, label: str = "") -> dict:
     """Create a new account for a platform (max 10). Returns the new record."""
     if platform not in ACCOUNT_CREDS:
         raise ValueError(f"unknown platform {platform}")
-    with _LOCK:
+    with _LOCK, store_lock(store_path()):
         data = _load()
         rows = _ensure(data, platform)
         if len(rows) >= MAX_PER_PLATFORM:
@@ -132,7 +133,7 @@ def add(platform: str, label: str = "") -> dict:
 
 def update(platform: str, account_id: str, **fields) -> dict:
     """Change label / enabled / max_per_day (None = inherit the platform default)."""
-    with _LOCK:
+    with _LOCK, store_lock(store_path()):
         data = _load()
         rows = _ensure(data, platform)
         for rec in rows:
@@ -198,7 +199,7 @@ def remove(platform: str, account_id: str) -> None:
     """Delete an account and its saved credentials. The primary cannot go."""
     if account_id == DEFAULT_ID:
         raise ValueError("the primary account cannot be removed — turn it off instead")
-    with _LOCK:
+    with _LOCK, store_lock(store_path()):
         data = _load()
         rows = _ensure(data, platform)
         keep = [r for r in rows if r.get("id") != account_id]

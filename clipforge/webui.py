@@ -149,6 +149,9 @@ def _spawn(name: str, cfg: dict) -> dict:
 def _scheduler_loop(cfg: dict) -> None:
     last_watch = 0.0
     while True:
+        # The other dashboard may have changed the alert webhook or paths; use
+        # what is on disk now rather than the config captured at startup.
+        cfg = Handler._reload_config()
         # hourly watchdog, even when auto-pilot is off: a dead queue, a full
         # disk or an expiring token must reach you without a run in between
         if time.time() - last_watch >= 3600:
@@ -764,7 +767,7 @@ const HOWTO = {
     'TikTok only allows <b>public</b> posts from an audited app — until your app passes the content-posting audit, posts land privately.'],
   youtube: [
     'Free Google Cloud project → <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank">enable YouTube Data API v3</a>.',
-    'OAuth consent screen → External → add your own Google account as a test user.',
+    'OAuth consent screen → <b>External</b> → add your own Google account as a test user. If Google shows <b>403: org_internal</b>, the screen is still Internal — switch the audience to External, or sign in with an account inside that Workspace.',
     'Credentials → create an <b>OAuth client ID of type “Desktop app”</b> → download the JSON.',
     'Paste that JSON below, <b>Save secret</b>, then hit <b>Connect YouTube</b> — a browser window opens to authorize. Free quota ≈ 6 uploads/day.'],
   instagram: [
@@ -1739,6 +1742,15 @@ def _save_config_updates(path: Path, body: dict) -> dict:
     return {"saved": True}
 
 
+def _cfg_signature(path: Path | None) -> tuple[int, int] | None:
+    """Cheap change detector for config.json (mtime + size)."""
+    try:
+        st = path.stat() if path else None
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size) if st else None
+
+
 def _config_file(cfg: dict | None, config_path: str | None = None) -> Path:
     """The config file this process should actually read and write.
 
@@ -1753,11 +1765,13 @@ def _config_file(cfg: dict | None, config_path: str | None = None) -> Path:
 
 def _apply_config(handler, body: dict) -> dict:
     """Persist GUI settings via _save_config_updates, then hot-reload Handler.cfg."""
-    res = _save_config_updates(handler.config_path or _config_file(handler.cfg), body)
+    path = handler.config_path or _config_file(handler.cfg)
+    res = _save_config_updates(path, body)
     if res.get("saved"):
         try:
             from .config import load_config
-            Handler.cfg = load_config(str(handler.config_path))
+            Handler.cfg = load_config(str(path))
+            Handler._cfg_sig = _cfg_signature(Path(path))
         except Exception as e:
             res["reload"] = f"config reloaded with error: {e}"
     return res
@@ -1899,30 +1913,29 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):  # silence request spam
         pass
 
-    def _reload_config(self) -> dict:
+    @classmethod
+    def _reload_config(cls) -> dict:
         """Pick up a config.json another process (or the user) just wrote.
 
         Each dashboard process caches its config. Without this, a source or
         account setting saved in the web dashboard stayed invisible to a
         desktop server until restart, even though the window refreshed.
         """
-        path = self.config_path
+        path = cls.config_path
         if path is None:
-            return self.cfg
-        try:
-            st = path.stat()
-            sig = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            return self.cfg
-        with Handler._cfg_lock:
-            if Handler._cfg_sig != sig:
+            return cls.cfg
+        sig = _cfg_signature(path)
+        if sig is None:
+            return cls.cfg
+        with cls._cfg_lock:
+            if cls._cfg_sig != sig:
                 try:
                     from .config import load_config
-                    Handler.cfg = load_config(str(path))
-                    Handler._cfg_sig = sig
+                    cls.cfg = load_config(str(path))
+                    cls._cfg_sig = sig
                 except Exception as e:
                     print(f"[dashboard] config reload skipped: {e}", flush=True)
-        return Handler.cfg
+        return cls.cfg
 
     def _send(self, code: int, body: str, ctype: str, extra: dict | None = None) -> None:
         self.send_response(code)
@@ -2066,6 +2079,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"deleted": True, "files": removed, "key": key})
 
     def do_POST(self):
+        # A save made in the other dashboard must be visible to this action too,
+        # not just to the next /api/state read (e.g. "send test" after saving
+        # the alert webhook in a different process).
+        self._reload_config()
         if self.path.startswith("/api/clip/") and self.path.endswith("/approve"):
             from urllib.parse import unquote
             from .state import State
@@ -2349,6 +2366,7 @@ def _retention_loop(cfg: dict) -> None:
     while True:
         time.sleep(1800)
         try:
+            cfg = Handler._reload_config()  # keep_hours can change in either dashboard
             removed = sweep_retention(cfg, State(cfg["_paths"]["state"]))
             if removed:
                 print(f"[retention] removed {removed} file(s) past the preview window", flush=True)
