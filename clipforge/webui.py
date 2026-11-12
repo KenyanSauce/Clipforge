@@ -52,6 +52,24 @@ def _secret_paths() -> dict:
             "client_secret": str(sec)}
 
 
+def _google_client_info() -> dict:
+    """Which OAuth client is actually on disk, read from the file itself.
+
+    The pasted client_secret.json is the source of truth — naming its client id
+    lets the dashboard prove a save stuck instead of asking for trust.
+    """
+    sec, _tok = _yt_files()
+    try:
+        block = json.loads(sec.read_text())
+    except (OSError, ValueError):
+        return {}
+    block = block.get("installed") or block.get("web") or {}
+    if not isinstance(block, dict):
+        return {}
+    return {"client_id": str(block.get("client_id") or ""),
+            "project_id": str(block.get("project_id") or "")}
+
+
 def _shared_files(cfg: dict | None) -> list[Path]:
     """Every file whose change both dashboards must see immediately."""
     from .accounts import default_token_file, store_path as _accounts_store
@@ -971,6 +989,18 @@ function platBlock(s,key){
     </div>
   </details>`;
 }
+function ytSavedLine(s, hasSecret){
+  // The textarea is cleared on purpose after a save, so prove what is on disk:
+  // a save the user cannot see is a save the user will not believe.
+  const sp = Object.assign({}, s.secret_paths || {}, s.google_client || {});
+  if(!hasSecret) return '';
+  const cid = sp.client_id || '';
+  const head = cid ? cid.slice(0, 24) : '';
+  return `<div class="empty" style="margin-top:2px">
+    saved: ${head ? `OAuth client <span class="mono">${esc(head)}…</span>`
+                  : `<span class="mono">${esc(sp.client_secret||'client_secret.json')}</span>`}${sp.project_id ? ` · project <span class="mono">${esc(sp.project_id)}</span>` : ''}${sp.client_secret ? ` · <span class="mono">${esc(sp.client_secret)}</span>` : ''}
+    <button class="icon" onclick="ytForgetSecret()" title="delete the saved client_secret.json so you can paste a different one">forget</button></div>`;
+}
 function ytBlock(s){
   const p = s.platforms.youtube;
   const hasSecret = !p.missing.includes('client_secret.json');
@@ -984,8 +1014,9 @@ function ytBlock(s){
     <div class="frow">
       <span class="fieldname">client_secret.json — one OAuth Desktop client shared by all your channels</span>
       <span class="fctl">
-        <textarea id="yt-secret" placeholder="${hasSecret ? '✓ already saved — leave empty to keep it' : 'e.g. { "installed": { "client_id": … } }'}" oninput="drafts['_ytsecret']=this.value">${esc(dv('_ytsecret'))}</textarea>
+        <textarea id="yt-secret" data-saved="${hasSecret?1:0}" placeholder="${hasSecret ? '✓ already saved — leave empty to keep it' : 'e.g. { "installed": { "client_id": … } }'}" oninput="drafts['_ytsecret']=this.value">${esc(dv('_ytsecret'))}</textarea>
       </span></div>
+    ${ytSavedLine(s, hasSecret)}
     <div class="row" style="margin-top:10px">
       <button onclick="saveYtSecret()">Save secret</button>
       <span class="empty">then use <b>Connect this channel</b> inside each account below — one token per channel</span>
@@ -1129,7 +1160,16 @@ async function savePlatform(key){
 }
 async function saveYtSecret(){
   const val = (dv('_ytsecret')||'').trim();
-  if(val===''){ setAcctMsg('youtube', 'ytsecret', 'paste the client_secret.json contents first', 'err'); return; }
+  const ta = document.getElementById('yt-secret');
+  const already = !!(ta && ta.dataset.saved === '1');
+  if(val===''){
+    // Clicking Save on the intentionally-empty box is not an error: the
+    // placeholder already says the file is saved. Only a first-time save needs one.
+    if(already) setAcctMsg('youtube', 'ytsecret',
+      'client_secret already saved ✓ — paste the JSON only when replacing it', 'ok');
+    else setAcctMsg('youtube', 'ytsecret', 'paste the client_secret.json contents first', 'err');
+    return;
+  }
   const btn = [...document.querySelectorAll('button')].find(b=>b.getAttribute('onclick')==='saveYtSecret()');
   if(btn) btn.disabled = true;  // a slow write must not queue up twice
   setAcctMsg('youtube', 'ytsecret', 'saving…');
@@ -1137,8 +1177,8 @@ async function saveYtSecret(){
     const r = await post('/api/setup/creds', {values: {GOOGLE_CLIENT_SECRETS_DATA: val}});
     if(r.saved && r.verified !== false){
       delete drafts['_ytsecret'];
-      const ta = document.getElementById('yt-secret'); if(ta) ta.value = '';
-      setAcctMsg('youtube', 'ytsecret', 'client_secret saved ✓ now click <b>Connect this channel</b>', 'ok');
+      const box = document.getElementById('yt-secret'); if(box) box.value = '';
+      setAcctMsg('youtube', 'ytsecret', 'client_secret saved ✓ now open an account below and click <b>Connect this channel</b>', 'ok');
       await refresh();  // pick up the new “already saved” state immediately
     } else {
       setAcctMsg('youtube', 'ytsecret', esc(r.error||'save failed — the server did not confirm it'), 'err');
@@ -1146,6 +1186,17 @@ async function saveYtSecret(){
     }
   }catch(e){ setAcctMsg('youtube', 'ytsecret', esc(String(e)), 'err'); }
   if(btn) btn.disabled = false;
+}
+async function ytForgetSecret(){
+  if(!confirm('Delete the saved client_secret.json? You will have to paste it again before connecting a channel.')) return;
+  setAcctMsg('youtube', 'ytsecret', 'removing…');
+  try{
+    const r = await post('/api/setup/creds', {clear: ['GOOGLE_CLIENT_SECRETS_DATA']});
+    delete drafts['_ytsecret'];
+    setAcctMsg('youtube', 'ytsecret', r.saved ? 'saved client removed — paste a new client_secret.json'
+                                              : esc(r.error||'could not remove it'), r.saved?'ok':'err');
+    await refresh();
+  }catch(e){ setAcctMsg('youtube', 'ytsecret', esc(String(e)), 'err'); }
 }
 async function writeClipboard(text){
   let ok = false;
@@ -1563,6 +1614,18 @@ def _save_credentials(body: dict) -> dict:
     clear = [str(n) for n in (body.get("clear") or []) if n]
     if not values and not clear:
         return {"saved": False, "error": "nothing to save — type at least one value first"}
+    # The pasted Google client lives in its own file, so "forget" has to delete
+    # it — clearing a key in the credential store would leave the old client in
+    # place and the next Connect would silently use it.
+    if "GOOGLE_CLIENT_SECRETS_DATA" in clear:
+        sec, _ = _yt_files()
+        try:
+            sec.unlink(missing_ok=True)
+        except OSError as e:
+            return {"saved": False, "error": f"could not remove {sec}: {e}"}
+        if sec.exists():
+            return {"saved": False, "error": f"the saved client is still on disk at {sec}"}
+        clear = [n for n in clear if n != "GOOGLE_CLIENT_SECRETS_DATA"]
     data: dict = {}
     for name, value in values.items():
         if name not in KNOWN:
@@ -1574,7 +1637,8 @@ def _save_credentials(body: dict) -> dict:
             try:
                 parsed = json.loads(value)
             except json.JSONDecodeError:
-                return {"saved": False, "error": "that is not valid client_secret JSON"}
+                return {"saved": False, "error": "that is not the client_secret.json file — paste the whole "
+                               "downloaded JSON (it starts with { \"installed\": … }), not just the \"client_secret\" value"}
             if "installed" not in parsed and "web" not in parsed:
                 return {"saved": False, "error": "not a Google OAuth client file (needs 'installed' section)"}
             sec, _ = _yt_files()
@@ -1881,6 +1945,7 @@ def _state_payload(cfg: dict) -> dict:
     payload["creds"] = masked_snapshot()
     payload["platforms"] = _platform_status(cfg, posted_today_acct)
     payload["secret_paths"] = _secret_paths()
+    payload["google_client"] = _google_client_info()
     payload["paths"] = {"data": str(cfg["_paths"]["data"]),
                         "state": str(cfg["_paths"]["state"]),
                         "out": str(cfg["_paths"]["out"])}

@@ -72,6 +72,26 @@ class CredentialFlowTests(unittest.TestCase):
         saved = json.loads((self.tmp / "client_secret.json").read_text())
         self.assertEqual(saved["installed"]["client_id"], "id")
 
+    def test_forgetting_the_client_deletes_the_file_and_is_reported(self):
+        """"forget" must remove the pasted client, not just a key in the store."""
+        payload = {"installed": {"client_id": "315944006489-abc.apps", "client_secret": "sec"}}
+        webui._save_credentials({"values": {"GOOGLE_CLIENT_SECRETS_DATA": json.dumps(payload)}})
+        self.assertTrue((self.tmp / "client_secret.json").exists())
+        res = webui._save_credentials({"clear": ["GOOGLE_CLIENT_SECRETS_DATA"]})
+        self.assertTrue(res["saved"], res)
+        self.assertFalse((self.tmp / "client_secret.json").exists())
+        self.assertEqual(webui._google_client_info(), {})
+
+    def test_the_dashboard_can_name_the_saved_oauth_client(self):
+        payload = {"installed": {"client_id": "315944006489-abc.apps",
+                                "client_secret": "sec", "project_id": "proj-1"}}
+        webui._save_credentials({"values": {"GOOGLE_CLIENT_SECRETS_DATA": json.dumps(payload)}})
+        info = webui._google_client_info()
+        self.assertEqual(info["client_id"], "315944006489-abc.apps")
+        self.assertEqual(info["project_id"], "proj-1")
+        self.assertEqual(set(webui._secret_paths()),
+                         {"credentials", "accounts", "client_secret"})
+
     def test_validation_uses_the_saved_token(self):
         webui._save_credentials({"values": {"TIKTOK_ACCESS_TOKEN": "tok-validate"}})
         with mock.patch("requests.get") as get:
