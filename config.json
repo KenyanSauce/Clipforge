@@ -211,7 +211,7 @@
       "caption_max": 2000
     },
     "youtube": {
-      "enabled": false,
+      "enabled": true,
       "max_per_day": 3,
       "privacy": "public"
     },
