@@ -559,8 +559,12 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
     if max_day > 0:
         budget = max(0, max_day - done_today)
         if len(pending) > budget:
-            print(f"[{ts()}] daily cap {done_today}/{max_day} reached — holding "
-                  f"{len(pending) - budget} clip(s) for tomorrow")
+            if budget <= 0:
+                print(f"[{ts()}] daily cap {done_today}/{max_day} reached — holding "
+                      f"{len(pending)} clip(s) for tomorrow")
+            else:  # room for some, not all: say so instead of claiming the cap
+                print(f"[{ts()}] daily cap: releasing {budget} of {len(pending)} clip(s) "
+                      f"({done_today}/{max_day} already posted today)")
             pending = pending[:budget]
     # caller's hard ceiling (CI, scheduled runs): the last word on volume, so a
     # mis-set config can never dump a whole backlog into one run
