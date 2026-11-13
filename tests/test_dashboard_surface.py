@@ -81,6 +81,65 @@ class DashboardSurfaceTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("no opener", err)
 
+    # --- review window releases clips on its own ----------------------------
+    def _cfg(self, minutes=5, mode="auto"):
+        return {"post": {"mode": mode, "review_minutes": minutes, "youtube": {"enabled": True}}}
+
+    class _St:
+        def __init__(self, items):
+            self.d = items
+
+        def pending_posts(self, targets):
+            return [(k, v) for k, v in self.d.items()
+                    if any(not v.get("posted", {}).get(t) for t in targets)]
+
+    def test_a_fresh_clip_is_held_until_its_window_runs_out(self):
+        import time as _t
+        fresh = {"edited": "/tmp/x.mp4", "edited_at": _t.time(), "posted": {}}
+        old = {"edited": "/tmp/y.mp4", "edited_at": _t.time() - 3600, "posted": {}}
+        st = self._St({"fresh": fresh, "old": old})
+        self.assertEqual(webui._due_for_auto_post(self._cfg(5), st, ["youtube"]), ["old"])
+
+    def test_a_gate_blocked_clip_waits_for_your_override(self):
+        import time as _t
+        blocked = {"edited": "/tmp/x.mp4", "edited_at": _t.time() - 3600,
+                   "posted": {}, "gate": {"ok": False}}
+        self.assertEqual(webui._due_for_auto_post(self._cfg(5), self._St({"c": blocked}), ["youtube"]), [])
+        blocked["gate_override"] = True
+        self.assertEqual(webui._due_for_auto_post(self._cfg(5), self._St({"c": blocked}), ["youtube"]), ["c"])
+
+    def test_a_clip_already_posted_everywhere_is_not_due(self):
+        import time as _t
+        done = {"edited": "/tmp/x.mp4", "edited_at": _t.time() - 3600,
+                "posted": {"youtube": "https://youtu.be/x"}}
+        self.assertEqual(webui._due_for_auto_post(self._cfg(5), self._St({"c": done}), ["youtube"]), [])
+
+    # --- the account row names its channel ----------------------------------
+    def test_the_account_row_shows_the_channel_behind_its_token(self):
+        with mock.patch("clipforge.accounts.accounts",
+                        return_value=[{"id": "dailysync", "label": "DailySync",
+                                       "enabled": True, "channel": "DailySync",
+                                       "channel_id": "UCjtNjisLF34yL-rKXrgHERQ"}]), \
+                mock.patch("clipforge.tokens.health", return_value={}):
+            from clipforge import accounts
+            rows = accounts.status("youtube")
+        self.assertEqual(rows[0]["channel"], "DailySync")
+        self.assertEqual(rows[0]["channel_id"], "UCjtNjisLF34yL-rKXrgHERQ")
+
+    def test_reading_the_channel_back_records_it_on_the_account(self):
+        tmp = Path(tempfile.mkdtemp()) / "token.json"
+        tmp.write_text("{}")
+        svc = mock.MagicMock()
+        svc.channels.return_value.list.return_value.execute.return_value = {
+            "items": [{"id": "UCjtNjisLF34yL-rKXrgHERQ", "snippet": {"title": "DailySync"}}]}
+        with mock.patch("clipforge.posters.youtube._service", return_value=svc), \
+                mock.patch.object(webui, "_YT_ID_CACHE", {}), \
+                mock.patch("clipforge.accounts.update") as upd:
+            info = webui._yt_channel_identity("dailysync", tmp, force=True)
+        self.assertEqual(info, {"channel": "DailySync", "channel_id": "UCjtNjisLF34yL-rKXrgHERQ"})
+        upd.assert_called_once_with("youtube", "dailysync", channel="DailySync",
+                                    channel_id="UCjtNjisLF34yL-rKXrgHERQ")
+
 
 if __name__ == "__main__":
     unittest.main()

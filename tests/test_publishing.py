@@ -221,5 +221,25 @@ class PostingPassTests(unittest.TestCase):
         self.assertEqual(self.rec.calls, ["clip1.mp4"])
 
 
+class PublishTitleTests(unittest.TestCase):
+    """The public title: no archive paths, no .mp4, highlights numbered."""
+
+    def test_source_paths_and_extensions_never_reach_the_title(self):
+        item = {"title": "Dragnet/Season 4/Dragnet (1951) - S04E02 - The Big Fraud.mp4"}
+        self.assertEqual(M._publish_title(item, "yt:Dragnet1951"),
+                         "Dragnet (1951) - S04E02 - The Big Fraud")
+
+    def test_highlights_of_one_episode_get_different_titles(self):
+        item = {"title": "Dragnet/Season 4/Dragnet (1951) - S04E02.mp4"}
+        self.assertEqual(M._publish_title(item, "yt:x#hl01"),
+                         "Dragnet (1951) - S04E02 — part 1")
+        self.assertEqual(M._publish_title(item, "yt:x#hl02"),
+                         "Dragnet (1951) - S04E02 — part 2")
+
+    def test_a_titleless_clip_falls_back_to_its_file_name(self):
+        self.assertEqual(M._publish_title({"title": "", "edited": "/tmp/my_clip.mp4"}, "x"),
+                         "my clip")
+
+
 if __name__ == "__main__":
     unittest.main()

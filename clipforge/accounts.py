@@ -154,6 +154,16 @@ def update(platform: str, account_id: str, **fields) -> dict:
                     rec["max_per_day"] = n
             if "accepts" in fields:
                 rec["accepts"] = _clean_accepts(fields["accepts"])
+            # Which channel a token belongs to, recorded after the token is read
+            # back from Google — two channels on one login are otherwise
+            # indistinguishable from the dashboard.
+            for f in ("channel", "channel_id"):
+                if f in fields:
+                    v = str(fields[f] or "").strip()[:120]
+                    if v:
+                        rec[f] = v
+                    else:
+                        rec.pop(f, None)
             _write(data)
             return rec
     raise ValueError(f"unknown account {account_id} on {platform}")
@@ -284,6 +294,8 @@ def status(platform: str, posted_today: dict | None = None,
             "missing": miss,
             "ready": not miss,
             "is_default": a["id"] == DEFAULT_ID,
+            "channel": a.get("channel") or "",
+            "channel_id": a.get("channel_id") or "",
             "token": tokens.health(platform, a["id"]),
         })
     return out

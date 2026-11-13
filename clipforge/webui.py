@@ -11,6 +11,7 @@ system-tray app also drives. Nothing posts without poster tokens.
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -162,6 +163,86 @@ def _spawn(name: str, cfg: dict) -> dict:
                 _SCHED["next"] = time.time() + _SCHED["every_h"] * 3600
             _SCHED["wake"].set()
     return {"started": True, "log": f"/logs/{name}.log"}
+
+
+def _download_name(key: str) -> str:
+    """A save-as name built from the clip key: readable, no doubled .mp4.
+
+    'yt:Host/Dragnet (1951) - S04E02.mp4#hl01' ->
+    'Dragnet (1951) - S04E02 - hl01.mp4'.
+    """
+    base = (key or "clip").split("/")[-1]
+    stem, _sep, tag = base.partition("#")
+    stem = re.sub(r"\.(mp4|mkv|webm|mov|m4v)$", "", stem, flags=re.IGNORECASE)
+    stem = re.sub(r"[^A-Za-z0-9._ -]+", " ", stem)
+    stem = re.sub(r"\s+", " ", stem).strip(" ._-")[:70].strip(" ._-")
+    tag = re.sub(r"[^A-Za-z0-9._-]+", "", tag)
+    name = f"{stem} - {tag}".strip(" -") if tag else stem
+    return f"{(name or 'clip')}.mp4"
+
+
+def _due_for_auto_post(cfg: dict, st, targets: list[str]) -> list[str]:
+    """Clips that may publish themselves right now.
+
+    Past their review window, not gate-blocked, and still missing at least one
+    target — the exact set the review ticker hands to a 'post' pass.
+    """
+    due = []
+    for key, item in st.pending_posts(targets):
+        if publishing.review_left(cfg, item) > 0:
+            continue  # still yours to veto
+        gate = item.get("gate") or {}
+        if gate.get("ok") is False and not item.get("gate_override"):
+            continue  # blocked on purpose: it waits for your override
+        due.append(key)
+    return due
+
+
+def _review_loop(cfg: dict) -> None:
+    """Publish a clip the moment its review window runs out.
+
+    Automatic mode holds a fresh clip for `post.review_minutes` so you can veto
+    it. Auto-pilot may be hours away, so without this tick a 5-minute window
+    would really mean "until the next scheduled run". Every 30 s: is anything
+    past its window, gate-passing and still unposted? Then run a plain 'post'
+    pass. Nothing due (or post already running) costs one state read.
+    """
+    from .state import State
+    last_kick = 0.0
+    strikes = 0          # consecutive kicks that left the same clips unposted
+    last_due = None
+    while True:
+        time.sleep(30)
+        try:
+            cfg = Handler._reload_config()
+            if not publishing.automatic(cfg):
+                continue
+            proc = Handler.procs.get("post")
+            if proc is not None and proc.poll() is None:
+                continue
+            targets = [p for p, on in (cfg.get("post") or {}).items()
+                       if isinstance(on, dict) and on.get("enabled")]
+            if not targets:
+                continue
+            st = State(cfg["_paths"]["state"])
+            due = _due_for_auto_post(cfg, st, targets)
+            if not due:
+                strikes, last_due = 0, None
+                continue
+            # A failed upload (quota, network, dead token) leaves the very same
+            # clips due, so retrying flat-out just burns API calls every tick.
+            # Back off while the due set is unchanged; reset once it moves.
+            if tuple(due) != last_due:
+                strikes, last_due = 0, tuple(due)
+            wait = 0 if strikes == 0 else min(3600, 120 * (2 ** strikes))
+            if time.time() - last_kick < wait:
+                continue
+            last_kick = time.time()
+            strikes += 1
+            print(f"[review] window elapsed for {len(due)} clip(s) — posting now", flush=True)
+            _spawn("post", cfg)
+        except Exception as e:
+            print(f"[review] skipped: {type(e).__name__}: {e}", flush=True)
 
 
 def _scheduler_loop(cfg: dict) -> None:
@@ -469,6 +550,7 @@ _GLANG = """<!doctype html>
   <dialog id="vid">
     <div class="row" style="margin-bottom:10px">
       <b id="vid-title" style="flex:1"></b>
+      <a class="icon" id="b-dl" href="#" title="download this clip — the preview copy is deleted after the retention window">⬇ Download</a>
       <button class="icon danger" onclick="delClip()" id="b-del">🗑 Delete</button>
       <button class="icon" onclick="document.getElementById('vid').close()">✕</button>
     </div>
@@ -554,6 +636,7 @@ async function refresh(){
           ? `<button class="icon" onclick="approve('${r.key}');" title="${approveMode?'Approve for posting':'Post it now, without waiting out the review window'}">✅</button>` : ''}
            ${r.gate_ok===false && !r.gate_override ? `<button class="icon" onclick="gateOverride('${r.key}',true)" title="Quality gate blocked this clip — post it anyway">⚠</button>` : ''}
            ${r.views&&!r.expired ? `<button class="icon" onclick="reclip('${r.key}')" title="Winner! Cut more from this source">⏭</button>` : ''}
+           ${!r.expired ? `<a class="icon" href="/api/clip/${encodeURIComponent(r.key)}?download=1" title="Download this clip so it survives the ${s.keep_hours}h cleanup">⬇</a>` : ''}
            ${!r.expired ? `<button class="icon" onclick="editClip('${r.key}')" title="Manual edit: trim + effects">✂</button>` : ''}
            <button class="icon danger" onclick="askDel('${r.key}')" title="Delete clip">🗑</button></td>
       </tr>`).join('')}</table>
@@ -657,6 +740,8 @@ async function preview(key){
   document.getElementById('vid-title').textContent = r.title || key;
   const el = document.getElementById('vid-el');
   el.src = '/api/clip/' + encodeURIComponent(key);
+  const dl = document.getElementById('b-dl');
+  if(dl) dl.href = '/api/clip/' + encodeURIComponent(key) + '?download=1';
   document.getElementById('viddata').textContent = 'pushed ' + (r.edited||'').split('/').pop();
   document.getElementById('vid').showModal();
   setTimeout(refresh, 400);
@@ -928,8 +1013,11 @@ function acctChips(a){
 function acctBlock(key, a, s){
   const fields = (CREDF[key]||[]).map(f=>acctCredField(key, a, f[0], f[1], f[2])).join('');
   const oldToken = !!(a.token && a.token.old);
+  const chLine = a.channel
+    ? `<div class="empty" style="margin-top:4px">channel <span class="mono">${esc(a.channel)}</span>${a.channel_id?` · <span class="mono">${esc(a.channel_id)}</span>`:''} — this is where this account's clips go</div>`
+    : (a.ready ? '<div class="empty" style="margin-top:4px">channel not identified yet — click Validate to read it back from Google</div>' : '');
   const yt = key === 'youtube'
-    ? `<div class="row" style="margin-top:8px">
+    ? `${chLine}<div class="row" style="margin-top:8px">
          <button class="primary" onclick="ytConnect('${a.id}',${oldToken?'true':'false'})">${oldToken?'Re-authorize this channel →':'Connect this channel →'}</button>
          <span class="empty">${oldToken?'this token is over 30 days old — sign in again to renew it':'opens Google sign-in and saves a token for <b>'+esc(a.label)+'</b>'}</span>
        </div>
@@ -1457,6 +1545,44 @@ def _plan_text(cfg: dict) -> str:
     return "\n".join(lines)
 
 
+_YT_ID_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _yt_channel_identity(account_id: str, token_path: Path, force: bool = False) -> dict:
+    """Which channel one account's token actually belongs to.
+
+    Cached per token file mtime and written back into accounts.json, so the
+    dashboard names the channel without spending a quota unit on every poll.
+    A token can be for any channel on any login — naming it is the difference
+    between "DailySync" the label and DailySync the channel.
+    """
+    try:
+        mtime = token_path.stat().st_mtime
+    except OSError:
+        return {}
+    hit = _YT_ID_CACHE.get(str(token_path))
+    if not force and hit and hit[0] >= mtime:
+        return hit[1]
+    info: dict = {}
+    try:
+        from .posters import youtube as _yt
+        items = (_yt._service(str(token_path)).channels()
+                 .list(part="snippet", mine=True).execute().get("items") or [])
+        if items:
+            info = {"channel": items[0]["snippet"]["title"],
+                    "channel_id": items[0]["id"]}
+    except Exception:  # a state read must never fail because Google hiccupped
+        info = {}
+    _YT_ID_CACHE[str(token_path)] = (mtime, info)
+    if info and account_id:
+        try:
+            from . import accounts as _acc
+            _acc.update("youtube", account_id, **info)
+        except Exception:
+            pass
+    return info
+
+
 def _platform_status(cfg: dict, posted_today: dict | None = None) -> dict:
     """Per-platform readiness plus every account on that platform.
 
@@ -1479,6 +1605,10 @@ def _platform_status(cfg: dict, posted_today: dict | None = None) -> dict:
                     if "client_secret.json" not in r["missing"]:
                         r["missing"].append("client_secret.json")
                     r["ready"] = False
+            for r in rows:
+                tok = accounts.token_file_for(r["id"])
+                if tok.exists() and not r.get("channel"):
+                    r.update(_yt_channel_identity(r["id"], tok))
         ready_rows = [r for r in rows if r["ready"]]
         shown = ready_rows[0] if ready_rows else (rows[0] if rows
                                                   else {"missing": ["no account configured"]})
@@ -1562,6 +1692,10 @@ def _validate_platform(plat: str, account_id: str | None = None) -> dict:
             from .posters import youtube as _yt
             _yt._service(str(tok)).videos().list(part="id", chart="mostPopular",
                                                  maxResults=1).execute()
+            info = _yt_channel_identity(account_id or "", tok, force=True)
+            if info:
+                return {"ok": True, "msg": f"token VALID — channel {info['channel']} "
+                                            f"({info['channel_id']})"}
             return {"ok": True, "msg": "OAuth token VALID (1 quota unit used)"}
         except ImportError:
             return {"ok": None, "msg": "token saved — install the Google client to live-check: pip install -r requirements-posters.txt"}
@@ -2077,9 +2211,14 @@ class Handler(BaseHTTPRequestHandler):
     def _stream_clip(self):
         from urllib.parse import unquote
         from .state import State
-        key = unquote(self.path[len("/api/clip/"):])
+        raw = unquote(self.path[len("/api/clip/"):])
+        key, _sep, query = raw.partition("?")
+        # ?download=1 turns the same stream into a save-as, so a clip can be
+        # kept after the preview window deletes it from disk.
+        download = "download=1" in query
         st = State(self.cfg["_paths"]["state"])
-        f = st.d.get(key, {}).get("edited")
+        item = st.d.get(key, {})
+        f = item.get("edited") or item.get("path")
         if not f or not Path(f).exists():
             return self._json({"error": "clip file not found"}, 404)
         path, size = Path(f), Path(f).stat().st_size
@@ -2101,6 +2240,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-store")  # re-cuts replace files in place
         self.send_header("Content-Length", str(length))
+        if download:
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="{_download_name(key)}"')
+
         if code == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
@@ -2449,6 +2592,7 @@ def serve(cfg: dict, host: str = "127.0.0.1", port: int = 8787,
     persisted = float((cfg.get("schedule") or {}).get("every_h") or 0)
     _SCHED["every_h"] = float(every_h or persisted)
     threading.Thread(target=_scheduler_loop, args=(cfg,), daemon=True).start()
+    threading.Thread(target=_review_loop, args=(cfg,), daemon=True).start()
     if _SCHED["every_h"]:
         print(f"auto-pilot armed: 'once' every {_SCHED['every_h']:g} h "
               "(pause/change it in the dashboard)", flush=True)

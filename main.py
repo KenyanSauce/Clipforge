@@ -606,7 +606,7 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
             print(f"[{ts()}] quality gate blocked {key}: {', '.join(reasons) or 'failed checks'}"
                   f" — use “Post anyway” in the dashboard to publish it regardless")
             continue
-        base = (item.get("title") or Path(item["edited"]).stem[:-7].replace("_", " ")).strip()
+        base = _publish_title(item, key)
         for platform in targets:
             if st.d[key].get("posted", {}).get(platform):
                 continue
@@ -671,6 +671,28 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
             print(f"[{ts()}] {left} clip(s) queued ({in_review} inside the review window)")
         elif pacing:
             print(f"[{ts()}] {left} clip(s) held for the next release slot")
+
+
+def _publish_title(item: dict, key: str) -> str:
+    """The title a viewer sees: no source paths, no .mp4, one per highlight.
+
+    Local sources keep their archive path as the state title
+    ("Dragnet/Season 4/Dragnet (1951) - S04E02.mp4"), which used to publish as
+    the literal public title and gave every highlight of an episode the exact
+    same name. Use the file name, then number the highlights apart.
+    """
+    raw = str(item.get("title") or "").strip()
+    raw = raw.rsplit("/", 1)[-1]
+    raw = re.sub(r"\.(mp4|mkv|webm|mov|m4v)$", "", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"[\x00-\x1f]+", " ", raw)
+    raw = re.sub(r"\s+", " ", raw).strip(" ._-")
+    if not raw:
+        raw = Path(str(item.get("edited") or key)).stem.replace("_", " ").strip() or "clip"
+    tag = key.rsplit("#", 1)[-1] if "#" in key else ""
+    num = re.search(r"(\d+)$", tag)
+    if num:
+        raw = f"{raw} — part {int(num.group(1))}"
+    return raw[:95]
 
 
 def _post_results(cfg: dict, st: State, targets: list[str]) -> list[dict]:
