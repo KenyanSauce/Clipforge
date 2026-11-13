@@ -85,8 +85,15 @@ def post(video_path: str, caption: str = "", account: dict | None = None,
     resp = None
     while resp is None:
         try:
-            resp = req.next_chunk()
+            # A resumable upload yields (progress, body); reading it as the body
+            # raised after the upload had already landed, so the queue kept the
+            # clip and posted it again — duplicates on the channel, and a burned
+            # daily upload limit.
+            chunk = req.next_chunk()
+            _status, resp = chunk if isinstance(chunk, tuple) else (1, chunk)
         except Exception as e:
             return f"fail(upload: {e})"
+    if not isinstance(resp, dict) or not resp.get("id"):
+        return f"fail(upload: no video id in response: {str(resp)[:200]})"
     url = f"https://youtu.be/{resp['id']}"
     return f"ok({url})" if privacy == "public" else f"ok({url} {privacy})"
