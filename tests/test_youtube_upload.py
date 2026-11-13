@@ -64,5 +64,29 @@ class YoutubeUploadTests(unittest.TestCase):
         self.assertTrue(res.startswith("fail(upload:"))
 
 
+class TokenScopeTests(unittest.TestCase):
+    """A saved token refreshes with the scopes it was granted, not today's list.
+
+    Widening SCOPES for a re-auth must not turn every working token into
+    invalid_scope and stop uploads.
+    """
+
+    def _load(self, token: dict):
+        tmp = Path(tempfile.mkdtemp())
+        path = tmp / "token.json"
+        path.write_text(__import__("json").dumps(token))
+        with mock.patch.object(youtube, "_token_path", return_value=path), \
+                mock.patch("google.oauth2.credentials.Credentials.from_authorized_user_file") as load:
+            youtube._creds()
+        return load.call_args[0][1]
+
+    def test_the_granted_scopes_are_used(self):
+        granted = ["https://www.googleapis.com/auth/youtube.upload"]
+        self.assertEqual(self._load({"scopes": granted, "refresh_token": "r"}), granted)
+
+    def test_a_token_without_recorded_scopes_falls_back_to_the_current_list(self):
+        self.assertEqual(self._load({"refresh_token": "r"}), youtube.SCOPES)
+
+
 if __name__ == "__main__":
     unittest.main()

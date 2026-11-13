@@ -23,8 +23,11 @@ def _client_secrets_path() -> Path:
 def _token_path(token_file: str | None = None) -> Path:
     return creds.project_path(token_file or TOKEN_FILE)
 
+# force-ssl is the management scope: upload, read stats, and delete a video.
+# Without it a duplicate upload cannot be cleaned up through the API at all.
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
-          "https://www.googleapis.com/auth/youtube.readonly"]  # read = stats back
+          "https://www.googleapis.com/auth/youtube.readonly",
+          "https://www.googleapis.com/auth/youtube.force-ssl"]  # read = stats back
 
 
 def _creds(token_file: str | None = None, force: bool = False):
@@ -35,7 +38,16 @@ def _creds(token_file: str | None = None, force: bool = False):
     token_path = _token_path(token_file)
     creds = None
     if token_path.exists() and not force:
-        creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
+        # Refresh with the scopes this token was actually granted. Google
+        # rejects a refresh whose scope list differs from the consent
+        # (invalid_scope), so widening SCOPES for a re-auth must never break a
+        # token that is still working.
+        try:
+            import json as _json
+            granted = _json.loads(token_path.read_text()).get("scopes") or SCOPES
+        except (OSError, ValueError):
+            granted = SCOPES
+        creds = Credentials.from_authorized_user_file(str(token_path), granted)
     if creds and creds.expired and creds.refresh_token:
         creds.refresh(Request())
     if force or not creds or not creds.valid:
