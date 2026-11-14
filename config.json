@@ -85,8 +85,8 @@
     "enabled": true,
     "max_per_video": 2,
     "min_score": 0,
-    "min_clip_seconds": 62,
-    "max_clip_seconds": 95
+    "min_clip_seconds": 24,
+    "max_clip_seconds": 42
   },
   "_comment_highlights": "When a whitelisted video exceeds max_source_duration_seconds, Whisper scores its best moments and queues those for posting instead.",
   "_comment_clip_len": "Clip length in seconds (62-95 by default). TikTok's Creator Rewards Program only pays for videos of at least 1 minute, so the window starts just above it. Lower it (e.g. 30 and 60) if short-form reach matters more to you than TikTok payout — python main.py doctor flags the trade-off.",
@@ -179,7 +179,7 @@
     "_comment_grade": "Color grade preset applied to the edit: '', 'warm', 'cool', 'pop', 'mono', 'cinema'. Manual re-cuts in the dashboard can pick their own per clip.",
     "watermark": "@YourPage",
     "subtitles": {
-      "enabled": false,
+      "enabled": true,
       "_comment": "Requires: pip install -r requirements-subtitles.txt (uses faster-whisper, needs some CPU/RAM)"
     },
     "music": {
@@ -188,7 +188,7 @@
       "_comment": "Optional background bed: set path to any mp3/wav file (loops under the video + voiceover). volume 0.0-1.0; 0.15 keeps it under the speech. Empty path = off."
     },
     "karaoke": {
-      "enabled": false,
+      "enabled": true,
       "style": "pop",
       "_comment": "Word-by-word highlight captions on highlight clips (Whisper word timestamps, karaoke fill). style 'pop' = big mid-screen lime pop-words (TikTok style); omit or use 'plain' for the classic bottom-bar look. Optional overrides: fontsize, margin_v, primary, secondary (ASS hex colours like &H0000F0FF)."
     }

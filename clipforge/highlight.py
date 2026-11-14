@@ -231,32 +231,60 @@ def score_window(sents: list[dict], pace_avg: float) -> float:
     return round(sc, 2)
 
 
+SPEECH_GAP = 1.2      # a longer pause than this is a hole, not a beat
+MIN_RUN_SECONDS = 8.0  # shorter speech runs cannot carry a clip
+
+
+def speech_runs(sents: list[dict], max_gap: float = SPEECH_GAP) -> list[list[dict]]:
+    """Split sentences into runs that play with no long hole in the audio.
+
+    A window may only span one run. Before this, a window could start on the
+    opening narration and end on a line 30 s later, swallowing whatever sat
+    between — music, a silent shot, or a repeat of the same narration. That is
+    why a clip could open with the narrator and then say nothing for 11 s.
+    """
+    runs, cur = [], []
+    for s in sents:
+        if cur and s["start"] - cur[-1]["end"] > max_gap:
+            runs.append(cur)
+            cur = []
+        cur.append(s)
+    if cur:
+        runs.append(cur)
+    return runs
+
+
 def find_windows(sents: list[dict], min_seconds: float = MIN_CLIP_SECONDS,
-                 max_seconds: float = MAX_CLIP_SECONDS) -> tuple[list[list[dict]], float]:
-    """Greedy sentence-anchored windows, `min_seconds` to `max_seconds` long."""
+                 max_seconds: float = MAX_CLIP_SECONDS,
+                 max_gap: float = SPEECH_GAP) -> tuple[list[list[dict]], float]:
+    """Greedy sentence-anchored windows, inside contiguous speech runs only."""
     total_words = sum(s["words"] for s in sents)
     total_dur = max(1.0, sents[-1]["end"] - sents[0]["start"]) if sents else 1.0
     pace_avg = total_words / total_dur
 
-    windows, i = [], 0
-    while i < len(sents):
-        j = i
-        while j < len(sents) and sents[j]["end"] - sents[i]["start"] < min_seconds:
-            j += 1
-        # extend to first sentence-end within the cap
-        while j < len(sents) and sents[j]["end"] - sents[i]["start"] <= max_seconds:
-            if STRONG_STOP.search(sents[j]["text"]) and sents[j]["end"] - sents[i]["start"] >= min_seconds:
-                break
-            j += 1
-        if j < len(sents) and sents[j]["end"] - sents[i]["start"] <= max_seconds:
-            j += 1
-        if j <= i:
-            # oversized single sentence (>= max): cap it to one item and always
-            # advance i — guarantees termination. Encoding length is bounded
-            # downstream by dur = min(max_seconds, end - start).
-            j = min(i + 1, len(sents))
-        windows.append(sents[i:j])
-        i = j
+    windows = []
+    for run in speech_runs(sents, max_gap):
+        if not run or run[-1]["end"] - run[0]["start"] < MIN_RUN_SECONDS:
+            continue
+        i = 0
+        while i < len(run):
+            j = i
+            while j < len(run) and run[j]["end"] - run[i]["start"] < min_seconds:
+                j += 1
+            # extend to first sentence-end within the cap
+            while j < len(run) and run[j]["end"] - run[i]["start"] <= max_seconds:
+                if STRONG_STOP.search(run[j]["text"]) and run[j]["end"] - run[i]["start"] >= min_seconds:
+                    break
+                j += 1
+            if j < len(run) and run[j]["end"] - run[i]["start"] <= max_seconds:
+                j += 1
+            if j <= i:
+                # oversized single sentence (>= max): cap it to one item and
+                # always advance i — guarantees termination. Encoding length is
+                # bounded downstream by dur = min(max_seconds, end - start).
+                j = min(i + 1, len(run))
+            windows.append(run[i:j])
+            i = j
     return windows, round(pace_avg, 2)
 
 
@@ -293,7 +321,7 @@ def _karaoke_ass(sents: list[dict], path: Path, style: dict | None = None) -> bo
     style = style or {}
     pop = style.get("style") == "pop"
     fontsize = int(style.get("fontsize", 76 if pop else 64))
-    margin_v = int(style.get("margin_v", 420 if pop else 180))
+    margin_v = int(style.get("margin_v", 560 if pop else 180))
     primary = style.get("primary", "&H0000F0FF" if pop else "&H0005F5FF")  # lime pop
     secondary = style.get("secondary", "&H01FFFFFF")
     header = ("".join(_KASS_HEADER.splitlines(True)[:4]) +
@@ -306,6 +334,27 @@ def _karaoke_ass(sents: list[dict], path: Path, style: dict | None = None) -> bo
     for s in sents:
         wts = s.get("wts") or []
         if not wts:
+            continue
+        if pop:
+            # 1-3 words at a time, each chunk popping in: reads at thumb speed
+            # and keeps the eye moving instead of parking a whole sentence.
+            group: list[str] = []
+            g0 = None
+            for w, ts, e in wts:
+                if g0 is None:
+                    g0 = ts
+                group.append(w.strip())
+                if len(group) >= 3 or e - g0 >= 1.5:
+                    pop_in = ("{\\fad(70,45)\\t(0,90,\\fscx112\\fscy112)"
+                              "\\t(90,170,\\fscx100\\fscy100)}")
+                    rows.append(f"Dialogue: 0,{_ass_t(g0)},{_ass_t(e)},K,,0,0,0,,"
+                                f"{pop_in}{' '.join(group).upper()}")
+                    group, g0 = [], None
+            if group and g0 is not None:
+                pop_in = ("{\\fad(70,45)\\t(0,90,\\fscx112\\fscy112)"
+                          "\\t(90,170,\\fscx100\\fscy100)}")
+                rows.append(f"Dialogue: 0,{_ass_t(g0)},{_ass_t(wts[-1][2])},K,,0,0,0,,"
+                            f"{pop_in}{' '.join(group).upper()}")
             continue
         t0 = wts[0][1]
         t1 = max(wts[-1][2], s["end"])
@@ -339,20 +388,78 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
 
+HARD_GAP = 0.55   # a pause longer than this gets cut out, not endured
+CUT_PAD = 0.12    # air kept either side of a kept line
+
+
+def keep_intervals(speech, lo: float, hi: float, gap: float = HARD_GAP,
+                   pad: float = CUT_PAD) -> list[tuple[float, float]]:
+    """Absolute (start, end) spans worth keeping inside [lo, hi].
+
+    `speech` is the clip's line timings. Anything between two lines that is not
+    speech — a music sting, a silent reaction shot, a held beat — is what the
+    jump cut removes, so the clip never sits on dead air.
+    """
+    spans = []
+    for a, b in speech:
+        a, b = max(lo, float(a) - pad), min(hi, float(b) + pad)
+        if b - a >= 0.2:
+            spans.append([a, b])
+    spans.sort()
+    merged: list[list[float]] = []
+    for a, b in spans:
+        if merged and a - merged[-1][1] <= gap:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [(a, b) for a, b in merged]
+
+
+def _map_time(t: float, keep: list[tuple[float, float]]) -> float:
+    """Source time -> time in the jump-cut output (dropped gaps collapse)."""
+    out = 0.0
+    for a, b in keep:
+        if t < a:
+            return out
+        if t <= b:
+            return out + (t - a)
+        out += b - a
+    return out
+
+
+def _span_expr(keep: list[tuple[float, float]], offset: float) -> str:
+    return "+".join(f"between(t,{a - offset:.3f},{b - offset:.3f})" for a, b in keep)
+
+
 def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
              hook_text: str | None = None, vo_path: str | None = None,
              retention: str | None = None, music: dict | None = None,
-             ass_karaoke: dict | None = None, effects: dict | None = None) -> tuple[bool, str]:
+             ass_karaoke: dict | None = None, effects: dict | None = None,
+             kinetic: dict | None = None) -> tuple[bool, str]:
     if which("ffmpeg") is None:
         return False, "ffmpeg not installed"
     capfile = Path(out).with_suffix(".txt")
     ass_file = Path(out).with_suffix(".ass")
+
+    # --- kinetic pass: jump-cut the dead air, punch in on every kept line -----
+    kin = kinetic or {}
+    speech = [(float(a), float(b)) for a, b in (kin.get("speech") or [])]
+    keep = keep_intervals(speech, start, start + dur) if speech else []
+    if keep and sum(b - a for a, b in keep) > dur - 0.35:
+        keep = []            # nothing actually dropped -> leave the clip intact
+    sel = _span_expr(keep, start) if len(keep) > 1 else ""
+    out_dur = sum(b - a for a, b in keep) if sel else dur
+
     use_karaoke = False
     if ass_karaoke:
         off = float(ass_karaoke.get("offset", 0.0))
+
+        def _t(t: float, _off=off) -> float:
+            return _map_time(t, keep) if sel else t - _off
+
         shifted = [{
-            "end": s.get("end", 0.0) - off,
-            "wts": [(w, max(0.0, ts - off), e - off)
+            "end": _t(s.get("end", 0.0)),
+            "wts": [(w, _t(ts), _t(e))
                     for w, ts, e in (s.get("wts") or []) if e > off],
         } for s in ass_karaoke.get("sents", [])]
         shifted = [s for s in shifted if s["wts"]]
@@ -362,6 +469,16 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
     vf = [
         "crop=ih*9/16:ih", "scale=1080:1920",
     ]
+    if sel:
+        vf.append("select='" + sel + "'")
+        vf.append("setpts=N/FRAME_RATE/TB")
+    # Punch-ins: a hard 9% step in, held ~0.4 s, every ~2 s. zoompan only sees
+    # frame counters (`on`), not `t`, so the cadence is counted, not timed.
+    # Around two visual changes a second is the pace short-form retention wants.
+    if kin.get("punch_zoom", True):
+        z = r"1.04+0.09*gt(mod(on\,60)\,48)"
+        vf.append(f"zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                  f"d=1:s=1080x1920:fps=30")
     if use_karaoke:
         vf.append("subtitles=" + ass_file.as_posix())
     else:
@@ -393,7 +510,7 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
         g = grade_filter(fx.get("grade") or "")
         if g:
             plain.append(g)
-        if fx.get("zoom"):
+        if fx.get("zoom") and not kin.get("punch_zoom", True):
             plain.append("zoompan=z='min(1+0.08*on/450,1.08)':"
                          "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=30")
     vf = plain + [v.replace(":", "\\:").replace("'", "\\'") for v in esc]
@@ -410,12 +527,20 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
         extra += m_extra
     cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}",
            "-i", src] + extra
+    # jump-cut the source audio exactly like the picture, then normalise to the
+    # level phones and platform loudness targets expect (-14 LUFS)
+    acut = ""
+    if sel:
+        acut = "aselect='" + sel + "',asetpts=N/SR/TB,"
+    # loudnorm alone can still overshoot on a hard cut, so a limiter catches
+    # the peaks: platforms reject or duck anything hotter than about -1 dBTP.
+    loud = "loudnorm=I=-13:TP=-2:LRA=11,alimiter=limit=0.70:level=0"
     if vo_path or m_extra:
         has_audio = src_has_audio(src)
         parts = ["[0:v]" + ",".join(vf) + "[v]"]
         labels = []
         if has_audio:
-            parts.append("[0:a]volume=0.8[a0]")
+            parts.append("[0:a]volume=0.8," + acut + "anull[a0]")
             labels.append("[a0]")
         if vo_path:
             parts.append("[1:a]adelay=350|350,volume=1.2[a1]")
@@ -424,18 +549,19 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
             parts.append(f"[{m_idx}:a]volume={m_vol}[am]")
             labels.append("[am]")
         if len(labels) == 1:
-            parts.append(f"{labels[0]}anull[a]")
+            parts.append(f"{labels[0]}{loud}[a]")
             amap = "[a]"
         else:
             finite = has_audio or bool(vo_path)
             parts.append("".join(labels)
-                         + f"amix=inputs={len(labels)}:duration={'first' if finite else 'longest'}[a]")
+                         + f"amix=inputs={len(labels)}:duration={'first' if finite else 'longest'},"
+                         + loud + "[a]")
             amap = "[a]"
         cmd += ["-filter_complex", ";".join(parts), "-map", "[v]", "-map", amap]
         if m_extra and not has_audio and not vo_path:
             cmd += ["-shortest"]  # endless music loop is trimmed by the video
     else:
-        cmd += ["-vf", ",".join(vf)]
+        cmd += ["-vf", ",".join(vf), "-af", acut + loud]
     cmd += [
         "-c:v", "libx264", "-preset", "veryfast", "-b:v", "2600k",
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
@@ -469,6 +595,23 @@ def scene_cuts(src: str, threshold: float = 0.35) -> list[float]:
             except ValueError:
                 pass
     return cuts
+
+
+def _text_key(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9']+", text.lower()))
+
+
+def same_story(a: str, b: str, overlap: float = 0.7) -> bool:
+    """True when two windows say the same thing (repeated narration, recaps).
+
+    Episode recaps and "previously on" blocks repeat whole lines verbatim, and a
+    batch used to ship both copies as separate clips. Overlap is measured on
+    word sets so a one-word difference does not hide a repeat.
+    """
+    ka, kb = _text_key(a), _text_key(b)
+    if not ka or not kb:
+        return False
+    return len(ka & kb) / len(ka | kb) >= overlap
 
 
 def _genre_windows(sents: list[dict], genre: str, src: str,
@@ -571,6 +714,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
 
     results = []
     taken: list[tuple[float, float]] = []
+    taken_text: list[str] = []
     n = 0
     recent = [h for h in (recent_hooks or []) if h]
     last_voice = None
@@ -586,7 +730,11 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
         if any(min(clip_end, t1) - max(start, t0) > 0.4 * (clip_end - start)
                for t0, t1 in taken):
             continue
+        window_text = " ".join(s["text"] for s in sents)
+        if any(same_story(window_text, t) for t in taken_text):
+            continue  # the same narration already carries another clip
         taken.append((start, clip_end))
+        taken_text.append(window_text)
         n += 1
         out = str(Path(out_dir) / f"clip_{n:02d}.mp4")
         hook_text = vo = hook_ret = None
@@ -604,6 +752,8 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
         ok, err = cut_clip(src, start, dur, sents[0]["text"], out,
                            hook_text=hook_text, vo_path=vo, retention=hook_ret,
                            music=music,
+                           kinetic={"speech": [(s["start"], s["end"]) for s in sents],
+                                    "offset": start},
                            ass_karaoke=({"sents": sents, "offset": start,
                                          "style": karaoke_cfg} if want_karaoke else None))
         try:

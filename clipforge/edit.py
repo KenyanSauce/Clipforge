@@ -51,6 +51,9 @@ def edit_video(cfg: dict, src: str, out_name: str, srt: str | None = None,
         vf.append("drawtext=textfile='" + Path(out).with_suffix(".rettxt").as_posix() +
                   "':fontcolor=white@0.65:fontsize=24:expansion=none:x=28:y=h-44")
 
+    # -14 LUFS: the level phone speakers and platform normalisation expect, so
+    # quiet dialogue and loud music stop swinging between clips.
+    loud = "loudnorm=I=-13:TP=-2:LRA=11,alimiter=limit=0.70:level=0"
     cmd = ["ffmpeg", "-y", "-i", src]
     mi = music_input(ecfg)          # music extras + volume, or None
     has_audio = src_has_audio(src)
@@ -58,18 +61,18 @@ def edit_video(cfg: dict, src: str, out_name: str, srt: str | None = None,
         cmd += ["-i", vo_path]
         m_idx = 2 if mi else -1
         parts = [f"[0:v]{','.join(vf)}[v]" if vf else None,
-                 "[0:a]volume=0.8[a0]" if has_audio else None,
+                 f"[0:a]volume=0.8,{loud}[a0]" if has_audio else None,
                  "[1:a]adelay=350|350,volume=1.2[a1]",
                  f"[{m_idx}:a]volume={mi[1]}[am]" if mi else None]
         parts = [p for p in parts if p]
         if has_audio and mi:
-            parts.append("[a0][a1][am]amix=inputs=3:duration=first[a]")
+            parts.append(f"[a0][a1][am]amix=inputs=3:duration=first,{loud}[a]")
         elif has_audio:
-            parts.append("[a0][a1]amix=inputs=2:duration=first[a]")
+            parts.append(f"[a0][a1]amix=inputs=2:duration=first,{loud}[a]")
         elif mi:
-            parts.append("[a1][am]amix=inputs=2:duration=first[a]")
+            parts.append(f"[a1][am]amix=inputs=2:duration=first,{loud}[a]")
         else:
-            parts.append("[a1]anull[a]")
+            parts.append(f"[a1]{loud}[a]")
         if mi:
             cmd += mi[0]
         cmd += ["-filter_complex", ";".join(parts), "-map", "[v]" if vf else "0:v", "-map", "[a]"]
@@ -82,17 +85,17 @@ def edit_video(cfg: dict, src: str, out_name: str, srt: str | None = None,
                  f"[{m_idx}:a]volume={mi[1]}[am]"]
         parts = [p for p in parts if p]
         if has_audio:
-            parts.append("[a0][am]amix=inputs=2:duration=first[a]")
+            parts.append(f"[a0][am]amix=inputs=2:duration=first,{loud}[a]")
             need_shortest = False
         else:
-            parts.append("[am]anull[a]")
+            parts.append(f"[am]{loud}[a]")
             need_shortest = True  # music loop is endless; stop with video
         cmd += mi[0]
         cmd += ["-filter_complex", ";".join(parts), "-map", "[v]" if vf else "0:v", "-map", "[a]"]
         if need_shortest:
             cmd += ["-shortest"]
     elif vf:
-        cmd += ["-vf", ",".join(vf)]
+        cmd += ["-vf", ",".join(vf), "-af", loud]
     cmd += [
         "-c:v", "libx264", "-preset", "veryfast", "-b:v", "1500k", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "96k",
