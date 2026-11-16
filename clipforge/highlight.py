@@ -262,9 +262,14 @@ def find_windows(sents: list[dict], min_seconds: float = MIN_CLIP_SECONDS,
     total_dur = max(1.0, sents[-1]["end"] - sents[0]["start"]) if sents else 1.0
     pace_avg = total_words / total_dur
 
+    # A window has to be able to carry most of the target length: a 6 s burst
+    # of speech in a 16 s goal would otherwise ship as a 6 s clip. The floor
+    # never exceeds 12 s, so a 62 s monetisation window still accepts shorter
+    # runs rather than dropping the whole source.
+    min_run = max(4.0, min(min_seconds * 0.75, 12.0))
     windows = []
     for run in speech_runs(sents, max_gap):
-        if not run or run[-1]["end"] - run[0]["start"] < MIN_RUN_SECONDS:
+        if not run or run[-1]["end"] - run[0]["start"] < min_run:
             continue
         i = 0
         while i < len(run):
@@ -283,7 +288,11 @@ def find_windows(sents: list[dict], min_seconds: float = MIN_CLIP_SECONDS,
                 # always advance i — guarantees termination. Encoding length is
                 # bounded downstream by dur = min(max_seconds, end - start).
                 j = min(i + 1, len(run))
-            windows.append(run[i:j])
+            span = run[j - 1]["end"] - run[i]["start"]
+            # the last window of a run is often just its tail: a 3 s leftover
+            # is a scroll-past, not a clip, so it does not ship
+            if span >= min_run:
+                windows.append(run[i:j])
             i = j
     return windows, round(pace_avg, 2)
 
@@ -435,7 +444,7 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
              hook_text: str | None = None, vo_path: str | None = None,
              retention: str | None = None, music: dict | None = None,
              ass_karaoke: dict | None = None, effects: dict | None = None,
-             kinetic: dict | None = None) -> tuple[bool, str]:
+             kinetic: dict | None = None, sfx: dict | None = None) -> tuple[bool, str]:
     if which("ffmpeg") is None:
         return False, "ffmpeg not installed"
     capfile = Path(out).with_suffix(".txt")
@@ -515,16 +524,42 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
                          "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=30")
     vf = plain + [v.replace(":", "\\:").replace("'", "\\'") for v in esc]
 
-    extra = ["-i", vo_path] if vo_path else []
     from .edit import music_input, src_has_audio
-    m_extra, m_vol, m_idx = None, 0.0, -1
+    extra: list[str] = []
+    idx = 1                      # input 0 is the source clip
+    vo_idx = music_idx = sfx_idx = -1
+    if vo_path:
+        vo_idx, idx = idx, idx + 1
+        extra += ["-i", vo_path]
+    m_vol = 0.0
     if music and music.get("path"):
         got = music_input({"music": music})
         if got:
             m_extra, m_vol = got
-            m_idx = 2 if vo_path else 1
-    if m_extra:
-        extra += m_extra
+            music_idx, idx = idx, idx + 1
+            extra += m_extra
+
+    # --- sound effects: whoosh on a cut, pop on a caption change -------------
+    cut_times = [_map_time(a, keep) for a, _b in keep[1:]] if sel else []
+    cap_times = [_map_time(a, keep) if sel else max(0.0, a - start)
+                 for a, _b in speech]
+    sfx_track = None
+    scfg = sfx or {}
+    if scfg.get("enabled", True) and (cut_times or cap_times):
+        from . import sfx as S
+        cues = S.placements(cut_times, cap_times,
+                            min_gap=float(scfg.get("min_gap", 1.4)))
+        lib = S.ensure_library(scfg.get("dir"))
+        if cues and lib:
+            sfx_track = S.build_track(
+                Path(out).with_suffix(".sfx.wav"), out_dur, cues, lib,
+                gains={"whoosh": float(scfg.get("whoosh_volume", 0.16)),
+                       "pop": float(scfg.get("pop_volume", 0.13))})
+        if sfx_track:
+            sfx_idx, idx = idx, idx + 1
+            extra += ["-i", sfx_track]
+
+    has_audio = src_has_audio(src)
     cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}",
            "-i", src] + extra
     # jump-cut the source audio exactly like the picture, then normalise to the
@@ -534,32 +569,31 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
         acut = "aselect='" + sel + "',asetpts=N/SR/TB,"
     # loudnorm alone can still overshoot on a hard cut, so a limiter catches
     # the peaks: platforms reject or duck anything hotter than about -1 dBTP.
-    loud = "loudnorm=I=-13:TP=-2:LRA=11,alimiter=limit=0.70:level=0"
-    if vo_path or m_extra:
-        has_audio = src_has_audio(src)
+    loud = ("acompressor=threshold=-26dB:ratio=4:attack=8:release=180:makeup=6dB,"
+            "loudnorm=I=-14:TP=-2:LRA=11,alimiter=limit=0.70:level=0")
+    if vo_idx >= 0 or music_idx >= 0 or sfx_idx >= 0:
         parts = ["[0:v]" + ",".join(vf) + "[v]"]
         labels = []
         if has_audio:
             parts.append("[0:a]volume=0.8," + acut + "anull[a0]")
             labels.append("[a0]")
-        if vo_path:
-            parts.append("[1:a]adelay=350|350,volume=1.2[a1]")
+        if vo_idx >= 0:
+            parts.append(f"[{vo_idx}:a]adelay=350|350,volume=1.2[a1]")
             labels.append("[a1]")
-        if m_extra:
-            parts.append(f"[{m_idx}:a]volume={m_vol}[am]")
+        if music_idx >= 0:
+            parts.append(f"[{music_idx}:a]volume={m_vol}[am]")
             labels.append("[am]")
+        if sfx_idx >= 0:
+            parts.append(f"[{sfx_idx}:a]volume=1.0[as]")
+            labels.append("[as]")
+        trim = f"atrim=0:{out_dur:.3f},"
         if len(labels) == 1:
-            parts.append(f"{labels[0]}{loud}[a]")
-            amap = "[a]"
+            parts.append(f"{labels[0]}{trim}{loud}[a]")
         else:
-            finite = has_audio or bool(vo_path)
             parts.append("".join(labels)
-                         + f"amix=inputs={len(labels)}:duration={'first' if finite else 'longest'},"
-                         + loud + "[a]")
-            amap = "[a]"
-        cmd += ["-filter_complex", ";".join(parts), "-map", "[v]", "-map", amap]
-        if m_extra and not has_audio and not vo_path:
-            cmd += ["-shortest"]  # endless music loop is trimmed by the video
+                         + f"amix=inputs={len(labels)}:duration=longest:normalize=0,"
+                         + trim + loud + "[a]")
+        cmd += ["-filter_complex", ";".join(parts), "-map", "[v]", "-map", "[a]"]
     else:
         cmd += ["-vf", ",".join(vf), "-af", acut + loud]
     cmd += [
@@ -568,7 +602,8 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
         "-movflags", "+faststart", out,
     ]
     r = subprocess.run(cmd, capture_output=True, text=True)
-    for f in (capfile, ass_file, Path(out).with_suffix(".hooktxt"), Path(out).with_suffix(".rettxt")):
+    for f in (capfile, ass_file, Path(out).with_suffix(".hooktxt"),
+              Path(out).with_suffix(".rettxt"), Path(out).with_suffix(".sfx.wav")):
         try:
             f.unlink()
         except OSError:
@@ -674,6 +709,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
                     source_title: str = "", genre: str = "auto",
                     music: dict | None = None,
                     karaoke_cfg: dict | None = None,
+                    sfx_cfg: dict | None = None,
                     min_seconds: float = MIN_CLIP_SECONDS,
                     max_seconds: float = MAX_CLIP_SECONDS,
                     recent_hooks: list[str] | None = None,
@@ -754,6 +790,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
                            music=music,
                            kinetic={"speech": [(s["start"], s["end"]) for s in sents],
                                     "offset": start},
+                           sfx=sfx_cfg,
                            ass_karaoke=({"sents": sents, "offset": start,
                                          "style": karaoke_cfg} if want_karaoke else None))
         try:

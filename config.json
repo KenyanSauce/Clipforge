@@ -85,8 +85,8 @@
     "enabled": true,
     "max_per_video": 2,
     "min_score": 0,
-    "min_clip_seconds": 24,
-    "max_clip_seconds": 42
+    "min_clip_seconds": 16,
+    "max_clip_seconds": 28
   },
   "_comment_highlights": "When a whitelisted video exceeds max_source_duration_seconds, Whisper scores its best moments and queues those for posting instead.",
   "_comment_clip_len": "Clip length in seconds (62-95 by default). TikTok's Creator Rewards Program only pays for videos of at least 1 minute, so the window starts just above it. Lower it (e.g. 30 and 60) if short-form reach matters more to you than TikTok payout — python main.py doctor flags the trade-off.",
@@ -186,6 +186,14 @@
       "path": "",
       "volume": 0.15,
       "_comment": "Optional background bed: set path to any mp3/wav file (loops under the video + voiceover). volume 0.0-1.0; 0.15 keeps it under the speech. Empty path = off."
+    },
+    "sfx": {
+      "enabled": true,
+      "dir": "assets/sfx",
+      "whoosh_volume": 0.16,
+      "pop_volume": 0.13,
+      "min_gap": 1.4,
+      "_comment": "Whoosh on every jump cut, pop on a caption change. Sounds are synthesised into edit.sfx.dir on first use; drop in your own whoosh.wav / pop.wav to override. Volumes sit under the voice (0.13-0.16)."
     },
     "karaoke": {
       "enabled": true,

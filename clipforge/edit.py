@@ -53,7 +53,8 @@ def edit_video(cfg: dict, src: str, out_name: str, srt: str | None = None,
 
     # -14 LUFS: the level phone speakers and platform normalisation expect, so
     # quiet dialogue and loud music stop swinging between clips.
-    loud = "loudnorm=I=-13:TP=-2:LRA=11,alimiter=limit=0.70:level=0"
+    loud = ("acompressor=threshold=-26dB:ratio=4:attack=8:release=180:makeup=6dB,"
+            "loudnorm=I=-14:TP=-2:LRA=11,alimiter=limit=0.70:level=0")
     cmd = ["ffmpeg", "-y", "-i", src]
     mi = music_input(ecfg)          # music extras + volume, or None
     has_audio = src_has_audio(src)

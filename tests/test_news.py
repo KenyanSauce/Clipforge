@@ -50,9 +50,10 @@ class NewsBonusTests(unittest.TestCase):
 
 class NewsWindowTests(unittest.TestCase):
     def test_news_marker_is_only_set_for_the_news_genre(self):
-        # three report lines = a 9 s speech run, long enough to window on
+        # 20 report lines = a 60 s speech run, long enough to window on at the
+        # default 62 s minimum (a 9 s fixture can no longer form a window)
         for genre, expected in (("news", True), ("auto", False), ("ted", False)):
-            windows, _ = H._genre_windows(sents([REPORT] * 3), genre, "unused.mp4")
+            windows, _ = H._genre_windows(sents([REPORT] * 20), genre, "unused.mp4")
             self.assertTrue(windows)
             marked = any(s.get("_news") for w in windows for s in w)
             self.assertEqual(marked, expected, f"genre {genre}")
