@@ -89,6 +89,7 @@ def cmd_pull(cfg: dict, url: str, max_clips: int | None = None, genre: str = "au
                            karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
                            sfx_cfg=cfg.get("edit", {}).get("sfx"),
                            scene_cfg=cfg.get("edit", {}).get("scene_snap"),
+                           motion_cfg=cfg.get("edit", {}).get("motion"),
                            ai_cfg=cfg.get("ai"),
                            recent_hooks=recent, hook_weights=learn.hook_weights(st))
     if not outs:
@@ -325,6 +326,7 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
                 karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
                            sfx_cfg=cfg.get("edit", {}).get("sfx"),
                            scene_cfg=cfg.get("edit", {}).get("scene_snap"),
+                           motion_cfg=cfg.get("edit", {}).get("motion"),
                            ai_cfg=cfg.get("ai"),
                 recent_hooks=recent, hook_weights=learn.hook_weights(st))
             _remember_hooks(st, [r.get("hook") for r in outs],
@@ -789,6 +791,7 @@ def cmd_reclip(cfg: dict, key: str) -> int:
         karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
                            sfx_cfg=cfg.get("edit", {}).get("sfx"),
                            scene_cfg=cfg.get("edit", {}).get("scene_snap"),
+                           motion_cfg=cfg.get("edit", {}).get("motion"),
                            ai_cfg=cfg.get("ai"),
         recent_hooks=recent, hook_weights=learn.hook_weights(st))
     _remember_hooks(st, [r.get("hook") for r in outs], (outs[-1].get("voice") if outs else None))
@@ -1100,6 +1103,7 @@ def main() -> int:
                                karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
                                sfx_cfg=cfg.get("edit", {}).get("sfx"),
                                scene_cfg=cfg.get("edit", {}).get("scene_snap"),
+                           motion_cfg=cfg.get("edit", {}).get("motion"),
                            ai_cfg=cfg.get("ai"),)
         print_summary(rows)
         return 0

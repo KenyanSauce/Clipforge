@@ -220,6 +220,7 @@ def score_window(sents: list[dict], pace_avg: float) -> float:
     # genre bonuses attached by _genre_windows (laughter/scene-cut density)
     sc += sum(s.get("_laugh", 0) for s in sents)
     sc += sum(s.get("_cuts", 0) for s in sents)
+    sc += sents[0].get("_motion", 0)  # window-level: the picture, not the words
     if sents and sents[0].get("_news"):
         sc += news_bonus(text)  # whole-window score: counting per sentence would reward length
     if sents and sents[0].get("_celeb"):
@@ -654,6 +655,62 @@ def scene_cuts(src: str, threshold: float = 0.35, ss: float | None = None,
     return cuts
 
 
+MOTION_FPS = 4.0
+
+
+def motion_curve(src: str, fps: float = MOTION_FPS,
+                 width: int = 160) -> list[tuple[float, float]]:
+    """Per-sample picture-change scores (0-1) across the whole source.
+
+    A talky stretch and a chase are indistinguishable in the transcript, so the
+    only way to prefer the chase is to look at the pixels. Sampling at 4 fps on
+    a 160 px wide copy is enough to tell movement from a static talking head and
+    keeps the extra decode cheap.
+    """
+    if not which("ffmpeg"):
+        return []
+    cmd = ["ffmpeg", "-v", "error", "-i", src, "-vf",
+           f"fps={fps:g},scale={int(width)}:-2,select='gte(scene,0)',"
+           "metadata=print:key=lavfi.scene_score:file=-",
+           "-an", "-f", "null", "-"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    curve: list[tuple[float, float]] = []
+    cur_t = 0.0
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        m = re.search(r"pts_time:([0-9.]+)", line)
+        if m:
+            try:
+                cur_t = float(m.group(1))
+            except ValueError:
+                pass
+            continue
+        if "lavfi.scene_score=" in line:
+            try:
+                curve.append((cur_t, float(line.split("=", 1)[1])))
+            except (ValueError, IndexError):
+                pass
+    return curve
+
+
+def motion_bonus(curve: list[tuple[float, float]], start: float, end: float,
+                 weight: float = 3.0) -> float:
+    """How much busier than the rest of the source this window is.
+
+    Normalised against the source's own median, so a handheld film and a locked
+    off studio camera are both judged against themselves.
+    """
+    if not curve or end <= start:
+        return 0.0
+    vals = sorted(v for _t, v in curve)
+    median = vals[len(vals) // 2] or 1e-6
+    inside = [v for t, v in curve if start <= t <= end]
+    if len(inside) < 2:
+        return 0.0
+    ratio = (sum(inside) / len(inside)) / median
+    return round(max(0.0, min(float(weight), (ratio - 1.0) * float(weight))), 2)
+
+
 SCENE_TOLERANCE = 0.75
 
 
@@ -766,6 +823,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
                     sfx_cfg: dict | None = None,
                     scene_cfg: dict | None = None,
                     ai_cfg: dict | None = None,
+                    motion_cfg: dict | None = None,
                     min_seconds: float = MIN_CLIP_SECONDS,
                     max_seconds: float = MAX_CLIP_SECONDS,
                     recent_hooks: list[str] | None = None,
@@ -801,6 +859,17 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
     laughs = laughter_peaks(src) if genre in ("sitcom", "auto") else None
     windows, pace_avg = _genre_windows(sents, genre, src, min_seconds, max_seconds,
                                        laughs=laughs)
+    # Motion: prefer the window where something is happening on screen. One
+    # decode for the whole source, scored against its own median.
+    mot = motion_cfg or {}
+    if windows and mot.get("enabled", True):
+        curve = motion_curve(src, float(mot.get("fps", MOTION_FPS)))
+        if curve:
+            weight = float(mot.get("weight", 3.0))
+            for win in windows:
+                b = motion_bonus(curve, win[0]["start"], win[-1]["end"], weight)
+                if b:
+                    win[0]["_motion"] = b
     scored = sorted(
         [{"sents": w, "score": score_window(w, pace_avg)} for w in windows],
         key=lambda x: -x["score"],

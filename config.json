@@ -208,6 +208,12 @@
       "style": "pop",
       "_comment": "Word-by-word highlight captions on highlight clips (Whisper word timestamps, karaoke fill). style 'pop' = big mid-screen lime pop-words (TikTok style); omit or use 'plain' for the classic bottom-bar look. Optional overrides: fontsize, margin_v, primary, secondary (ASS hex colours like &H0000F0FF)."
     },
+    "motion": {
+      "enabled": true,
+      "fps": 4,
+      "weight": 3,
+      "_comment": "Prefer windows where the picture moves, not only where the words land: a transcript cannot tell a chase from two people at a table. The source is sampled at `fps` on a 160 px copy and each window is compared with the source's own median motion, so `weight` is the most points a very busy window can add."
+    },
     "scene_snap": {
       "enabled": true,
       "tolerance": 0.75,

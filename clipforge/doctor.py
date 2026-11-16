@@ -150,7 +150,34 @@ def run_doctor() -> int:
             warn += 1
         else:
             print(f"  edit.grade:    OK ('{grade or 'none'}')")
-        music = ((cfg.get("edit") or {}).get("music") or {}).get("path", "")
+        edit = cfg.get("edit") or {}
+        snap = edit.get("scene_snap") or {}
+        if snap.get("enabled", True):
+            tol = snap.get("tolerance", 0.75)
+            print(f"  scene snap:    OK (edges land on shot changes, ±{tol:g}s outward)")
+        else:
+            print("  scene snap:    off (clips can start mid-shot)")
+        mot = edit.get("motion") or {}
+        if mot.get("enabled", True):
+            print(f"  motion picks:  OK (sampling {mot.get('fps', 4):g} fps, "
+                  f"up to {mot.get('weight', 3):g} points per window)")
+        else:
+            print("  motion picks:  off (windows ranked on words only)")
+        ai = cfg.get("ai") or {}
+        if not ai.get("enabled"):
+            print("  ai ranking:    off (heuristics only)")
+        else:
+            from . import scoring
+            host = str(ai.get("base_url") or scoring.DEFAULT_BASE)
+            model = str(ai.get("model") or scoring.DEFAULT_MODEL)
+            if not scoring.key_for(ai):
+                print(f"  ai ranking:    ON but NO KEY — {model} at {host} "
+                      f"will be skipped (dashboard → AI moment ranking → "
+                      f"{ai.get('key_env') or 'AI_API_KEY'})")
+                warn += 1
+            else:
+                print(f"  ai ranking:    OK ({model} at {host}, key set)")
+        music = (edit.get("music") or {}).get("path", "")
         if music and not Path(str(music)).expanduser().exists():
             print(f"  edit.music:    FILE NOT FOUND ({music} — music bed will be skipped)")
             warn += 1

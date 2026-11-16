@@ -72,5 +72,30 @@ class LaughProtectionTests(unittest.TestCase):
                            sum(b - a for a, b in bare))
 
 
+class MotionTests(unittest.TestCase):
+    def test_a_flat_source_adds_nothing(self):
+        curve = [(i * 0.25, 0.1) for i in range(80)]
+        self.assertEqual(H.motion_bonus(curve, 0.0, 20.0, 3.0), 0.0)
+
+    def test_a_busy_window_beats_a_quiet_one(self):
+        calm = [(i * 0.25, 0.05) for i in range(400)]
+        busy = [(i * 0.25, 0.4 if 10.0 <= i * 0.25 <= 30.0 else 0.05) for i in range(400)]
+        quiet_score = H.motion_bonus(calm, 0.0, 20.0, 3.0)
+        busy_score = H.motion_bonus(busy, 10.0, 30.0, 3.0)
+        self.assertEqual(quiet_score, 0.0)
+        self.assertGreater(busy_score, 0.0)
+
+    def test_the_bonus_is_capped(self):
+        curve = [(0.0, 0.01), (1.0, 1.0), (2.0, 1.0), (3.0, 0.01)]
+        self.assertLessEqual(H.motion_bonus(curve, 1.0, 2.5, 3.0), 3.0)
+
+    def test_no_curve_is_no_bonus(self):
+        self.assertEqual(H.motion_bonus([], 0.0, 10.0), 0.0)
+
+    def test_a_window_with_one_sample_is_not_judged(self):
+        curve = [(0.0, 0.01), (10.0, 0.9)]
+        self.assertEqual(H.motion_bonus(curve, 9.9, 10.1), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
