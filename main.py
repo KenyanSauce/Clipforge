@@ -88,6 +88,8 @@ def cmd_pull(cfg: dict, url: str, max_clips: int | None = None, genre: str = "au
                            music=cfg.get("edit", {}).get("music"),
                            karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
                            sfx_cfg=cfg.get("edit", {}).get("sfx"),
+                           scene_cfg=cfg.get("edit", {}).get("scene_snap"),
+                           ai_cfg=cfg.get("ai"),
                            recent_hooks=recent, hook_weights=learn.hook_weights(st))
     if not outs:
         print("[pull] highlight extraction found nothing cuttable")
@@ -322,6 +324,8 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
                 music=cfg.get("edit", {}).get("music"),
                 karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
                            sfx_cfg=cfg.get("edit", {}).get("sfx"),
+                           scene_cfg=cfg.get("edit", {}).get("scene_snap"),
+                           ai_cfg=cfg.get("ai"),
                 recent_hooks=recent, hook_weights=learn.hook_weights(st))
             _remember_hooks(st, [r.get("hook") for r in outs],
                             (outs[-1].get("voice") if outs else None))
@@ -784,6 +788,8 @@ def cmd_reclip(cfg: dict, key: str) -> int:
         music=cfg.get("edit", {}).get("music"),
         karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
                            sfx_cfg=cfg.get("edit", {}).get("sfx"),
+                           scene_cfg=cfg.get("edit", {}).get("scene_snap"),
+                           ai_cfg=cfg.get("ai"),
         recent_hooks=recent, hook_weights=learn.hook_weights(st))
     _remember_hooks(st, [r.get("hook") for r in outs], (outs[-1].get("voice") if outs else None))
     for i, r in enumerate(outs, 1):
@@ -1092,7 +1098,9 @@ def main() -> int:
                                source_title=Path(src).stem,
                                music=cfg.get("edit", {}).get("music"),
                                karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
-                               sfx_cfg=cfg.get("edit", {}).get("sfx"))
+                               sfx_cfg=cfg.get("edit", {}).get("sfx"),
+                               scene_cfg=cfg.get("edit", {}).get("scene_snap"),
+                           ai_cfg=cfg.get("ai"),)
         print_summary(rows)
         return 0
     if args.cmd == "serve":

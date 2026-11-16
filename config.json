@@ -90,6 +90,14 @@
   },
   "_comment_highlights": "When a whitelisted video exceeds max_source_duration_seconds, Whisper scores its best moments and queues those for posting instead.",
   "_comment_clip_len": "Clip length in seconds (62-95 by default). TikTok's Creator Rewards Program only pays for videos of at least 1 minute, so the window starts just above it. Lower it (e.g. 30 and 60) if short-form reach matters more to you than TikTok payout — python main.py doctor flags the trade-off.",
+  "ai": {
+    "enabled": false,
+    "base_url": "https://api.openai.com/v1",
+    "model": "gpt-4o-mini",
+    "key_env": "AI_API_KEY",
+    "weight": 1.5,
+    "_comment": "Optional: an LLM re-ranks the candidate moments the heuristics already found (it never invents new ones, and any failure leaves the heuristic order untouched). Any OpenAI-compatible endpoint works — OpenAI, Groq, OpenRouter, Together, or Ollama's OpenAI shim: set base_url and model. The key lives in the credential store (AI_API_KEY, set in the dashboard under AI, so the web and desktop builds share it). weight is how many points a score of 10 can add on top of the heuristic score."
+  },
   "hook": {
     "enabled": true,
     "voice": "en-US-ChristopherNeural",
@@ -199,6 +207,12 @@
       "enabled": true,
       "style": "pop",
       "_comment": "Word-by-word highlight captions on highlight clips (Whisper word timestamps, karaoke fill). style 'pop' = big mid-screen lime pop-words (TikTok style); omit or use 'plain' for the classic bottom-bar look. Optional overrides: fontsize, margin_v, primary, secondary (ASS hex colours like &H0000F0FF)."
+    },
+    "scene_snap": {
+      "enabled": true,
+      "tolerance": 0.75,
+      "threshold": 0.35,
+      "_comment": "Start and end each clip on a shot change instead of mid-shot (ffmpeg scene detection, no extra dependency). Edges only move outward, by at most `tolerance` seconds, so the words stay inside the clip. threshold is how big a picture change counts: lower = more cuts."
     }
   },
   "post": {

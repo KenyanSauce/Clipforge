@@ -24,6 +24,7 @@ KNOWN = [
     "IG_PAGE_ID", "IG_PAGE_TOKEN", "IG_PUBLIC_VIDEOS_BASE_URL",
     "FB_PAGE_ID", "FB_PAGE_TOKEN",
     "PEXELS_API_KEY", "PIXABAY_API_KEY",
+    "AI_API_KEY",  # optional LLM moment ranking (see clipforge/scoring.py)
 ]
 
 

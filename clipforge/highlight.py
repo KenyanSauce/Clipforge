@@ -402,16 +402,26 @@ CUT_PAD = 0.12    # air kept either side of a kept line
 
 
 def keep_intervals(speech, lo: float, hi: float, gap: float = HARD_GAP,
-                   pad: float = CUT_PAD) -> list[tuple[float, float]]:
+                   pad: float = CUT_PAD,
+                   protect=None) -> list[tuple[float, float]]:
     """Absolute (start, end) spans worth keeping inside [lo, hi].
 
     `speech` is the clip's line timings. Anything between two lines that is not
     speech — a music sting, a silent reaction shot, a held beat — is what the
     jump cut removes, so the clip never sits on dead air.
+
+    `protect` are spans that must survive the cut even though nobody is talking
+    over them: a sitcom's laugh track. Cutting the pause that holds the laugh
+    trims the punchline off the joke — that is why comedy clips came back
+    shorter than their window and stopped being funny.
     """
     spans = []
     for a, b in speech:
         a, b = max(lo, float(a) - pad), min(hi, float(b) + pad)
+        if b - a >= 0.2:
+            spans.append([a, b])
+    for a, b in (protect or []):
+        a, b = max(lo, float(a)), min(hi, float(b))
         if b - a >= 0.2:
             spans.append([a, b])
     spans.sort()
@@ -444,7 +454,8 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
              hook_text: str | None = None, vo_path: str | None = None,
              retention: str | None = None, music: dict | None = None,
              ass_karaoke: dict | None = None, effects: dict | None = None,
-             kinetic: dict | None = None, sfx: dict | None = None) -> tuple[bool, str]:
+             kinetic: dict | None = None, sfx: dict | None = None,
+             protect: list[tuple[float, float]] | None = None) -> tuple[bool, str]:
     if which("ffmpeg") is None:
         return False, "ffmpeg not installed"
     capfile = Path(out).with_suffix(".txt")
@@ -453,7 +464,7 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
     # --- kinetic pass: jump-cut the dead air, punch in on every kept line -----
     kin = kinetic or {}
     speech = [(float(a), float(b)) for a, b in (kin.get("speech") or [])]
-    keep = keep_intervals(speech, start, start + dur) if speech else []
+    keep = keep_intervals(speech, start, start + dur, protect=protect) if speech else []
     if keep and sum(b - a for a, b in keep) > dur - 0.35:
         keep = []            # nothing actually dropped -> leave the clip intact
     sel = _span_expr(keep, start) if len(keep) > 1 else ""
@@ -613,23 +624,61 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
     return True, ""
 
 
-def scene_cuts(src: str, threshold: float = 0.35) -> list[float]:
-    """Timestamps of hard scene changes — density = action/excitement proxy."""
+def scene_cuts(src: str, threshold: float = 0.35, ss: float | None = None,
+               t: float | None = None) -> list[float]:
+    """Timestamps of hard scene changes — density = action/excitement proxy.
+
+    `ss`/`t` decode only a slice (seconds from the start, then length) and the
+    seek offset is added back, so the caller always gets source timestamps.
+    """
     if not which("ffmpeg"):
         return []
-    cmd = ["ffmpeg", "-v", "error", "-i", src, "-filter_complex",
-           f"select='gt(scene,{threshold})',metadata=print:key=lavfi.scene_score:file=-",
-           "-an", "-f", "null", "-"]
+    seek = max(0.0, float(ss or 0.0))
+    cmd = ["ffmpeg", "-v", "error"]
+    if ss:
+        cmd += ["-ss", f"{seek:.3f}"]
+    if t:
+        cmd += ["-t", f"{max(0.1, float(t)):.3f}"]
+    cmd += ["-i", src, "-filter_complex",
+            f"select='gt(scene,{threshold})',metadata=print:key=lavfi.scene_score:file=-",
+            "-an", "-f", "null", "-"]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     cuts = []
     for line in (r.stdout or "").splitlines():
         m = re.search(r"pts_time:([0-9.]+)", line)
         if m:
             try:
-                cuts.append(float(m.group(1)))
+                cuts.append(float(m.group(1)) + seek)
             except ValueError:
                 pass
     return cuts
+
+
+SCENE_TOLERANCE = 0.75
+
+
+def snap_window(src: str, start: float, end: float,
+                tol: float = SCENE_TOLERANCE, threshold: float = 0.35) -> tuple[float, float]:
+    """Move the clip edges onto shot changes, never into the speech.
+
+    A clip that starts mid-shot looks like a bad export. Opening on the cut
+    that introduces the line and closing on the cut that leaves it reads as a
+    deliberate edit — as long as the edge only ever moves outward, so the words
+    stay inside. Anything further than `tol` away is left alone.
+    """
+    if not which("ffmpeg"):
+        return start, end
+    seek = max(0.0, start - tol - 0.5)
+    cuts = scene_cuts(src, threshold, ss=seek, t=(end - start) + 2 * tol + 1.0)
+    if not cuts:
+        return start, end
+    opens = [c for c in cuts if start - tol <= c <= start - 0.05]
+    closes = [c for c in cuts if end + 0.05 <= c <= end + tol]
+    new_start = max(opens) if opens else start
+    new_end = min(closes) if closes else end
+    if new_end - new_start < 1.0:
+        return start, end
+    return new_start, new_end
 
 
 def _text_key(text: str) -> set[str]:
@@ -651,12 +700,17 @@ def same_story(a: str, b: str, overlap: float = 0.7) -> bool:
 
 def _genre_windows(sents: list[dict], genre: str, src: str,
                    min_seconds: float = MIN_CLIP_SECONDS,
-                   max_seconds: float = MAX_CLIP_SECONDS) -> tuple[list[list[dict]], str]:
-    """Genre-aware window generation + scoring note."""
+                   max_seconds: float = MAX_CLIP_SECONDS,
+                   laughs: list[dict] | None = None) -> tuple[list[list[dict]], str]:
+    """Genre-aware window generation + scoring note.
+
+    `laughs` lets the caller pass one shared laughter scan instead of every
+    genre branch paying for its own (it decodes the whole source).
+    """
     general_windows, pace_avg = find_windows(sents, min_seconds, max_seconds)
     notes: dict = {}
     if genre == "sitcom":
-        laughs = laughter_peaks(src)
+        laughs = laughter_peaks(src) if laughs is None else laughs
         if laughs:
             # anchor a joke window right before every laughter burst
             for l in laughs[:6]:
@@ -695,7 +749,7 @@ def _genre_windows(sents: list[dict], genre: str, src: str,
                 for s in w:
                     s["_cuts"] = cuts_in / dur * 60.0 * 2.0  # cuts/min scaled
     else:  # auto/fastest path
-        laughs = laughter_peaks(src)
+        laughs = laughter_peaks(src) if laughs is None else laughs
         for l in laughs[:3]:
             for w in general_windows:
                 if w[0]["start"] <= l["start"] <= w[-1]["end"]:
@@ -710,6 +764,8 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
                     music: dict | None = None,
                     karaoke_cfg: dict | None = None,
                     sfx_cfg: dict | None = None,
+                    scene_cfg: dict | None = None,
+                    ai_cfg: dict | None = None,
                     min_seconds: float = MIN_CLIP_SECONDS,
                     max_seconds: float = MAX_CLIP_SECONDS,
                     recent_hooks: list[str] | None = None,
@@ -742,11 +798,26 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
         print("Not enough speech detected for highlight splitting.")
         return []
 
-    windows, pace_avg = _genre_windows(sents, genre, src, min_seconds, max_seconds)
+    laughs = laughter_peaks(src) if genre in ("sitcom", "auto") else None
+    windows, pace_avg = _genre_windows(sents, genre, src, min_seconds, max_seconds,
+                                       laughs=laughs)
     scored = sorted(
         [{"sents": w, "score": score_window(w, pace_avg)} for w in windows],
         key=lambda x: -x["score"],
     )
+    # An LLM only re-ranks what the heuristics already surfaced, and never more
+    # than one short request. No key / no network = unchanged order.
+    ai = ai_cfg or {}
+    if ai.get("enabled") and scored:
+        from . import scoring
+        top = scored[:scoring.MAX_ITEMS]
+        got = scoring.rank([" ".join(s["text"] for s in it["sents"]) for it in top],
+                           ai, title=source_title, genre=genre)
+        if got:
+            for it, pts, raw in zip(top, scoring.bonus(got, ai.get("weight", 1.5)), got):
+                it["score"] = round(it["score"] + pts, 2)
+                it["llm"] = round(raw, 1)
+            scored.sort(key=lambda x: -x["score"])
 
     results = []
     taken: list[tuple[float, float]] = []
@@ -771,6 +842,17 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
             continue  # the same narration already carries another clip
         taken.append((start, clip_end))
         taken_text.append(window_text)
+        # open on the incoming shot and close on the outgoing one, never inward
+        scene = scene_cfg or {}
+        if scene.get("enabled", True):
+            start, clip_end = snap_window(
+                src, start, clip_end,
+                tol=float(scene.get("tolerance", SCENE_TOLERANCE)),
+                threshold=float(scene.get("threshold", 0.35)))
+            dur = clip_end - start
+        # keep the laughs even though nobody talks over them
+        protect = [(l["start"], l["end"] + 0.25) for l in (laughs or [])
+                   if l["end"] > start and l["start"] < clip_end] or None
         n += 1
         out = str(Path(out_dir) / f"clip_{n:02d}.mp4")
         hook_text = vo = hook_ret = None
@@ -790,7 +872,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
                            music=music,
                            kinetic={"speech": [(s["start"], s["end"]) for s in sents],
                                     "offset": start},
-                           sfx=sfx_cfg,
+                           sfx=sfx_cfg, protect=protect,
                            ass_karaoke=({"sents": sents, "offset": start,
                                          "style": karaoke_cfg} if want_karaoke else None))
         try:
@@ -803,7 +885,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
             n -= 1
             continue
         results.append({
-            "clip": out, "score": item["score"],
+            "clip": out, "score": item["score"], "llm": item.get("llm"),
             "start": round(start, 1), "duration": round(dur, 1),
             "text": sents[0]["text"][:70],
             "hook": hook_text, "hook_template": picked.get("template"),

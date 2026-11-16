@@ -446,6 +446,7 @@ _GLANG = """<!doctype html>
       <div id="setup-banner"></div>
       <div id="plat-rows"></div>
       <div id="stock-block"></div>
+      <div id="ai-block"></div>
       <div class="empty" id="secret-paths" style="margin-top:10px"></div>
       <div style="margin-top:18px;border-top:1px solid var(--line);padding-top:14px">
         <h2 style="margin-bottom:8px">Sources — channels you're allowed to clip</h2>
@@ -873,6 +874,10 @@ const HOWTO = {
     'OAuth consent screen → <b>External</b> → add your own Google account as a test user. If Google shows <b>403: org_internal</b>, the screen is still Internal — switch the audience to External, or sign in with an account inside that Workspace.',
     'Credentials → create an <b>OAuth client ID of type “Desktop app”</b> → download the JSON.',
     'Paste that JSON below, <b>Save secret</b>, then hit <b>Connect YouTube</b> — a browser window opens to authorize. Free quota ≈ 6 uploads/day.'],
+  ai: [
+    'Any OpenAI-compatible endpoint works: OpenAI, Groq, OpenRouter, Together, or a local Ollama behind its OpenAI shim. Set <b>base_url</b> and <b>model</b> in <code>config.json</code> under <b>ai</b>.',
+    'The model only re-ranks the moments Whisper and the heuristics already found — it never adds clips, and if the key is wrong or the API is down the order is unchanged.',
+    'Leave it off and everything works exactly as before.'],
   instagram: [
     'Your IG account must be <b>Creator/Business</b> and linked to a Facebook Page (Meta Business Suite → Settings → Linked accounts).',
     'Free app at <a href="https://developers.facebook.com" target="_blank">developers.facebook.com</a> → add <b>Facebook Login</b> + the <b>Instagram Graph API</b> product, and register the redirect URI <code>http://127.0.0.1:8790/callback</code>.',
@@ -900,6 +905,8 @@ const CREDF = {
 const STOCKF = [
   ['PEXELS_API_KEY','Pexels API key','password'],
   ['PIXABAY_API_KEY','Pixabay API key (optional)','password']];
+const AIF = [
+  ['AI_API_KEY','AI provider key (OpenAI, Groq, OpenRouter, Ollama…)','password']];
 const PLICON = {tiktok:'🎵',youtube:'▶️',instagram:'📸',facebook:'👥'};
 const PLLBL = {tiktok:'TikTok',youtube:'YouTube Shorts',instagram:'Instagram Reels',facebook:'Facebook Page'};
 let lastState = null;
@@ -1129,6 +1136,17 @@ function stockBlock(s){
     </div>
   </details>`;
 }
+function aiBlock(s){
+  const conn = (s.creds['AI_API_KEY']||{}).set;
+  return `<details><summary>🤖 AI moment ranking (optional) ${platChips('ai',{connected:conn,enabled:s.config.ai_enabled,missing:[]})}</summary>
+    <div class="howto"><ol>${HOWTO.ai.map(x=>`<li>${x}</li>`).join('')}</ol></div>
+    ${AIF.map(f=>credField(s, f[0], f[1], f[2])).join('')}
+    <div class="row" style="margin-top:10px">
+      <label class="empty"><input type="checkbox" ${checkbox('ai_enabled', s.config.ai_enabled)} onchange="chg('ai_enabled',this.checked)"> let the model re-rank candidate moments</label>
+      ${saveBtns('ai')}
+    </div>
+  </details>`;
+}
  function checkbox(k, serverVal){ return ((k in checkDraft) ? checkDraft[k] : !!serverVal) ? 'checked':''; }
 // don't re-render the setup card while a field is being typed into, or the
 // half-typed value (and the open <details>) disappears under the user
@@ -1177,6 +1195,7 @@ function renderSetup(s, c){
       ['tiktok','instagram','facebook'].map(k=>platBlock(s,k)).join('') + ytBlock(s);
     restore();
     document.getElementById('stock-block').innerHTML = stockBlock(s);
+    document.getElementById('ai-block').innerHTML = aiBlock(s);
   }
   const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.mode, c.mode_fallback, c.review_minutes, c.youtube_privacy, c.discover, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality, c.alerts_webhook]);
   if(sig2 !== settingsSig){
@@ -1237,7 +1256,7 @@ async function saveConfig(body){
   catch(e){ return {error: String(e)}; }
 }
 async function savePlatform(key){
-  const fields = (CREDF[key] || STOCKF).map(f=>f[0]);  // stock uses STOCKF
+  const fields = (CREDF[key] || (key === 'ai' ? AIF : STOCKF)).map(f=>f[0]);  // stock/ai use their own lists
   const values = {};
   fields.forEach(n=>{ if(dv(n)!=='') values[n] = dv(n); });
   setMsg(key, 'saving…');
@@ -1874,6 +1893,12 @@ def _save_config_updates(path: Path, body: dict) -> dict:
             raw.setdefault("quality", {})["enabled"] = bool(body["quality_enabled"])
         if "stock_enabled" in body:
             raw.setdefault("sources", {}).setdefault("stock", {})["enabled"] = bool(body["stock_enabled"])
+        if "ai_enabled" in body:
+            raw.setdefault("ai", {})["enabled"] = bool(body["ai_enabled"])
+        if "ai_model" in body:
+            v = str(body["ai_model"] or "").strip()
+            if v:
+                raw.setdefault("ai", {})["model"] = v
         for flag, where in (("hook_enabled", raw.setdefault("hook", {})),
                             ("subs_enabled", raw.setdefault("edit", {}).setdefault("subtitles", {})),
                             ("karaoke_enabled", raw.setdefault("edit", {}).setdefault("karaoke", {}))):
@@ -2048,6 +2073,8 @@ def _state_payload(cfg: dict) -> dict:
         "genres": _genre_mix(cfg),
         "clips_per_run": cfg.get("fetch", {}).get("clips_per_run", 2),
         "stock_enabled": bool(cfg.get("sources", {}).get("stock", {}).get("enabled", False)),
+        "ai_enabled": bool((cfg.get("ai") or {}).get("enabled")),
+        "ai_model": str((cfg.get("ai") or {}).get("model") or ""),
         "subs_enabled": bool(cfg.get("edit", {}).get("subtitles", {}).get("enabled", False)),
         "spacing_minutes": float((cfg.get("post") or {}).get("spacing_minutes", 0) or 0),
         "max_per_run": int((cfg.get("post") or {}).get("max_per_run", 0) or 0),
