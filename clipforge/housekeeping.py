@@ -93,9 +93,35 @@ def compact_state(st) -> int:
     return changed
 
 
+def prune_asr_cache(cfg: dict, keep_days: float = 30.0) -> int:
+    """Drop transcript caches nobody has needed for a month.
+
+    They are tiny next to the videos, but a busy pipeline adds one per source
+    and no cache is worth keeping after the source itself is long gone.
+    """
+    out_dir = (cfg.get("_paths") or {}).get("out")
+    if not out_dir:
+        return 0
+    cache = Path(out_dir) / "asr_cache"
+    if not cache.is_dir():
+        return 0
+    cutoff = time.time() - keep_days * 86400
+    removed = 0
+    for f in cache.glob("*.json"):
+        try:
+            if f.stat().st_mtime >= cutoff:
+                continue
+            f.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def run(cfg: dict, st, targets: list[str] | None = None) -> dict:
-    """Both passes; returns what happened (for the log line)."""
+    """All passes; returns what happened (for the log line)."""
     raw = prune_raw(cfg, st, targets)
     compacted = compact_state(st)
+    cached = prune_asr_cache(cfg)
     return {"raw_removed": raw["removed"], "mb_freed": round(raw["bytes"] / (1024 * 1024), 1),
-            "compacted": compacted}
+            "compacted": compacted, "asr_pruned": cached}

@@ -96,7 +96,7 @@
     "model": "openai/gpt-oss-120b",
     "key_env": "AI_API_KEY",
     "weight": 1.5,
-    "_comment": "Optional: an LLM re-ranks the candidate moments the heuristics already found (it never invents new ones, and any failure leaves the heuristic order untouched). Any OpenAI-compatible endpoint works — OpenAI, Groq, OpenRouter, Together, or Ollama's OpenAI shim: set base_url and model. The key lives in the credential store (AI_API_KEY, set in the dashboard under AI, so the web and desktop builds share it). weight is how many points a score of 10 can add on top of the heuristic score."
+    "_comment": "Optional: an LLM re-ranks the candidate moments the heuristics already found (it never invents new ones, and any failure leaves the heuristic order untouched). Any OpenAI-compatible endpoint works — OpenAI, Groq, OpenRouter, Gemini, Together, or a local model such as Ollama at http://127.0.0.1:11434/v1 (a local host needs no API key at all)'s OpenAI shim: set base_url and model. The key lives in the credential store (AI_API_KEY, set in the dashboard under AI, so the web and desktop builds share it). weight is how many points a score of 10 can add on top of the heuristic score."
   },
   "hook": {
     "enabled": true,

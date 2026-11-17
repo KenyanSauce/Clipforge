@@ -160,8 +160,13 @@ def run_doctor() -> int:
         wh = edit.get("whisper") or {}
         size = wh.get("model") or "tiny"
         extra = f", sitcom {wh['sitcom_model']}" if wh.get("sitcom_model") else ""
+        cached = 0
+        cache_dir = Path((cfg.get("_paths") or {}).get("out") or "") / "asr_cache"
+        if str(cache_dir) != "asr_cache" and cache_dir.is_dir():
+            cached = len(list(cache_dir.glob("*.json")))
+        tail = f" · {cached} cached" if cached else ""
         print(f"  transcripts:   {size}{extra} ({wh.get('compute_type') or 'int8'}, CPU"
-              f"{' — ~2x realtime on 4 cores' if size == 'base' else ''})")
+              f"{' — ~2x realtime on 4 cores' if size == 'base' else ''}){tail}")
         mot = edit.get("motion") or {}
         if mot.get("enabled", True):
             print(f"  motion picks:  OK (sampling {mot.get('fps', 4):g} fps, "
@@ -175,13 +180,15 @@ def run_doctor() -> int:
             from . import scoring
             host = str(ai.get("base_url") or scoring.DEFAULT_BASE)
             model = str(ai.get("model") or scoring.DEFAULT_MODEL)
-            if not scoring.key_for(ai):
+            local = scoring.is_local(ai)
+            if not scoring.key_for(ai) and not local:
                 print(f"  ai ranking:    ON but NO KEY — {model} at {host} "
                       f"will be skipped (dashboard → AI moment ranking → "
                       f"{ai.get('key_env') or 'AI_API_KEY'})")
                 warn += 1
             else:
-                print(f"  ai ranking:    OK ({model} at {host}, key set)")
+                how = "local, no key needed" if local else "key set"
+                print(f"  ai ranking:    OK ({model} at {host}, {how})")
         music = (edit.get("music") or {}).get("path", "")
         if music and not Path(str(music)).expanduser().exists():
             print(f"  edit.music:    FILE NOT FOUND ({music} — music bed will be skipped)")

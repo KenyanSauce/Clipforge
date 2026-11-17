@@ -52,6 +52,19 @@ class HousekeepingTests(unittest.TestCase):
         housekeeping.prune_raw(self.cfg, self.st)
         self.assertTrue(young.exists())
 
+    def test_stale_transcript_caches_are_swept(self):
+        cache = self.dir / "out" / "asr_cache"
+        cache.mkdir(parents=True)
+        old = cache / "old.json"
+        new = cache / "new.json"
+        for p in (old, new):
+            p.write_text('{"sents": []}')
+        ts = time.time() - 40 * 86400
+        os.utime(old, (ts, ts))
+        self.assertEqual(housekeeping.prune_asr_cache(self.cfg), 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists(), "a transcript used this month stays")
+
     def test_compaction_strips_dead_fields_only(self):
         self._clip("done", None, posted=True, edited=str(self.dir / "gone.mp4"))
         self.st.d["done"].update({"path": "/old/raw.mp4",

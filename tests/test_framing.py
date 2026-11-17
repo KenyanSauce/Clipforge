@@ -97,5 +97,49 @@ class MotionTests(unittest.TestCase):
         self.assertEqual(H.motion_bonus(curve, 9.9, 10.1), 0.0)
 
 
+class TranscriptCacheTests(unittest.TestCase):
+    """Transcribing costs ~2x realtime, so a re-run must not pay for it twice."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.src = self.dir / "clip.mp4"
+        self.src.write_bytes(b"not really a video")
+        self.opts = {"vad_filter": True, "word_timestamps": False}
+        self.sents = [{"text": "one", "start": 0.0, "end": 1.0, "words": 1,
+                       "wts": [("one", 0.0, 1.0)], "dur": 1.0},
+                      {"text": "two", "start": 1.0, "end": 2.0, "words": 1,
+                       "wts": [], "dur": 1.0},
+                      {"text": "three", "start": 2.0, "end": 3.0, "words": 1,
+                       "wts": [], "dur": 1.0}]
+
+    def test_a_written_transcript_reads_back(self):
+        key = H._transcript_key(str(self.src), "base", "int8", self.opts)
+        H._transcript_write(self.dir, key, self.sents)
+        got = H._transcript_read(self.dir, key)
+        self.assertEqual([s["text"] for s in got], ["one", "two", "three"])
+        self.assertEqual(got[0]["wts"], [("one", 0.0, 1.0)])   # tuples, not lists
+
+    def test_a_different_model_is_a_different_cache_entry(self):
+        a = H._transcript_key(str(self.src), "base", "int8", self.opts)
+        b = H._transcript_key(str(self.src), "small", "int8", self.opts)
+        self.assertNotEqual(a, b)
+
+    def test_touching_the_source_invalidates_it(self):
+        a = H._transcript_key(str(self.src), "base", "int8", self.opts)
+        self.src.write_bytes(b"different bytes")      # new mtime and size
+        b = H._transcript_key(str(self.src), "base", "int8", self.opts)
+        self.assertNotEqual(a, b)
+
+    def test_a_missing_or_broken_cache_is_a_miss(self):
+        self.assertIsNone(H._transcript_read(self.dir, "nope"))
+        (self.dir / "bad.json").write_text("{not json")
+        self.assertIsNone(H._transcript_read(self.dir, "bad"))
+
+    def test_a_failed_pass_is_not_cached(self):
+        H._transcript_write(self.dir, "tiny-pass", self.sents[:1])
+        self.assertIsNone(H._transcript_read(self.dir, "tiny-pass"))
+
+
 if __name__ == "__main__":
     unittest.main()

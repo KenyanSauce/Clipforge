@@ -875,7 +875,8 @@ const HOWTO = {
     'Credentials → create an <b>OAuth client ID of type “Desktop app”</b> → download the JSON.',
     'Paste that JSON below, <b>Save secret</b>, then hit <b>Connect YouTube</b> — a browser window opens to authorize. Free quota ≈ 6 uploads/day.'],
   ai: [
-    'Any OpenAI-compatible endpoint works: OpenAI, Groq, OpenRouter, Together, or a local Ollama behind its OpenAI shim. Set <b>base_url</b> and <b>model</b> in <code>config.json</code> under <b>ai</b>.',
+    'Pick a <b>provider</b>: OpenAI, Groq, OpenRouter, Gemini, or <b>Local (Ollama)</b> — a local model needs no key and nothing leaves this computer. Any other OpenAI-compatible endpoint goes in <b>endpoint</b> + <b>model</b>.',
+    'For a local model, install <a href="https://ollama.com" target="_blank">Ollama</a> and pull one (<code>ollama pull qwen3:8b</code>); it serves itself on port 11434.',
     'The model only re-ranks the moments Whisper and the heuristics already found — it never adds clips, and if the key is wrong or the API is down the order is unchanged.',
     'Leave it off and everything works exactly as before.'],
   instagram: [
@@ -906,7 +907,10 @@ const STOCKF = [
   ['PEXELS_API_KEY','Pexels API key','password'],
   ['PIXABAY_API_KEY','Pixabay API key (optional)','password']];
 const AIF = [
-  ['AI_API_KEY','AI provider key (OpenAI, Groq, OpenRouter, Ollama…)','password']];
+  ['AI_API_KEY','AI provider key (OpenAI, Groq, OpenRouter… leave empty for a local model)','password']];
+const AIPROV = [['openai','OpenAI'],['groq','Groq'],['openrouter','OpenRouter'],
+  ['gemini','Google Gemini'],['ollama','Local (Ollama)'],['custom','Custom endpoint']];
+const ASRMODELS = ['tiny','base','small','medium','large-v3'];
 const PLICON = {tiktok:'🎵',youtube:'▶️',instagram:'📸',facebook:'👥'};
 const PLLBL = {tiktok:'TikTok',youtube:'YouTube Shorts',instagram:'Instagram Reels',facebook:'Facebook Page'};
 let lastState = null;
@@ -1137,13 +1141,27 @@ function stockBlock(s){
   </details>`;
 }
 function aiBlock(s){
-  const conn = (s.creds['AI_API_KEY']||{}).set;
-  return `<details><summary>🤖 AI moment ranking (optional) ${platChips('ai',{connected:conn,enabled:s.config.ai_enabled,missing:[]})}</summary>
+  const c = s.config;
+  const local = !!c.ai_local;
+  const conn = local || (s.creds['AI_API_KEY']||{}).set;
+  const prov = c.ai_provider || 'custom';
+  return `<details><summary>🤖 AI moment ranking (optional) ${platChips('ai',{connected:conn,enabled:c.ai_enabled,missing:[]})}</summary>
     <div class="howto"><ol>${HOWTO.ai.map(x=>`<li>${x}</li>`).join('')}</ol></div>
-    ${AIF.map(f=>credField(s, f[0], f[1], f[2])).join('')}
+    <div class="row">
+      <label class="empty" title="Where the ranking call goes. Local runs Ollama on this machine — no account, no key, nothing leaves the computer, but a big source takes longer to rank.">provider
+        <select onchange="chg('ai_provider',this.value)">${AIPROV.map(([v,l])=>`<option value="${v}" ${prov===v?'selected':''}>${l}</option>`).join('')}</select></label>
+      <label class="empty" title="The model name exactly as the provider spells it — e.g. openai/gpt-oss-120b on Groq, qwen3:8b on Ollama">model
+        <input style="width:220px" value="${esc(c.ai_model||'')}" placeholder="e.g. qwen3:8b"
+               onchange="chg('ai_model',this.value)"></label>
+      <label class="empty" title="Only needed for a custom endpoint; the preset providers fill this in.">endpoint
+        <input style="width:230px" value="${esc(c.ai_base||'')}" placeholder="https://…/v1"
+               onchange="chg('ai_base',this.value)"></label>
+    </div>
+    ${local ? '<div class="empty" style="margin-top:6px">Local model: no key needed. Install <b>Ollama</b>, then <code>ollama pull qwen3:8b</code> — it serves http://127.0.0.1:11434/v1 by itself.</div>'
+            : AIF.map(f=>credField(s, f[0], f[1], f[2])).join('')}
     <div class="row" style="margin-top:10px">
-      <label class="empty"><input type="checkbox" ${checkbox('ai_enabled', s.config.ai_enabled)} onchange="chg('ai_enabled',this.checked)"> let the model re-rank candidate moments</label>
-      ${saveBtns('ai')}
+      <label class="empty"><input type="checkbox" ${checkbox('ai_enabled', c.ai_enabled)} onchange="chg('ai_enabled',this.checked)"> let the model re-rank candidate moments</label>
+      ${local ? '' : saveBtns('ai')}
     </div>
   </details>`;
 }
@@ -1197,7 +1215,7 @@ function renderSetup(s, c){
     document.getElementById('stock-block').innerHTML = stockBlock(s);
     document.getElementById('ai-block').innerHTML = aiBlock(s);
   }
-  const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.mode, c.mode_fallback, c.review_minutes, c.youtube_privacy, c.discover, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality, c.alerts_webhook, c.motion_enabled, c.scene_enabled, c.whisper_model]);
+  const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.mode, c.mode_fallback, c.review_minutes, c.youtube_privacy, c.discover, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality, c.alerts_webhook, c.motion_enabled, c.scene_enabled, c.whisper_model, c.ai_enabled, c.ai_model, c.ai_base, c.ai_provider, c.ai_local]);
   if(sig2 !== settingsSig){
     settingsSig = sig2;
     document.getElementById('settings-row').innerHTML = `
@@ -1211,7 +1229,8 @@ function renderSetup(s, c){
       <label class="empty"><input type="checkbox" ${checkbox('subs_enabled', c.subs_enabled)} onchange="chg('subs_enabled',this.checked)"> captions</label>
       <label class="empty"><input type="checkbox" ${checkbox('karaoke_enabled', c.karaoke)} onchange="chg('karaoke_enabled',this.checked)"> karaoke</label>
       <label class="empty" title="Start and end each clip on a shot change instead of mid-shot (edges only move outward, so no word is lost)."><input type="checkbox" ${checkbox('scene_enabled', c.scene_enabled)} onchange="chg('scene_enabled',this.checked)"> cut on shots</label>
-      <label class="empty" title="Prefer windows where the picture moves, not only where the words land. Costs one extra decode per source."><input type="checkbox" ${checkbox('motion_enabled', c.motion_enabled)} onchange="chg('motion_enabled',this.checked)"> motion picks <span class="empty">(${esc(c.whisper_model||'tiny')} transcripts)</span></label>
+      <label class="empty" title="Prefer windows where the picture moves, not only where the words land. Costs one extra decode per source."><input type="checkbox" ${checkbox('motion_enabled', c.motion_enabled)} onchange="chg('motion_enabled',this.checked)"> motion picks</label>
+      <label class="empty" title="Whisper model used to find the words the clips are cut from. Bigger hears a laugh track and music far better, but runs slower (roughly 2x realtime at base, much slower at small on 4 cores). The transcript is cached, so a re-run costs nothing.">transcripts <select onchange="chg('whisper_model',this.value)">${ASRMODELS.map(m=>`<option value="${m}" ${(c.whisper_model||'base')===m?'selected':''}>${m}</option>`).join('')}</select></label>
       <label class="empty" title="Automatic mode only: how long a fresh clip waits before it posts itself, so you can veto it. 0 = no review window, post as soon as the gate passes.">review min <input style="width:56px" type="number" min="0" max="1440" value="${dv('set_review')===''?c.review_minutes:dv('set_review')}" oninput="drafts['set_review']=this.value"></label>
       <label class="empty" title="YouTube upload visibility. 'private' = a draft only you can see: an automatic run uploads it, you publish it by hand in Studio.">yt <select onchange="chg('youtube_privacy',this.value)">${['public','unlisted','private'].map(p=>`<option value="${p}" ${(c.youtube_privacy||'public')===p?'selected':''}>${p}</option>`).join('')}</select></label>
       <label class="empty" title="Find footage by itself each run: searches the genres below and accepts only Creative Commons / public-domain videos, credited in the caption. Leave it off if you only want the sources you listed."><input type="checkbox" ${checkbox('discover', c.discover)} onchange="chg('discover',this.checked)"> self-source</label>
@@ -1827,6 +1846,34 @@ def _save_credentials(body: dict) -> dict:
     return {"saved": True, "verified": True, "names": sorted(data)}
 
 
+# One choice in the dashboard sets both halves of a provider's config, so a
+# half-switched endpoint (new host, old model) cannot happen.
+AI_PROVIDERS = {
+    "openai": ("https://api.openai.com/v1", "gpt-4o-mini"),
+    "groq": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
+    "openrouter": ("https://openrouter.ai/api/v1",
+                   "meta-llama/llama-3.3-70b-instruct"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai",
+               "gemini-2.5-flash"),
+    "ollama": ("http://127.0.0.1:11434/v1", "qwen3:8b"),
+}
+WHISPER_MODELS = ("tiny", "base", "small", "medium", "large-v3")
+
+
+def _ai_is_local(cfg: dict) -> bool:
+    from . import scoring
+    return scoring.is_local(cfg.get("ai"))
+
+
+def _ai_provider(cfg: dict) -> str:
+    """Which preset the current endpoint matches, for the picker's highlight."""
+    base = str((cfg.get("ai") or {}).get("base_url") or "").rstrip("/")
+    for name, (url, _model) in AI_PROVIDERS.items():
+        if base == url.rstrip("/"):
+            return name
+    return "custom"
+
+
 def _save_config_updates(path: Path, body: dict) -> dict:
     """GUI settings: write setup changes back into config.json (comments kept)."""
     try:
@@ -1905,6 +1952,27 @@ def _save_config_updates(path: Path, body: dict) -> dict:
             v = str(body["ai_model"] or "").strip()
             if v:
                 raw.setdefault("ai", {})["model"] = v
+        if "ai_base" in body:
+            v = str(body["ai_base"] or "").strip()
+            if v:
+                if not v.startswith(("http://", "https://")):
+                    return {"saved": False, "error": "the AI endpoint must be an http(s) URL"}
+                raw.setdefault("ai", {})["base_url"] = v.rstrip("/")
+        if "ai_provider" in body:
+            v = str(body["ai_provider"] or "").strip().lower()
+            preset = AI_PROVIDERS.get(v)
+            ai = raw.setdefault("ai", {})
+            if v == "custom":
+                pass                      # keep whatever endpoint/model is set
+            elif preset is None:
+                return {"saved": False, "error": f"unknown AI provider '{v}'"}
+            else:
+                ai["base_url"], ai["model"] = preset
+        if "whisper_model" in body:
+            v = str(body["whisper_model"] or "").strip()
+            if v not in WHISPER_MODELS:
+                return {"saved": False, "error": f"transcript model must be one of {', '.join(WHISPER_MODELS)}"}
+            raw.setdefault("edit", {}).setdefault("whisper", {})["model"] = v
         for flag, where in (("hook_enabled", raw.setdefault("hook", {})),
                             ("subs_enabled", raw.setdefault("edit", {}).setdefault("subtitles", {})),
                             ("karaoke_enabled", raw.setdefault("edit", {}).setdefault("karaoke", {}))):
@@ -2081,6 +2149,9 @@ def _state_payload(cfg: dict) -> dict:
         "stock_enabled": bool(cfg.get("sources", {}).get("stock", {}).get("enabled", False)),
         "ai_enabled": bool((cfg.get("ai") or {}).get("enabled")),
         "ai_model": str((cfg.get("ai") or {}).get("model") or ""),
+        "ai_base": str((cfg.get("ai") or {}).get("base_url") or ""),
+        "ai_local": _ai_is_local(cfg),
+        "ai_provider": _ai_provider(cfg),
         "motion_enabled": bool((cfg.get("edit", {}).get("motion") or {}).get("enabled", True)),
         "scene_enabled": bool((cfg.get("edit", {}).get("scene_snap") or {}).get("enabled", True)),
         "whisper_model": str((cfg.get("edit", {}).get("whisper") or {}).get("model") or "tiny"),

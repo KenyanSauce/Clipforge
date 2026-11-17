@@ -47,6 +47,15 @@ ENV_BY_HOST = (
     ("api.anthropic.com", "ANTHROPIC_API_KEY"),
 )
 
+# A model on this machine (Ollama, llama.cpp, LM Studio) has no account and
+# therefore no key: asking for one would just switch the feature off.
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0", "[::1]", "::1")
+
+
+def is_local(cfg: dict | None) -> bool:
+    base = str((cfg or {}).get("base_url") or DEFAULT_BASE)
+    return any(h in base for h in LOCAL_HOSTS)
+
 
 def key_for(cfg: dict | None) -> str | None:
     """The store's key first, then the provider's own env var.
@@ -67,7 +76,9 @@ def key_for(cfg: dict | None) -> str | None:
 
 def enabled(cfg: dict | None) -> bool:
     c = cfg or {}
-    return bool(c.get("enabled")) and bool(key_for(c))
+    if not c.get("enabled"):
+        return False
+    return bool(key_for(c)) or is_local(c)
 
 
 def _prompt(texts: list[str], title: str, genre: str) -> str:
@@ -84,9 +95,9 @@ def _prompt(texts: list[str], title: str, genre: str) -> str:
     )
 
 
-def _post(url: str, payload: dict, headers: dict) -> dict:
+def _post(url: str, payload: dict, headers: dict, timeout: float = TIMEOUT) -> dict:
     """Single HTTP hop — replaced in tests."""
-    r = requests.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+    r = requests.post(url, json=payload, headers=headers, timeout=timeout)
     r.raise_for_status()
     return r.json()
 
@@ -153,10 +164,15 @@ def rank(texts: list[str], cfg: dict | None, title: str = "",
             {"role": "user", "content": _prompt(items, title, genre)},
         ],
     }
-    headers = {"Authorization": f"Bearer {key_for(c)}",
-               "Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json"}
+    key = key_for(c)
+    if key:                     # local servers have no account to authenticate
+        headers["Authorization"] = f"Bearer {key}"
+    # A local model answers slower than a hosted one, and the whole point of
+    # using it is not to be cut off by a cloud-sized timeout.
+    timeout = float(c.get("timeout") or (180 if is_local(c) else TIMEOUT))
     try:
-        body = _post(url, payload, headers)
+        body = _post(url, payload, headers, timeout=timeout)
     except requests.HTTPError as e:               # a stale model name is a 404
         detail = ""
         try:

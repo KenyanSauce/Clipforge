@@ -423,6 +423,29 @@ class SourceSaveTests(unittest.TestCase):
         self.assertFalse(bad.get("saved"))
         self.assertIn("pick", bad["error"])
 
+    def test_a_provider_choice_sets_both_endpoint_and_model(self):
+        # switching the host but keeping the old model is a 404 nobody can read
+        from clipforge.webui import _save_config_updates
+        ok = _save_config_updates(self.path, {"ai_provider": "ollama"})
+        self.assertTrue(ok.get("saved"), ok)
+        ai = json.loads(self.path.read_text())["ai"]
+        self.assertEqual(ai["base_url"], "http://127.0.0.1:11434/v1")
+        self.assertEqual(ai["model"], "qwen3:8b")
+        bad = _save_config_updates(self.path, {"ai_provider": "nope"})
+        self.assertFalse(bad.get("saved"))
+
+    def test_transcript_model_must_be_a_real_size(self):
+        from clipforge.webui import _save_config_updates
+        self.assertTrue(_save_config_updates(self.path, {"whisper_model": "small"}).get("saved"))
+        self.assertEqual(json.loads(self.path.read_text())["edit"]["whisper"]["model"], "small")
+        self.assertFalse(_save_config_updates(self.path, {"whisper_model": "huge"}).get("saved"))
+
+    def test_a_custom_ai_endpoint_must_be_http(self):
+        from clipforge.webui import _save_config_updates
+        self.assertFalse(_save_config_updates(self.path, {"ai_base": "ftp://x/v1"}).get("saved"))
+        self.assertTrue(_save_config_updates(self.path, {"ai_base": "http://box:8080/v1"}).get("saved"))
+        self.assertEqual(json.loads(self.path.read_text())["ai"]["base_url"], "http://box:8080/v1")
+
     def test_unknown_format_is_rejected(self):
         from clipforge.webui import _save_config_updates
         res = _save_config_updates(self.path, {"whitelist": [

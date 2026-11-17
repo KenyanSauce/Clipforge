@@ -4,6 +4,8 @@ Pure heuristics (regex + keyword lists), no LLM, no API keys, no PyTorch.
 Works on a local MP4 or a yt-dlp URL. Meant for single-core-tiny model runs;
 faster-whisper tiny/int8 keeps RAM well under 2GB.
 """
+import hashlib
+import json
 import re
 import subprocess
 import textwrap
@@ -92,6 +94,53 @@ def laughter_peaks(src: str, floor_rise_db: float = 0.0) -> list[dict]:
         runs.append({"start": cur[0], "end": cur[1], "len": cur[1] - cur[0] + 0.25})
     runs.sort(key=lambda x: -x["len"])
     return runs
+
+
+# Bump when split_sentences changes shape, so old caches are ignored rather
+# than silently feeding the scorer fields it no longer expects.
+ASR_CACHE_VERSION = 1
+
+
+def _transcript_key(src: str, size: str, compute: str, opts: dict) -> str:
+    """A cache key that changes when the audio, the model or the ask changes."""
+    p = Path(src)
+    try:
+        st = p.stat()
+        stamp = f"{p.resolve()}|{st.st_mtime_ns}|{st.st_size}"
+    except OSError:
+        stamp = str(p.absolute())
+    blob = json.dumps([ASR_CACHE_VERSION, stamp, size, compute,
+                       opts.get("language"), bool(opts.get("word_timestamps"))])
+    return hashlib.sha1(blob.encode()).hexdigest()[:20]
+
+
+def _transcript_read(cache_dir, key: str) -> list[dict] | None:
+    path = Path(cache_dir) / f"{key}.json"
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    rows = data.get("sents") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or len(rows) < 3:
+        return None
+    for s in rows:                      # JSON turns word tuples into lists
+        s["wts"] = [tuple(w) for w in (s.get("wts") or [])]
+    return rows
+
+
+def _transcript_write(cache_dir, key: str, sents: list[dict]) -> None:
+    if len(sents) < 3:
+        return                          # a failed pass is not worth remembering
+    path = Path(cache_dir) / f"{key}.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": ASR_CACHE_VERSION, "sents": sents}, f)
+        tmp.replace(path)               # never leave a half-written cache
+    except OSError as e:
+        print(f"[asr] could not cache transcript: {e}")
 
 
 def split_sentences(segments) -> list[dict]:
@@ -825,6 +874,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
                     ai_cfg: dict | None = None,
                     motion_cfg: dict | None = None,
                     whisper_cfg: dict | None = None,
+                    cache_dir: str | None = None,
                     min_seconds: float = MIN_CLIP_SECONDS,
                     max_seconds: float = MAX_CLIP_SECONDS,
                     recent_hooks: list[str] | None = None,
@@ -851,23 +901,35 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
     want_karaoke = bool(karaoke_cfg and karaoke_cfg.get("enabled"))
     wh = whisper_cfg or {}
     size = str(wh.get("model") or "tiny")
+    compute = str(wh.get("compute_type") or "int8")
     if genre == "sitcom" and wh.get("sitcom_model"):
         # a laugh track buries half the words: tiny turns jokes into nonsense
         size = str(wh["sitcom_model"])
-    try:
-        model = WhisperModel(size, device="cpu",
-                            compute_type=str(wh.get("compute_type") or "int8"))
-    except Exception as e:              # unknown size, no disk, no RAM
-        print(f"[asr] {size} unavailable ({e}); falling back to tiny")
-        model = WhisperModel("tiny", device="cpu", compute_type="int8")
-        size = "tiny"
-    if size != "tiny":
-        print(f"[asr] transcribing with {size}")
     opts = {"vad_filter": True, "word_timestamps": want_karaoke}
     if wh.get("language"):
         opts["language"] = str(wh["language"])
-    segments, _info = model.transcribe(src, **opts)
-    sents = split_sentences(list(segments))
+    # Transcribing is the slowest step by far (~2x realtime at base), and a
+    # re-run of the same source almost always wants the same transcript.
+    cache_dir = Path(cache_dir) if cache_dir else Path(out_dir).parent / "asr_cache"
+    key = _transcript_key(src, size, compute, opts)
+    sents = _transcript_read(cache_dir, key)
+    if sents is not None:
+        print(f"[asr] transcript cached ({len(sents)} lines, {size}) — load skipped")
+    else:
+        try:
+            model = WhisperModel(size, device="cpu", compute_type=compute)
+        except Exception as e:          # unknown size, no disk, no RAM
+            print(f"[asr] {size} unavailable ({e}); falling back to tiny")
+            model = WhisperModel("tiny", device="cpu", compute_type="int8")
+            size, compute = "tiny", "int8"
+            key = _transcript_key(src, size, compute, opts)
+            sents = _transcript_read(cache_dir, key)
+        if sents is None:
+            if size != "tiny":
+                print(f"[asr] transcribing with {size}")
+            segments, _info = model.transcribe(src, **opts)
+            sents = split_sentences(list(segments))
+            _transcript_write(cache_dir, key, sents)
     if len(sents) < 3:
         print("Not enough speech detected for highlight splitting.")
         return []
@@ -899,10 +961,16 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
         got = scoring.rank([" ".join(s["text"] for s in it["sents"]) for it in top],
                            ai, title=source_title, genre=genre)
         if got:
+            before = list(scored)      # identity order, so we can say what moved
             for it, pts, raw in zip(top, scoring.bonus(got, ai.get("weight", 1.5)), got):
                 it["score"] = round(it["score"] + pts, 2)
                 it["llm"] = round(raw, 1)
             scored.sort(key=lambda x: -x["score"])
+            moved = sum(1 for a, b in zip(before, scored) if a is not b)
+            was = before.index(scored[0]) + 1
+            tail = "" if was == 1 else f", new best was heuristic #{was}"
+            print(f"[ai] {ai.get('model') or 'model'} scored {len(got)} moments: "
+                  f"{moved} of {len(scored)} changed place{tail}")
 
     results = []
     taken: list[tuple[float, float]] = []

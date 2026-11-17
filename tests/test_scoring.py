@@ -70,7 +70,25 @@ class RankTests(unittest.TestCase):
         self.assertIn(f"{scoring.MAX_ITEMS}. ", sent)
         self.assertNotIn(f"{scoring.MAX_ITEMS + 1}. ", sent)
 
-    def test_bonus_never_lets_a_bad_moment_win(self):
+    def test_a_local_model_needs_no_key(self):
+        # Ollama on this machine has no account, so demanding a key would just
+        # switch the feature off for anyone using it.
+        cfg = {"enabled": True, "model": "qwen3:8b",
+               "base_url": "http://127.0.0.1:11434/v1"}
+        with mock.patch.object(scoring.creds, "get", return_value=None), \
+             mock.patch.object(scoring, "_post",
+                               return_value=reply('{"scores":[{"i":1,"score":6}]}')) as post:
+            self.assertEqual(scoring.rank(["a"], cfg), [6.0])
+            self.assertNotIn("Authorization", post.call_args[0][2])
+
+    def test_a_local_model_gets_a_longer_timeout(self):
+        cfg = {"enabled": True, "model": "m", "base_url": "http://localhost:1234/v1"}
+        with mock.patch.object(scoring.creds, "get", return_value=None), \
+             mock.patch.object(scoring, "_post", return_value=reply("[5]")) as post:
+            scoring.rank(["a"], cfg)
+            self.assertGreater(post.call_args.kwargs["timeout"], scoring.TIMEOUT)
+
+    def test_a_bonus_never_lets_a_bad_moment_win(self):
         # 0-10 model score, weight 1.5 -> at most 6 points
         self.assertEqual(scoring.bonus([10.0], 1.5), [6.0])
         self.assertEqual(scoring.bonus([0.0], 1.5), [0.0])
