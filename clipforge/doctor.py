@@ -157,6 +157,11 @@ def run_doctor() -> int:
             print(f"  scene snap:    OK (edges land on shot changes, ±{tol:g}s outward)")
         else:
             print("  scene snap:    off (clips can start mid-shot)")
+        wh = edit.get("whisper") or {}
+        size = wh.get("model") or "tiny"
+        extra = f", sitcom {wh['sitcom_model']}" if wh.get("sitcom_model") else ""
+        print(f"  transcripts:   {size}{extra} ({wh.get('compute_type') or 'int8'}, CPU"
+              f"{' — ~2x realtime on 4 cores' if size == 'base' else ''})")
         mot = edit.get("motion") or {}
         if mot.get("enabled", True):
             print(f"  motion picks:  OK (sampling {mot.get('fps', 4):g} fps, "

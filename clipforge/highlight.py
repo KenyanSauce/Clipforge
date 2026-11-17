@@ -824,6 +824,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
                     scene_cfg: dict | None = None,
                     ai_cfg: dict | None = None,
                     motion_cfg: dict | None = None,
+                    whisper_cfg: dict | None = None,
                     min_seconds: float = MIN_CLIP_SECONDS,
                     max_seconds: float = MAX_CLIP_SECONDS,
                     recent_hooks: list[str] | None = None,
@@ -848,9 +849,24 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
         print("No audio stream in source — transcript scoring skipped.")
         return []
     want_karaoke = bool(karaoke_cfg and karaoke_cfg.get("enabled"))
-    model = WhisperModel("tiny", device="cpu", compute_type="int8")
-    segments, _info = model.transcribe(src, vad_filter=True,
-                                       word_timestamps=want_karaoke)
+    wh = whisper_cfg or {}
+    size = str(wh.get("model") or "tiny")
+    if genre == "sitcom" and wh.get("sitcom_model"):
+        # a laugh track buries half the words: tiny turns jokes into nonsense
+        size = str(wh["sitcom_model"])
+    try:
+        model = WhisperModel(size, device="cpu",
+                            compute_type=str(wh.get("compute_type") or "int8"))
+    except Exception as e:              # unknown size, no disk, no RAM
+        print(f"[asr] {size} unavailable ({e}); falling back to tiny")
+        model = WhisperModel("tiny", device="cpu", compute_type="int8")
+        size = "tiny"
+    if size != "tiny":
+        print(f"[asr] transcribing with {size}")
+    opts = {"vad_filter": True, "word_timestamps": want_karaoke}
+    if wh.get("language"):
+        opts["language"] = str(wh["language"])
+    segments, _info = model.transcribe(src, **opts)
     sents = split_sentences(list(segments))
     if len(sents) < 3:
         print("Not enough speech detected for highlight splitting.")

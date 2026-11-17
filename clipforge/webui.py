@@ -1197,7 +1197,7 @@ function renderSetup(s, c){
     document.getElementById('stock-block').innerHTML = stockBlock(s);
     document.getElementById('ai-block').innerHTML = aiBlock(s);
   }
-  const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.mode, c.mode_fallback, c.review_minutes, c.youtube_privacy, c.discover, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality, c.alerts_webhook]);
+  const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.mode, c.mode_fallback, c.review_minutes, c.youtube_privacy, c.discover, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality, c.alerts_webhook, c.motion_enabled, c.scene_enabled, c.whisper_model]);
   if(sig2 !== settingsSig){
     settingsSig = sig2;
     document.getElementById('settings-row').innerHTML = `
@@ -1210,6 +1210,8 @@ function renderSetup(s, c){
       <label class="empty"><input type="checkbox" ${checkbox('hook_enabled', c.hook.enabled)} onchange="chg('hook_enabled',this.checked)"> hook voice</label>
       <label class="empty"><input type="checkbox" ${checkbox('subs_enabled', c.subs_enabled)} onchange="chg('subs_enabled',this.checked)"> captions</label>
       <label class="empty"><input type="checkbox" ${checkbox('karaoke_enabled', c.karaoke)} onchange="chg('karaoke_enabled',this.checked)"> karaoke</label>
+      <label class="empty" title="Start and end each clip on a shot change instead of mid-shot (edges only move outward, so no word is lost)."><input type="checkbox" ${checkbox('scene_enabled', c.scene_enabled)} onchange="chg('scene_enabled',this.checked)"> cut on shots</label>
+      <label class="empty" title="Prefer windows where the picture moves, not only where the words land. Costs one extra decode per source."><input type="checkbox" ${checkbox('motion_enabled', c.motion_enabled)} onchange="chg('motion_enabled',this.checked)"> motion picks <span class="empty">(${esc(c.whisper_model||'tiny')} transcripts)</span></label>
       <label class="empty" title="Automatic mode only: how long a fresh clip waits before it posts itself, so you can veto it. 0 = no review window, post as soon as the gate passes.">review min <input style="width:56px" type="number" min="0" max="1440" value="${dv('set_review')===''?c.review_minutes:dv('set_review')}" oninput="drafts['set_review']=this.value"></label>
       <label class="empty" title="YouTube upload visibility. 'private' = a draft only you can see: an automatic run uploads it, you publish it by hand in Studio.">yt <select onchange="chg('youtube_privacy',this.value)">${['public','unlisted','private'].map(p=>`<option value="${p}" ${(c.youtube_privacy||'public')===p?'selected':''}>${p}</option>`).join('')}</select></label>
       <label class="empty" title="Find footage by itself each run: searches the genres below and accepts only Creative Commons / public-domain videos, credited in the caption. Leave it off if you only want the sources you listed."><input type="checkbox" ${checkbox('discover', c.discover)} onchange="chg('discover',this.checked)"> self-source</label>
@@ -1895,6 +1897,10 @@ def _save_config_updates(path: Path, body: dict) -> dict:
             raw.setdefault("sources", {}).setdefault("stock", {})["enabled"] = bool(body["stock_enabled"])
         if "ai_enabled" in body:
             raw.setdefault("ai", {})["enabled"] = bool(body["ai_enabled"])
+        if "motion_enabled" in body:
+            raw.setdefault("edit", {}).setdefault("motion", {})["enabled"] = bool(body["motion_enabled"])
+        if "scene_enabled" in body:
+            raw.setdefault("edit", {}).setdefault("scene_snap", {})["enabled"] = bool(body["scene_enabled"])
         if "ai_model" in body:
             v = str(body["ai_model"] or "").strip()
             if v:
@@ -2075,6 +2081,9 @@ def _state_payload(cfg: dict) -> dict:
         "stock_enabled": bool(cfg.get("sources", {}).get("stock", {}).get("enabled", False)),
         "ai_enabled": bool((cfg.get("ai") or {}).get("enabled")),
         "ai_model": str((cfg.get("ai") or {}).get("model") or ""),
+        "motion_enabled": bool((cfg.get("edit", {}).get("motion") or {}).get("enabled", True)),
+        "scene_enabled": bool((cfg.get("edit", {}).get("scene_snap") or {}).get("enabled", True)),
+        "whisper_model": str((cfg.get("edit", {}).get("whisper") or {}).get("model") or "tiny"),
         "subs_enabled": bool(cfg.get("edit", {}).get("subtitles", {}).get("enabled", False)),
         "spacing_minutes": float((cfg.get("post") or {}).get("spacing_minutes", 0) or 0),
         "max_per_run": int((cfg.get("post") or {}).get("max_per_run", 0) or 0),

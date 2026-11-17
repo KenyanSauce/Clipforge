@@ -37,9 +37,32 @@ SYSTEM = (
 )
 
 
+# Providers whose standard env var is worth checking before giving up, so
+# switching base_url to a provider you already have a key for just works.
+ENV_BY_HOST = (
+    ("api.groq.com", "GROQ_API_KEY"),
+    ("openrouter.ai", "OPENROUTER_API_KEY"),
+    ("generativelanguage.googleapis.com", "GEMINI_API_KEY"),
+    ("api.openai.com", "OPENAI_API_KEY"),
+    ("api.anthropic.com", "ANTHROPIC_API_KEY"),
+)
+
+
 def key_for(cfg: dict | None) -> str | None:
-    name = str((cfg or {}).get("key_env") or "AI_API_KEY")
-    return creds.get(name)
+    """The store's key first, then the provider's own env var.
+
+    The dashboard writes AI_API_KEY; a shell that already exports
+    GROQ_API_KEY should not need a second copy of the same secret.
+    """
+    c = cfg or {}
+    v = creds.get(str(c.get("key_env") or "AI_API_KEY"))
+    if v:
+        return v
+    base = str(c.get("base_url") or DEFAULT_BASE)
+    for host, env in ENV_BY_HOST:
+        if host in base:
+            return creds.get(env)
+    return None
 
 
 def enabled(cfg: dict | None) -> bool:
@@ -134,6 +157,15 @@ def rank(texts: list[str], cfg: dict | None, title: str = "",
                "Content-Type": "application/json"}
     try:
         body = _post(url, payload, headers)
+    except requests.HTTPError as e:               # a stale model name is a 404
+        detail = ""
+        try:
+            detail = (e.response.text or "")[:200].strip()
+        except Exception:
+            pass
+        print(f"[ai] scoring skipped: HTTP {getattr(e.response, 'status_code', '?')} "
+              f"from {base}" + (f" — {detail}" if detail else ""))
+        return None
     except Exception as e:                      # network, auth, quota, timeout
         print(f"[ai] scoring skipped: {e}")
         return None
