@@ -88,6 +88,49 @@ class RankTests(unittest.TestCase):
             scoring.rank(["a"], cfg)
             self.assertGreater(post.call_args.kwargs["timeout"], scoring.TIMEOUT)
 
+    def test_the_picker_lists_what_the_endpoint_serves(self):
+        # OpenAI-compatible /models: names, and sizes merged in for a local host
+        def fake(url, headers, timeout=6):
+            if url.endswith("/models"):
+                return {"data": [{"id": "big:8b"}, {"id": "small:1b"}]}
+            return {"models": [{"name": "big:8b", "size": 4_000_000_000},
+                               {"name": "small:1b", "size": 1_000_000_000}]}
+        with mock.patch.object(scoring, "_get", side_effect=fake):
+            got = scoring.list_models({"base_url": "http://127.0.0.1:11434/v1"})
+        self.assertEqual([m["id"] for m in got["models"]], ["big:8b", "small:1b"])
+        self.assertEqual(got["models"][0]["size"], 4_000_000_000)
+
+    def test_a_bare_ollama_is_asked_on_its_own_api(self):
+        with mock.patch.object(scoring, "_get",
+                               return_value={"models": [{"name": "qwen3.5:4b"}]}) as get:
+            got = scoring.list_models({"base_url": "http://127.0.0.1:11434"})
+        self.assertEqual([m["id"] for m in got["models"]], ["qwen3.5:4b"])
+        self.assertTrue(get.call_args[0][0].endswith("/api/tags"))
+
+    def test_an_offline_endpoint_reports_a_reason_not_an_exception(self):
+        with mock.patch.object(scoring, "_get", side_effect=OSError("connection refused")):
+            got = scoring.list_models({"base_url": "http://127.0.0.1:9/v1"}, timeout=0.5)
+        self.assertEqual(got["models"], [])
+        self.assertIn("refused", got["error"])
+
+    def test_a_cloud_endpoint_is_never_asked_for_ollama_tags(self):
+        # a 404 on api.openai.com/api/tags hides the real answer: no listing
+        with mock.patch.object(scoring.creds, "get", return_value=None), \
+             mock.patch.object(scoring, "_get",
+                               side_effect=OSError("401 Client Error")) as get:
+            got = scoring.list_models({"base_url": "https://api.openai.com/v1"})
+        self.assertEqual(got["models"], [])
+        self.assertEqual(len(get.call_args_list), 1)
+        self.assertFalse(get.call_args[0][0].endswith("/api/tags"))
+        self.assertIn("type the name", got["error"])
+
+    def test_a_cloud_listing_sends_the_key(self):
+        with mock.patch.object(scoring.creds, "get", return_value="sk-1"), \
+             mock.patch.object(scoring, "_get",
+                               return_value={"data": [{"id": "openai/gpt-oss-120b"}]}) as get:
+            scoring.list_models(CFG)
+        self.assertEqual(get.call_args[0][1]["Authorization"], "Bearer sk-1")
+
     def test_a_bonus_never_lets_a_bad_moment_win(self):
         # 0-10 model score, weight 1.5 -> at most 6 points
         self.assertEqual(scoring.bonus([10.0], 1.5), [6.0])

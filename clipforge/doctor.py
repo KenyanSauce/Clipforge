@@ -6,6 +6,48 @@ from shutil import which
 import requests
 
 
+_ASR_RANK = {m: i for i, m in enumerate(("tiny", "base", "small", "medium", "large-v3"))}
+# genre -> smallest model that reliably hears it, and why it needs one at all
+_LOUD_GENRES = {
+    "sitcom": ("small", "a laugh track buries half the lines"),
+    "comedy": ("small", "audience laughter and music fight the dialogue"),
+    "movie": ("base", "score and effects sit under the dialogue"),
+    "action": ("base", "score and effects sit under the dialogue"),
+    "sports": ("base", "the crowd fights the commentary"),
+}
+
+
+def _asr_hints(wh: dict, genres) -> list[str]:
+    """Which whitelisted genres are transcribed by too small a model.
+
+    A genre's transcript model only matters when a source actually uses that
+    genre, so suggestions are driven by the source list, not by the picker's
+    full genre menu. Measurements on 4 CPU cores: base runs at roughly 2x
+    realtime, and small did not finish 4 minutes in 10 — so suggest only what
+    the mix genuinely needs, and say why.
+    """
+    wh = wh or {}
+    by = wh.get("by_genre") if isinstance(wh.get("by_genre"), dict) else {}
+    picks = {str(g): str(m) for g, m in by.items() if m}
+    if wh.get("sitcom_model") and "sitcom" not in picks:
+        picks["sitcom"] = str(wh["sitcom_model"])
+    default = str(wh.get("model") or "tiny")
+    have = {str(g or "auto") for g in genres}
+    hints = []
+    for genre in sorted(have):
+        need = _LOUD_GENRES.get(genre)
+        if not need:
+            continue
+        current = picks.get(genre, default)
+        if _ASR_RANK.get(current, 99) < _ASR_RANK.get(need[0], 99):
+            hints.append(f"{genre} sources transcribe with {current}; {need[0]} is the "
+                         f"smallest model that hears them ({need[1]})")
+    unused = [f"{g}→{m}" for g, m in sorted(picks.items()) if g not in have]
+    if unused:
+        hints.append(f"no source uses {', '.join(unused)} — that pick changes nothing")
+    return hints
+
+
 def _routing_gaps(row: dict, entries: list[dict]) -> list[str]:
     """Why an account can never receive a clip from these sources.
 
@@ -159,7 +201,11 @@ def run_doctor() -> int:
             print("  scene snap:    off (clips can start mid-shot)")
         wh = edit.get("whisper") or {}
         size = wh.get("model") or "tiny"
-        extra = f", sitcom {wh['sitcom_model']}" if wh.get("sitcom_model") else ""
+        by_genre = wh.get("by_genre") or {}
+        picks = [f"{g}→{m}" for g, m in by_genre.items()]
+        if wh.get("sitcom_model") and "sitcom" not in by_genre:
+            picks.insert(0, f"sitcom→{wh['sitcom_model']}")
+        extra = f" ({', '.join(picks)})" if picks else ""
         cached = 0
         cache_dir = Path((cfg.get("_paths") or {}).get("out") or "") / "asr_cache"
         if str(cache_dir) != "asr_cache" and cache_dir.is_dir():
@@ -189,6 +235,17 @@ def run_doctor() -> int:
             else:
                 how = "local, no key needed" if local else "key set"
                 print(f"  ai ranking:    OK ({model} at {host}, {how})")
+                if local:
+                    got = scoring.list_models(ai, timeout=2)
+                    names = [m["id"] for m in got.get("models") or []]
+                    if names and model not in names and model + ":latest" not in names:
+                        print(f"  installed:     {', '.join(names)}")
+                        print(f"                 '{model}' is not one of them — "
+                              f"ranking will fall back to the heuristics")
+                        warn += 1
+                    elif not names:
+                        print(f"  installed:     none found ({got.get('error') or 'endpoint silent'})")
+                        warn += 1
         music = (edit.get("music") or {}).get("path", "")
         if music and not Path(str(music)).expanduser().exists():
             print(f"  edit.music:    FILE NOT FOUND ({music} — music bed will be skipped)")
@@ -210,6 +267,8 @@ def run_doctor() -> int:
             print("  source mix:    " + ", ".join(f"{n} {t}" for t, n in sorted(mix.items()))
                   + (f" · libraries: {', '.join(libs)}" if libs else "")
                   + (f" · {picks} random" if picks else ""))
+            for hint in _asr_hints(wh, [e["genre"] for e in entries]):
+                print(f"  asr hint:      {hint}")
             routed = []
             for plat in ("tiktok", "youtube", "instagram", "facebook"):
                 for row in _accounts.status(plat):

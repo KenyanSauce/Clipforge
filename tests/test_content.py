@@ -393,6 +393,34 @@ class DoctorRoutingTests(unittest.TestCase):
         self.assertEqual(_routing_gaps({}, self.ENTRIES), [])
 
 
+class DoctorAsrHintTests(unittest.TestCase):
+    """Suggest a bigger transcript model only where a real source needs it."""
+
+    def test_a_loud_genre_on_a_small_model_is_flagged(self):
+        from clipforge.doctor import _asr_hints
+        hints = _asr_hints({"model": "base"}, ["sitcom", "movie"])
+        self.assertEqual(len(hints), 1)
+        self.assertIn("sitcom", hints[0])
+        self.assertIn("small", hints[0])
+
+    def test_a_genre_already_on_its_model_is_quiet(self):
+        from clipforge.doctor import _asr_hints
+        self.assertEqual(_asr_hints({"model": "base", "by_genre": {"sitcom": "small"}},
+                                    ["sitcom"]), [])
+        self.assertEqual(_asr_hints({"model": "base", "sitcom_model": "small"},
+                                    ["sitcom"]), [])
+
+    def test_clean_speech_genres_need_nothing(self):
+        from clipforge.doctor import _asr_hints
+        self.assertEqual(_asr_hints({"model": "tiny"}, ["ted", "auto"]), [])
+        self.assertEqual(_asr_hints({}, []), [])
+
+    def test_a_pick_no_source_uses_is_reported(self):
+        from clipforge.doctor import _asr_hints
+        hints = _asr_hints({"model": "base", "by_genre": {"news": "small"}}, ["movie"])
+        self.assertTrue(any("news→small" in h for h in hints))
+
+
 class SourceSaveTests(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
@@ -439,6 +467,29 @@ class SourceSaveTests(unittest.TestCase):
         self.assertTrue(_save_config_updates(self.path, {"whisper_model": "small"}).get("saved"))
         self.assertEqual(json.loads(self.path.read_text())["edit"]["whisper"]["model"], "small")
         self.assertFalse(_save_config_updates(self.path, {"whisper_model": "huge"}).get("saved"))
+
+    def test_a_genre_can_pick_its_own_transcript_model(self):
+        from clipforge.webui import _save_config_updates
+        ok = _save_config_updates(self.path, {"whisper_genre": {"sitcom": "small",
+                                                               "news": "base"}})
+        self.assertTrue(ok.get("saved"), ok)
+        by = json.loads(self.path.read_text())["edit"]["whisper"]["by_genre"]
+        self.assertEqual(by, {"sitcom": "small", "news": "base"})
+        # emptying one goes back to the default, without dropping the others
+        _save_config_updates(self.path, {"whisper_genre": {"sitcom": ""}})
+        wh = json.loads(self.path.read_text())["edit"]["whisper"]
+        self.assertEqual(wh["by_genre"], {"news": "base"})
+        _save_config_updates(self.path, {"whisper_genre": {"news": ""}})
+        self.assertNotIn("by_genre", json.loads(self.path.read_text())["edit"]["whisper"])
+
+    def test_a_genre_transcript_pick_is_validated(self):
+        from clipforge.webui import _save_config_updates
+        self.assertFalse(_save_config_updates(
+            self.path, {"whisper_genre": {"sitcom": "huge"}}).get("saved"))
+        self.assertFalse(_save_config_updates(
+            self.path, {"whisper_genre": {"podcast": "small"}}).get("saved"))
+        self.assertFalse(_save_config_updates(
+            self.path, {"whisper_genre": ["sitcom"]}).get("saved"))
 
     def test_a_custom_ai_endpoint_must_be_http(self):
         from clipforge.webui import _save_config_updates

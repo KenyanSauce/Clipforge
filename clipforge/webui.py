@@ -511,6 +511,11 @@ _GLANG = """<!doctype html>
     </div>
 
     <div class="card">
+      <h2>Highlight picking <span id="impact-sum" style="float:right;text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
+      <div id="impact"></div>
+    </div>
+
+    <div class="card">
       <h2>What's working <span id="learn-sum" style="float:right;text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
       <div id="insights"></div>
     </div>
@@ -709,6 +714,8 @@ async function refresh(){
     document.getElementById('learn-sum').textContent = ins.learning
       ? `learning from ${ins.samples} measured post${ins.samples===1?'':'s'}`
       : 'no hook data yet';
+      // what the AI did to the pick order, and what the transcript cache saved
+    renderImpact(s.impact || {runs:[], asr_cached:0});
     document.getElementById('insights').innerHTML = (ins.hooks && ins.hooks.length)
       ? `<table><tr><th>Hook</th><th>Measured / posted</th><th>Views/day</th></tr>
          ${ins.hooks.map(h=>`<tr><td>“${esc(h.sample)}”</td><td>${h.measured}/${h.posts}</td>
@@ -911,6 +918,8 @@ const AIF = [
 const AIPROV = [['openai','OpenAI'],['groq','Groq'],['openrouter','OpenRouter'],
   ['gemini','Google Gemini'],['ollama','Local (Ollama)'],['custom','Custom endpoint']];
 const ASRMODELS = ['tiny','base','small','medium','large-v3'];
+// genres whose audio is loud enough to need their own (bigger) transcript model
+const WGENRES = ['sitcom','comedy','movie','series','ted','action','sports','news','celebrity'];
 const PLICON = {tiktok:'🎵',youtube:'▶️',instagram:'📸',facebook:'👥'};
 const PLLBL = {tiktok:'TikTok',youtube:'YouTube Shorts',instagram:'Instagram Reels',facebook:'Facebook Page'};
 let lastState = null;
@@ -1140,6 +1149,21 @@ function stockBlock(s){
     </div>
   </details>`;
 }
+let AIM = null;          // models the endpoint last reported (null = not asked yet)
+setTimeout(()=>loadAIModels(), 800);   // the saved endpoint, without blocking first paint
+async function loadAIModels(){
+  try{ AIM = await (await fetch('/api/ai/models')).json(); }
+  catch(e){ AIM = {models:[], error:String(e)}; }
+  refresh();
+}
+function aiModelPick(c){
+  if(!AIM) return `<button class="icon" onclick="loadAIModels()" title="ask the endpoint which models it has, instead of typing a name">list models</button>`;
+  const rows = AIM.models || [];
+  if(!rows.length) return `<span class="empty" title="${esc(AIM.error||'')}">none found — ${esc((AIM.error||'the endpoint did not answer').slice(0,60))} <button class="icon" onclick="loadAIModels()">retry</button></span>`;
+  return `<select onchange="chg('ai_model',this.value)" title="models this endpoint actually serves">
+      <option value="">${rows.length} installed${c.ai_model && rows.some(m=>m.id===c.ai_model)?'' : ' — pick one'}</option>
+      ${rows.map(m=>`<option value="${esc(m.id)}" ${m.id===c.ai_model?'selected':''}>${esc(m.id)}${m.size?' · '+(m.size/1e9).toFixed(1)+' GB':''}</option>`).join('')}</select>`;
+}
 function aiBlock(s){
   const c = s.config;
   const local = !!c.ai_local;
@@ -1153,6 +1177,8 @@ function aiBlock(s){
       <label class="empty" title="The model name exactly as the provider spells it — e.g. openai/gpt-oss-120b on Groq, qwen3:8b on Ollama">model
         <input style="width:220px" value="${esc(c.ai_model||'')}" placeholder="e.g. qwen3:8b"
                onchange="chg('ai_model',this.value)"></label>
+      <label class="empty" title="Ask the endpoint which models it has — a local Ollama lists what is on this machine, a cloud provider lists what your key can reach.">installed
+        ${aiModelPick(c)}</label>
       <label class="empty" title="Only needed for a custom endpoint; the preset providers fill this in.">endpoint
         <input style="width:230px" value="${esc(c.ai_base||'')}" placeholder="https://…/v1"
                onchange="chg('ai_base',this.value)"></label>
@@ -1215,7 +1241,8 @@ function renderSetup(s, c){
     document.getElementById('stock-block').innerHTML = stockBlock(s);
     document.getElementById('ai-block').innerHTML = aiBlock(s);
   }
-  const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.mode, c.mode_fallback, c.review_minutes, c.youtube_privacy, c.discover, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality, c.alerts_webhook, c.motion_enabled, c.scene_enabled, c.whisper_model, c.ai_enabled, c.ai_model, c.ai_base, c.ai_provider, c.ai_local]);
+  const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.mode, c.mode_fallback, c.review_minutes, c.youtube_privacy, c.discover, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality, c.alerts_webhook, c.motion_enabled, c.scene_enabled, c.whisper_model, c.whisper_by_genre, c.ai_enabled, c.ai_model, c.ai_base, c.ai_provider, c.ai_local,
+                         AIM ? ((AIM.models||[]).map(m=>m.id).join('|') + (AIM.error||'')) : '']);
   if(sig2 !== settingsSig){
     settingsSig = sig2;
     document.getElementById('settings-row').innerHTML = `
@@ -1231,6 +1258,7 @@ function renderSetup(s, c){
       <label class="empty" title="Start and end each clip on a shot change instead of mid-shot (edges only move outward, so no word is lost)."><input type="checkbox" ${checkbox('scene_enabled', c.scene_enabled)} onchange="chg('scene_enabled',this.checked)"> cut on shots</label>
       <label class="empty" title="Prefer windows where the picture moves, not only where the words land. Costs one extra decode per source."><input type="checkbox" ${checkbox('motion_enabled', c.motion_enabled)} onchange="chg('motion_enabled',this.checked)"> motion picks</label>
       <label class="empty" title="Whisper model used to find the words the clips are cut from. Bigger hears a laugh track and music far better, but runs slower (roughly 2x realtime at base, much slower at small on 4 cores). The transcript is cached, so a re-run costs nothing.">transcripts <select onchange="chg('whisper_model',this.value)">${ASRMODELS.map(m=>`<option value="${m}" ${(c.whisper_model||'base')===m?'selected':''}>${m}</option>`).join('')}</select></label>
+      ${wgenreBlock(c)}
       <label class="empty" title="Automatic mode only: how long a fresh clip waits before it posts itself, so you can veto it. 0 = no review window, post as soon as the gate passes.">review min <input style="width:56px" type="number" min="0" max="1440" value="${dv('set_review')===''?c.review_minutes:dv('set_review')}" oninput="drafts['set_review']=this.value"></label>
       <label class="empty" title="YouTube upload visibility. 'private' = a draft only you can see: an automatic run uploads it, you publish it by hand in Studio.">yt <select onchange="chg('youtube_privacy',this.value)">${['public','unlisted','private'].map(p=>`<option value="${p}" ${(c.youtube_privacy||'public')===p?'selected':''}>${p}</option>`).join('')}</select></label>
       <label class="empty" title="Find footage by itself each run: searches the genres below and accepts only Creative Commons / public-domain videos, credited in the caption. Leave it off if you only want the sources you listed."><input type="checkbox" ${checkbox('discover', c.discover)} onchange="chg('discover',this.checked)"> self-source</label>
@@ -1239,6 +1267,47 @@ function renderSetup(s, c){
       <button class="ghost" onclick="testAlert()">send test</button>`;
   }
   syncSources(s);
+}
+// A laugh track, a crowd or a score buries the words, so those genres can
+// spend a bigger model while clean speech keeps the cheap one.
+function wgenreBlock(c){
+  const by = c.whisper_by_genre || {};
+  const set = Object.keys(by).length;
+  const dflt = c.whisper_model || 'base';
+  return `<details class="empty" title="Pick a bigger model only for the genres where the mix is loud — those download and run slower, but hear the jokes.">
+    <summary>per-genre${set ? ` (${Object.entries(by).map(([g,m])=>g+'→'+m).join(', ')})` : ''}</summary>
+    <div class="howto">Genres left on <b>${esc(dflt)}</b> cost nothing extra. A bigger model is only worth it where something other than speech is loud.</div>
+    ${WGENRES.map(g=>`<label class="empty" style="display:inline-block;margin:0 10px 6px 0">${g}
+      <select onchange="chgGenre('${g}',this.value)">
+        <option value="" ${by[g]?'':'selected'}>default (${esc(dflt)})</option>
+        ${ASRMODELS.map(m=>`<option value="${m}" ${by[g]===m?'selected':''}>${m}</option>`).join('')}
+      </select></label>`).join('')}
+  </details>`;
+}
+function renderImpact(im){
+  const runs = im.runs || [];
+  const cached = im.asr_cached || 0;
+  const sum = document.getElementById('impact-sum');
+  if(sum) sum.textContent = cached
+    ? `${cached} transcript${cached===1?'':'s'} cached` : 'no transcript cached yet';
+  const el = document.getElementById('impact');
+  if(!el) return;
+  if(!runs.length){
+    el.innerHTML = `<div class="empty">Nothing yet — the first run records how many moments the model reordered and whether the transcript came from the cache. Each run costs a line here, not a re-read of the log.</div>`;
+    return;
+  }
+  el.innerHTML = `<table><tr><th>When</th><th>Source</th><th>Transcript</th><th>Ranking</th></tr>
+    ${runs.map(r=>{
+      const a = r.asr || {}, ai = r.ai;
+      const asr = `<b>${esc(a.model||'?')}</b> · ${a.cached?'cached':'new'} · ${a.lines||0} lines`;
+      const rank = ai
+        ? `<b>${esc(ai.model)}</b> · ${ai.moved} of ${ai.scored} moved${ai.new_best>1?` · <span class="chip">new best (was #${ai.new_best})</span>`:''}`
+        : '<span class="empty">heuristics only (AI off or no answer)</span>';
+      return `<tr><td class="mono">${esc((r.at||'').replace('T',' '))}</td>
+        <td>${esc(r.source||'')}${r.genre&&r.genre!=='auto'?` <span class="empty">${esc(r.genre)}</span>`:''}</td>
+        <td>${asr}</td><td>${rank}</td></tr>`;
+    }).join('')}</table>
+    <div class="empty">“Moved” counts candidate moments whose position the model changed. A high number means the words beat the heuristics; zero means it agreed with them.</div>`;
 }
 function renderBanner(s){
   const keys = ['tiktok','youtube','instagram','facebook'];
@@ -1263,6 +1332,16 @@ async function chg(k, val){
   const r = await saveConfig({[k]: val});
   if(r.error) alert(r.error);
   delete checkDraft[k];
+  if(k === 'ai_provider' || k === 'ai_base'){   // a different endpoint has different models
+    AIM = null;
+    loadAIModels();
+    return;
+  }
+  refresh();
+}
+async function chgGenre(g, val){
+  const r = await saveConfig({whisper_genre: {[g]: val}});
+  if(r.error) alert(r.error);
   refresh();
 }
 async function chgPlat(key, val){
@@ -1858,6 +1937,35 @@ AI_PROVIDERS = {
     "ollama": ("http://127.0.0.1:11434/v1", "qwen3:8b"),
 }
 WHISPER_MODELS = ("tiny", "base", "small", "medium", "large-v3")
+# Only the genres worth a separate transcript model: the ones where something
+# other than speech is loud in the mix.
+WHISPER_GENRES = ("sitcom", "comedy", "movie", "series", "ted", "action",
+                  "sports", "news", "celebrity")
+
+
+def _recent_impact(out_dir) -> dict:
+    """Latest ranking/caching outcomes plus how many transcripts are on disk."""
+    out = Path(out_dir)
+    runs: list[dict] = []
+    try:
+        with open(out / "impact.jsonl", encoding="utf-8") as f:
+            rows = f.read().splitlines()[-6:]
+    except OSError:
+        rows = []
+    for line in reversed(rows):          # newest first, the way it is read
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            runs.append(rec)
+    cached = 0
+    asr_dir = out / "asr_cache"
+    try:
+        cached = sum(1 for p in asr_dir.iterdir() if p.suffix == ".json")
+    except OSError:
+        pass
+    return {"runs": runs, "asr_cached": cached}
 
 
 def _ai_is_local(cfg: dict) -> bool:
@@ -1973,6 +2081,25 @@ def _save_config_updates(path: Path, body: dict) -> dict:
             if v not in WHISPER_MODELS:
                 return {"saved": False, "error": f"transcript model must be one of {', '.join(WHISPER_MODELS)}"}
             raw.setdefault("edit", {}).setdefault("whisper", {})["model"] = v
+        if "whisper_genre" in body:      # {sitcom: "small", news: ""} — "" = default
+            picks = body["whisper_genre"]
+            if not isinstance(picks, dict):
+                return {"saved": False, "error": "whisper_genre must be a {genre: model} map"}
+            wh = raw.setdefault("edit", {}).setdefault("whisper", {})
+            by = wh.setdefault("by_genre", {})
+            for g, m in picks.items():
+                g = str(g or "").strip().lower()
+                m = str(m or "").strip()
+                if g not in WHISPER_GENRES:
+                    return {"saved": False, "error": f"unknown genre '{g}' for a transcript model"}
+                if not m:
+                    by.pop(g, None)         # inherit the default again
+                elif m not in WHISPER_MODELS:
+                    return {"saved": False, "error": f"{g} transcript model must be one of {', '.join(WHISPER_MODELS)}"}
+                else:
+                    by[g] = m
+            if not by:
+                wh.pop("by_genre", None)
         for flag, where in (("hook_enabled", raw.setdefault("hook", {})),
                             ("subs_enabled", raw.setdefault("edit", {}).setdefault("subtitles", {})),
                             ("karaoke_enabled", raw.setdefault("edit", {}).setdefault("karaoke", {}))):
@@ -2155,6 +2282,8 @@ def _state_payload(cfg: dict) -> dict:
         "motion_enabled": bool((cfg.get("edit", {}).get("motion") or {}).get("enabled", True)),
         "scene_enabled": bool((cfg.get("edit", {}).get("scene_snap") or {}).get("enabled", True)),
         "whisper_model": str((cfg.get("edit", {}).get("whisper") or {}).get("model") or "tiny"),
+        "whisper_by_genre": {str(k): str(v) for k, v in
+                             ((cfg.get("edit", {}).get("whisper") or {}).get("by_genre") or {}).items()},
         "subs_enabled": bool(cfg.get("edit", {}).get("subtitles", {}).get("enabled", False)),
         "spacing_minutes": float((cfg.get("post") or {}).get("spacing_minutes", 0) or 0),
         "max_per_run": int((cfg.get("post") or {}).get("max_per_run", 0) or 0),
@@ -2192,6 +2321,7 @@ def _state_payload(cfg: dict) -> dict:
                         "out": str(cfg["_paths"]["out"])}
     payload["path_warnings"] = _path_warnings(cfg)
     payload["insights"] = learn.summary(st)  # which hooks are earning views
+    payload["impact"] = _recent_impact(cfg["_paths"]["out"])
     from . import metrics as _metrics
     payload["pages"] = _metrics.page_summary(st)  # which page earns the views
     from . import health
@@ -2262,6 +2392,9 @@ class Handler(BaseHTTPRequestHandler):
         cfg = self._reload_config()
         if self.path == "/api/plan":
             return self._json({"text": _plan_text(cfg)})
+        if self.path == "/api/ai/models":
+            from . import scoring
+            return self._json(scoring.list_models(cfg.get("ai")))
         if self.path == "/api/state":
             try:
                 payload = _state_payload(cfg)

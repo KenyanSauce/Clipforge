@@ -9,6 +9,7 @@ import json
 import re
 import subprocess
 import textwrap
+import time
 from pathlib import Path
 from shutil import which
 
@@ -114,6 +115,18 @@ def _transcript_key(src: str, size: str, compute: str, opts: dict) -> str:
     return hashlib.sha1(blob.encode()).hexdigest()[:20]
 
 
+def _whisper_size(wh: dict, genre: str) -> str:
+    """Which model transcribes this genre: per-genre pick, then sitcom legacy,
+    then the default. A laugh track buries half the words, so tiny turns jokes
+    into nonsense — but a clean podcast does not need `small`."""
+    per_genre = wh.get("by_genre") or {}
+    if isinstance(per_genre, dict) and per_genre.get(genre):
+        return str(per_genre[genre])
+    if genre == "sitcom" and wh.get("sitcom_model"):
+        return str(wh["sitcom_model"])
+    return str(wh.get("model") or "tiny")
+
+
 def _transcript_read(cache_dir, key: str) -> list[dict] | None:
     path = Path(cache_dir) / f"{key}.json"
     try:
@@ -141,6 +154,30 @@ def _transcript_write(cache_dir, key: str, sents: list[dict]) -> None:
         tmp.replace(path)               # never leave a half-written cache
     except OSError as e:
         print(f"[asr] could not cache transcript: {e}")
+
+
+# One short line per source so the dashboard can show what ranking and caching
+# actually did, instead of the user having to read the log to find out.
+IMPACT_KEEP = 40
+
+
+def _record_impact(path, rec: dict) -> None:
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = []
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()[-IMPACT_KEEP:]
+        except OSError:
+            pass
+        lines.append(json.dumps(rec, ensure_ascii=False))
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines[-IMPACT_KEEP:]) + "\n")
+        tmp.replace(path)
+    except (OSError, TypeError, ValueError) as e:
+        print(f"[ai] could not record impact: {e}")
 
 
 def split_sentences(segments) -> list[dict]:
@@ -900,11 +937,8 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
         return []
     want_karaoke = bool(karaoke_cfg and karaoke_cfg.get("enabled"))
     wh = whisper_cfg or {}
-    size = str(wh.get("model") or "tiny")
+    size = _whisper_size(wh, genre)
     compute = str(wh.get("compute_type") or "int8")
-    if genre == "sitcom" and wh.get("sitcom_model"):
-        # a laugh track buries half the words: tiny turns jokes into nonsense
-        size = str(wh["sitcom_model"])
     opts = {"vad_filter": True, "word_timestamps": want_karaoke}
     if wh.get("language"):
         opts["language"] = str(wh["language"])
@@ -913,6 +947,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
     cache_dir = Path(cache_dir) if cache_dir else Path(out_dir).parent / "asr_cache"
     key = _transcript_key(src, size, compute, opts)
     sents = _transcript_read(cache_dir, key)
+    cached = sents is not None
     if sents is not None:
         print(f"[asr] transcript cached ({len(sents)} lines, {size}) — load skipped")
     else:
@@ -924,6 +959,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
             size, compute = "tiny", "int8"
             key = _transcript_key(src, size, compute, opts)
             sents = _transcript_read(cache_dir, key)
+            cached = sents is not None
         if sents is None:
             if size != "tiny":
                 print(f"[asr] transcribing with {size}")
@@ -933,6 +969,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
     if len(sents) < 3:
         print("Not enough speech detected for highlight splitting.")
         return []
+    n_sents = len(sents)                # the loop below rebinds `sents`
 
     laughs = laughter_peaks(src) if genre in ("sitcom", "auto") else None
     windows, pace_avg = _genre_windows(sents, genre, src, min_seconds, max_seconds,
@@ -955,6 +992,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
     # An LLM only re-ranks what the heuristics already surfaced, and never more
     # than one short request. No key / no network = unchanged order.
     ai = ai_cfg or {}
+    impact_ai = None
     if ai.get("enabled") and scored:
         from . import scoring
         top = scored[:scoring.MAX_ITEMS]
@@ -971,6 +1009,9 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
             tail = "" if was == 1 else f", new best was heuristic #{was}"
             print(f"[ai] {ai.get('model') or 'model'} scored {len(got)} moments: "
                   f"{moved} of {len(scored)} changed place{tail}")
+            impact_ai = {"model": str(ai.get("model") or "model"),
+                         "scored": len(got), "moved": moved,
+                         "new_best": was}
 
     results = []
     taken: list[tuple[float, float]] = []
@@ -1044,6 +1085,12 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
             "hook": hook_text, "hook_template": picked.get("template"),
             "voice": last_voice,
         })
+    _record_impact(Path(out_dir).parent / "impact.jsonl", {
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "source": Path(src).name, "genre": genre,
+        "asr": {"model": size, "cached": cached, "lines": n_sents},
+        "ai": impact_ai, "clips": len(results),
+    })
     return results
 
 

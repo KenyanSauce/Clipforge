@@ -102,6 +102,65 @@ def _post(url: str, payload: dict, headers: dict, timeout: float = TIMEOUT) -> d
     return r.json()
 
 
+def _get(url: str, headers: dict, timeout: float = 6) -> dict:
+    """Single HTTP hop — replaced in tests."""
+    r = requests.get(url, headers=headers, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
+def _local_sizes(base: str, timeout: float = 6) -> dict:
+    """name -> bytes, for the size hint next to a local model's name."""
+    root = base[:-3].rstrip("/") if base.endswith("/v1") else base
+    try:
+        body = _get(root + "/api/tags", {}, timeout)
+        return {str(m.get("name")): int(m.get("size") or 0)
+                for m in (body.get("models") or []) if isinstance(m, dict) and m.get("name")}
+    except Exception:
+        return {}
+
+
+def list_models(cfg: dict | None, timeout: float = 6) -> dict:
+    """The models this endpoint actually serves, so nobody has to guess names.
+
+    OpenAI-compatible `/models` covers Groq, OpenAI, OpenRouter and Ollama's
+    shim; a bare Ollama (no /v1 in the URL) answers on its native `/api/tags`.
+    Never raises: an offline endpoint just returns an empty list and a reason.
+    """
+    c = dict(cfg or {})
+    base = str(c.get("base_url") or DEFAULT_BASE).rstrip("/")
+    key = key_for(c)
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    try:
+        body = _get(base + "/models", headers, timeout)
+        rows = [{"id": str(m.get("id")), "size": int(m.get("size") or 0)}
+                for m in (body.get("data") or []) if isinstance(m, dict) and m.get("id")]
+        if rows:
+            if is_local(c):         # Ollama's shim omits sizes; its own API has them
+                sizes = _local_sizes(base, timeout)
+                for m in rows:
+                    m["size"] = sizes.get(m["id"]) or sizes.get(m["id"] + ":latest") or m["size"]
+            return {"models": sorted(rows, key=lambda m: m["id"]), "source": base + "/models"}
+    except Exception:
+        pass
+    # Only Ollama has a native listing worth a second try; asking a cloud host
+    # for /api/tags just buries the real reason under a 404.
+    if not is_local(c) and base.endswith("/v1"):
+        return {"models": [],
+                "error": "this endpoint did not list its models — type the name instead"}
+    root = base[:-3].rstrip("/") if base.endswith("/v1") else base
+    try:
+        body = _get(root + "/api/tags", {}, timeout)
+        rows = [{"id": str(m.get("name")), "size": int(m.get("size") or 0)}
+                for m in (body.get("models") or []) if isinstance(m, dict) and m.get("name")]
+        if rows:
+            return {"models": sorted(rows, key=lambda m: m["id"]),
+                    "source": root + "/api/tags"}
+        return {"models": [], "error": "the endpoint answered but no model is installed"}
+    except Exception as e:
+        return {"models": [], "error": (str(e) or "the endpoint did not answer")[:140]}
+
+
 def _parse(body: dict, n: int) -> list[float] | None:
     """Pull n scores out of a chat completion, in item order."""
     try:

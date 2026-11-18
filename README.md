@@ -24,7 +24,7 @@ clipforge/
   learn.py           hook performance loop (learns which openers earn views)
   locking.py         cross-process posting lock (no double posts)
   fetch.py           yt-dlp whitelist + Pexels/Pixabay stock
-  highlight.py       one long video → its best 62–95 s moments (no LLM)
+  highlight.py       one long video → its best 62–95 s moments (heuristics; optional LLM re-rank)
   edit.py            9:16 crop, punch-in zoom, watermark (ffmpeg)
   subtitles.py       optional burned-in captions (faster-whisper)
   posters/           tiktok.py youtube.py instagram.py facebook.py
@@ -291,6 +291,77 @@ Windows the transcript on sentence boundaries, scores each 62–95 s window (que
 
 Requires `pip install -r requirements-subtitles.txt` (faster-whisper tiny/int8, ~500 MB peak RAM; first run downloads the ≈75 MB model once). Windows users: install ffmpeg with `winget install Gyan.FFmpeg`.
 
+### Choosing the transcript model (`edit.whisper`)
+
+The words are found by faster-whisper, and a word it hears wrong is a moment scored
+wrongly. The default is `base` (`edit.whisper.model`); `tiny`, `small`, `medium` and
+`large-v3` are the other sizes. Measured on 4 CPU cores: `base` runs at roughly **2x
+realtime**, so a 26-minute source costs about 13 minutes once, and `small` did not
+finish 4 minutes in 10 — treat it as an overnight/beefier-box choice, and
+`medium`/`large-v3` as GPU-only.
+
+A laugh track, a crowd or a score buries the dialogue, so those genres can spend a
+bigger model while clean speech keeps the cheap one:
+
+```json
+"edit": {
+  "whisper": {
+    "model": "base",
+    "by_genre": {"sitcom": "small", "sports": "base"}
+  }
+}
+```
+
+Only a source in that genre pays for the bigger model; genres left out inherit
+`model`. The older `sitcom_model` knob still works, and `by_genre` wins when both set
+sitcom. Transcripts are cached per source **and per model** in `data/out/asr_cache/`,
+so a model change re-transcribes once and every later run of that source is free.
+
+`python main.py doctor` suggests models only for genres your whitelist actually
+contains: it flags a loud genre still on too small a model (and says what the mix
+does to the words), and points out a per-genre pick that no source uses.
+
+## AI re-ranking of the moments (optional)
+
+The heuristic scorer reads wording, pace and loudness but cannot tell a setup from a
+payoff. Enable the `ai` block and an OpenAI-compatible chat model re-ranks the top
+candidates the heuristics already found — one short request, at most 24 moments,
+600 characters each:
+
+```json
+"ai": {
+  "enabled": true,
+  "base_url": "https://api.groq.com/openai/v1",
+  "model": "openai/gpt-oss-120b",
+  "key_env": "AI_API_KEY",
+  "weight": 1.5
+}
+```
+
+This is an **adjustment, never a replacement**: the model can only reorder existing
+candidates, and no key, no network, or a malformed answer leaves the heuristic order
+untouched — a batch never depends on an API being up. Any OpenAI-compatible endpoint
+works (OpenAI, Groq, OpenRouter, Gemini's compatibility layer, a local Ollama or LM
+Studio).
+
+The dashboard's AI card sets the provider, endpoint, model and key in one place, so
+switching provider cannot leave a new host paired with an old model. Its
+**installed** dropdown asks the endpoint which models it actually serves (`/models`,
+or `/api/tags` on a bare Ollama) and shows sizes where known, instead of making you
+type a name from memory. A local endpoint (Ollama, llama.cpp, LM Studio) needs no key
+at all. `python main.py doctor` live-checks the endpoint and warns when the
+configured local model is not installed, listing what is.
+
+### What ranking and caching did — the Highlight picking card
+
+Every highlight run appends one line to `data/out/impact.jsonl` (last 40 kept): the
+transcript model, cache hit or miss, line count, how many moments the model scored,
+how many changed place (and whether the new best came from a heuristic), plus the
+clip count. The dashboard's **Highlight picking** card shows the last six runs,
+newest first, and how many transcripts are cached — which is how you tell “the
+model agreed with the heuristics” from “the model was off or had no key” without
+re-reading the run log.
+
 ## Hook voiceover + retention text (default ON)
 
 Every finished clip gets attention devices typical of high-retention clipping pages:
@@ -526,8 +597,10 @@ is saved to `config.json` → `schedule.every_h` so it survives restarts (`0` = 
 A zero-dependency dark-glassmorphism dashboard (stdlib `http.server`, no npm):
 live queue stats, a **Previews gallery** (click any thumbnail to stream the
 finished vertical with seek support), per-clip posting chips, a **posted today
-X/cap** progress counter, config snapshot, and one-click **Run once now** /
-**Run doctor** buttons that stream their output to a rotating viewable log.
+X/cap** progress counter, config snapshot, a **Highlight picking** card (what the
+transcript cache and the optional model ranking did on recent runs), and one-click
+**Run once now** / **Run doctor** buttons that stream their output to a rotating
+viewable log.
 Run logs auto-rotate past ~400KB. Nothing posts from the UI without tokens —
 it runs exactly what the CLI runs.
 

@@ -140,6 +140,56 @@ class TranscriptCacheTests(unittest.TestCase):
         H._transcript_write(self.dir, "tiny-pass", self.sents[:1])
         self.assertIsNone(H._transcript_read(self.dir, "tiny-pass"))
 
+    def test_a_genre_can_spend_a_bigger_model(self):
+        wh = {"model": "base", "by_genre": {"sitcom": "small"}}
+        self.assertEqual(H._whisper_size(wh, "sitcom"), "small")
+        self.assertEqual(H._whisper_size(wh, "news"), "base")
+        # the old single-genre knob still works, and per-genre wins over it
+        self.assertEqual(H._whisper_size({"model": "base", "sitcom_model": "small"},
+                                         "sitcom"), "small")
+        self.assertEqual(H._whisper_size({"model": "base", "sitcom_model": "small",
+                                          "by_genre": {"sitcom": "medium"}},
+                                         "sitcom"), "medium")
+        self.assertEqual(H._whisper_size({}, "auto"), "tiny")
+
+
+class ImpactLogTests(unittest.TestCase):
+    """The dashboard needs to say what ranking and caching did, per source."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.path = self.dir / "impact.jsonl"
+
+    def test_a_record_reads_back_newest_first(self):
+        from clipforge.webui import _recent_impact
+        for i in range(3):
+            H._record_impact(self.path, {"at": f"2026-11-17T10:0{i}:00",
+                                         "source": f"s{i}.mp4", "genre": "auto",
+                                         "asr": {"model": "base", "cached": i > 0,
+                                                 "lines": 96},
+                                         "ai": {"model": "m", "scored": 11,
+                                                "moved": i, "new_best": 1},
+                                         "clips": 2})
+        im = _recent_impact(self.dir)
+        self.assertEqual([r["source"] for r in im["runs"]],
+                         ["s2.mp4", "s1.mp4", "s0.mp4"])
+        self.assertTrue(im["runs"][0]["asr"]["cached"])
+        self.assertFalse(im["runs"][2]["asr"]["cached"])
+
+    def test_the_log_does_not_grow_without_limit(self):
+        for i in range(H.IMPACT_KEEP + 10):
+            H._record_impact(self.path, {"at": "now", "source": f"s{i}.mp4"})
+        lines = self.path.read_text().splitlines()
+        self.assertEqual(len(lines), H.IMPACT_KEEP)
+        self.assertIn("s%d.mp4" % (H.IMPACT_KEEP + 9), lines[-1])
+
+    def test_an_unwritable_path_does_not_break_a_render(self):
+        blocker = self.dir / "file"
+        blocker.write_text("x")
+        H._record_impact(blocker / "impact.jsonl", {"at": "now"})   # no raise
+        self.assertEqual(len(self.path.read_text() if self.path.exists() else ""), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
