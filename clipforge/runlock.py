@@ -14,6 +14,7 @@ import atexit
 import json
 import os
 import signal
+import threading
 import time
 from pathlib import Path
 
@@ -193,6 +194,53 @@ def _signal(pid: int, sig: int) -> None:
         os.kill(pid, sig)
     except OSError:
         pass
+
+
+def log_stop(cfg: dict, name: str, reason: str) -> None:
+    """Append the stop reason to the job's log, whichever guard stopped it."""
+    try:
+        log = Path(cfg["_paths"]["out"]).parent / f"{name}.log"
+        with open(log, "a") as fh:
+            fh.write(f"\n[stopped at {time.strftime('%F %T')} — {reason}]\n")
+    except (OSError, KeyError, TypeError):
+        pass
+
+
+def watch_self(cfg: dict, name: str, tick: float = 60.0):
+    """Stop this process when it outlives system.max_run_hours.
+
+    The dashboard watchdog enforces the limit for everything it can see, but a
+    run on a CI box or an SSH session has no dashboard behind it. This guard
+    lives inside the run, so the same limit holds with or without one.
+    Returns the daemon thread, or None when the limit is disabled.
+    """
+    from .config import max_run_hours
+    limit_h = max_run_hours(cfg)
+    if limit_h <= 0:
+        return None
+    limit_s = limit_h * 3600
+    started = time.time()
+    _install_sigterm()
+
+    def loop():
+        while True:
+            time.sleep(max(0.05, tick))
+            if time.time() - started < limit_s:
+                continue
+            reason = f"stopped automatically after {limit_h:g}h (system.max_run_hours)"
+            print(f"[guard] {name}: {reason}", flush=True)
+            log_stop(cfg, name, reason)
+            try:
+                from . import alerts
+                alerts.auto_stop(cfg, [name], limit_h)
+            except Exception as e:
+                print(f"[guard] alert skipped: {type(e).__name__}: {e}", flush=True)
+            stop(cfg, os.getpid(), grace=5)
+            return
+
+    t = threading.Thread(target=loop, name=f"run-guard:{name}", daemon=True)
+    t.start()
+    return t
 
 
 def stop(cfg: dict, pid: int, grace: float = 8.0) -> bool:

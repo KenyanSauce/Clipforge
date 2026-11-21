@@ -677,8 +677,10 @@ The same timer covers runs started from a terminal: `once`, `post`, `results`,
 `doctor`, `pull`, `reclip`, `recut`, `transcribe` and `bench` register themselves
 in `data/running.json` while they work. The dashboard lists them with a **· CLI**
 mark and can stop them the same way, sending SIGTERM to the job and its children
-(never to the terminal's shared process group). This needs the dashboard to be
-running; with no dashboard there is no watchdog to enforce the limit.
+(never to the terminal's shared process group). Each long command also starts a
+small guard thread for itself, so `system.max_run_hours` holds on a CI box or an
+SSH session with no dashboard at all; the dashboard watchdog adds the stop
+reason to the card and can end a run before the limit.
 Run logs auto-rotate past ~400KB. Nothing posts from the UI without tokens —
 it runs exactly what the CLI runs.
 

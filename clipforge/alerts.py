@@ -37,6 +37,29 @@ def _payload(url: str, title: str, message: str) -> tuple[str, dict]:
     return url, {"text": f"**{title}**\n{message}"[:1900]}
 
 
+def auto_stop(cfg: dict, names: list[str], limit_h: float) -> bool:
+    """Tell the user a run was killed for outliving system.max_run_hours.
+
+    Called by the dashboard watchdog and by a run's own guard, so the message
+    is identical whichever one noticed. The key includes the job names, which
+    keeps the ordinary rate limit from hiding a second, different stuck run.
+    """
+    names = [n for n in names if n]
+    if not names or not ((cfg.get("alerts") or {}).get("webhook_url") or "").strip():
+        return False
+    try:
+        from .state import State
+        who = ", ".join(names)
+        return notify(
+            cfg, State(cfg["_paths"]["state"]), f"auto-stop:{who}",
+            "ClipForge: stopped a stuck run",
+            f"{who} ran longer than {limit_h:g}h (system.max_run_hours) and was stopped. "
+            f"Check its log; raise the limit if this run was legitimate.")
+    except Exception as e:   # alerting must never break the guard
+        print(f"[alerts] auto-stop message skipped: {type(e).__name__}: {e}", flush=True)
+        return False
+
+
 def notify(cfg: dict, st, key: str, title: str, message: str,
            min_interval: float = MIN_INTERVAL_S) -> bool:
     """POST one alert unless it was already sent recently. True = sent."""

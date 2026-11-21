@@ -1081,6 +1081,7 @@ def main() -> int:
     from clipforge import runlock
     if args.cmd in runlock.WATCHED:
         runlock.register(cfg, args.cmd)
+        runlock.watch_self(cfg, args.cmd)   # the limit holds without a dashboard
     if args.cmd == "once":
         return cmd_once(cfg, args.limit, not args.no_post, args.max_posts, args.force)
     if args.cmd == "alert-test":

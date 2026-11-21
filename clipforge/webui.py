@@ -322,14 +322,8 @@ def _stopped_state(max_age: float = STOP_KEEP_S, cfg: dict | None = None) -> dic
 
 
 def _log_stop(cfg: dict | None, name: str, reason: str) -> None:
-    if cfg is None:
-        return
-    try:
-        log = Path(cfg["_paths"]["out"]).parent / f"{name}.log"
-        with open(log, "a") as fh:
-            fh.write(f"\n[stopped at {time.strftime('%F %T')} — {reason}]\n")
-    except (OSError, KeyError, TypeError):
-        pass
+    if cfg is not None:
+        runlock.log_stop(cfg, name, reason)
 
 
 def _stop_job(name: str, cfg: dict | None = None, pid: int | None = None,
@@ -390,21 +384,10 @@ def _stop_job(name: str, cfg: dict | None = None, pid: int | None = None,
 
 
 def _alert_auto_stop(cfg: dict, names: list[str], limit_h: float) -> None:
-    """One phone alert after the watchdog kills something, rate limited by
-    alerts.py per job kind. No webhook configured = nothing to do."""
-    if not names or not ((cfg.get("alerts") or {}).get("webhook_url") or "").strip():
-        return
-    try:
-        from . import alerts
-        from .state import State
-        who = ", ".join(names)
-        alerts.notify(
-            cfg, State(cfg["_paths"]["state"]), f"auto-stop:{who}",
-            "ClipForge: stopped a stuck run",
-            f"{who} ran longer than {limit_h:g}h (system.max_run_hours) and was stopped. "
-            f"Its log in the dashboard says why; raise the limit if this run was legitimate.")
-    except Exception as e:   # alerting must never break the guard
-        print(f"[watchdog] auto-stop alert skipped: {type(e).__name__}: {e}", flush=True)
+    """One phone alert after the watchdog kills something, shared with the
+    run's own guard so the message never diverges."""
+    from . import alerts
+    alerts.auto_stop(cfg, names, limit_h)
 
 
 def _enforce_run_limit(cfg: dict) -> list[str]:
