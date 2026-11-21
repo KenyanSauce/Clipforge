@@ -178,6 +178,45 @@ class DashboardSurfaceTests(unittest.TestCase):
                 p.kill()
                 p.wait(timeout=5)
 
+    def test_a_stop_reason_survives_a_dashboard_restart(self):
+        tmp = Path(tempfile.mkdtemp())
+        cfg = self._cli_cfg(tmp)
+        with mock.patch.dict(webui._STOPPED, {}, clear=True):
+            webui._note_stop("once", "ran past the limit", cfg)
+            webui._STOPPED.clear()          # a fresh dashboard process
+            got = webui._stopped_state(cfg=cfg)
+        self.assertEqual(got["once"]["reason"], "ran past the limit")
+        self.assertTrue((tmp / "stopped.json").exists())
+
+    def test_an_auto_stop_alerts_once_when_a_webhook_is_set(self):
+        tmp = Path(tempfile.mkdtemp())
+        cfg = {"system": {"max_run_hours": 6},
+               "alerts": {"webhook_url": "https://ntfy.sh/test"},
+               "_paths": {"data": str(tmp), "out": str(tmp / "out"),
+                          "state": str(tmp / "state.json")}}
+        fake = mock.Mock()
+        fake.poll.return_value = None
+        with mock.patch.dict(webui.Handler.procs, {"once": fake}, clear=True), \
+             mock.patch.dict(webui._PROC_STARTED, {"once": time.time() - 7 * 3600}, clear=True), \
+             mock.patch.object(webui, "_stop_job", return_value={"stopped": True}), \
+             mock.patch("clipforge.alerts.notify") as notify, \
+             mock.patch("builtins.print"):
+            self.assertEqual(webui._enforce_run_limit(cfg), ["once"])
+        notify.assert_called_once()
+        self.assertIn("stuck run", notify.call_args.args[3])
+        self.assertTrue(notify.call_args.args[2].startswith("auto-stop:"))
+
+    def test_no_alert_is_sent_without_a_webhook(self):
+        fake = mock.Mock()
+        fake.poll.return_value = None
+        with mock.patch.dict(webui.Handler.procs, {"once": fake}, clear=True), \
+             mock.patch.dict(webui._PROC_STARTED, {"once": time.time() - 7 * 3600}, clear=True), \
+             mock.patch.object(webui, "_stop_job", return_value={"stopped": True}), \
+             mock.patch("clipforge.alerts.notify") as notify, \
+             mock.patch("builtins.print"):
+            webui._enforce_run_limit({"system": {"max_run_hours": 6}})
+        notify.assert_not_called()
+
     def test_a_second_model_test_is_refused_while_one_runs(self):
         with mock.patch.object(webui, "_AI_TESTING", mock.Mock()):
             webui._AI_TESTING.acquire.return_value = False   # already held

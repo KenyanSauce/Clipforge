@@ -667,8 +667,11 @@ it rather than left recording in the background. A job that has still not finish
 after `system.max_run_hours` (default **6 h**; `0` disables) is stopped
 automatically and the reason is written to its log — the kill switch cannot help
 when the thing that hung is the run itself. The jobs card keeps the reason
-visible for two hours (`⏹ once — stopped automatically after 6h …`), so a run
-that vanishes is never a mystery.
+visible for two hours (`⏹ once — stopped automatically after 6h …`), and it is
+saved to `data/stopped.json` so a dashboard restart does not erase it. When
+`alerts.webhook_url` is set, an auto-stop also sends one phone alert (rate
+limited per job kind), so a run that died at 3 a.m. does not wait for you to
+open the dashboard.
 
 The same timer covers runs started from a terminal: `once`, `post`, `results`,
 `doctor`, `pull`, `reclip`, `recut`, `transcribe` and `bench` register themselves
@@ -1065,7 +1068,8 @@ quietly stops moving. Four things keep it alive:
   is renewed from the refresh token automatically; YouTube OAuth refreshes itself.
 
 Check in with `python main.py plan` (what the next run would do),
-`python main.py status` (queue, runs, disk, auto-pilot — one screen, no network)
+`python main.py status` (queue, runs — including terminal runs still in
+progress — disk and auto-pilot on one screen, no network)
 and `journalctl --user -u clipforge -f` (what it actually did). All three are
 read-only. `status --json` prints the same numbers for a cron job or script:
 

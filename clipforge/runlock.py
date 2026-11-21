@@ -98,7 +98,8 @@ def running(cfg: dict) -> list[dict]:
         except (TypeError, ValueError):
             started = 0.0
         out.append({"pid": pid, "name": str(v.get("name") or "run"),
-                    "started": started})
+                    "started": started,
+                    "source": str(v.get("source") or "cli")})
     return sorted(out, key=lambda e: e["started"])
 
 
@@ -123,7 +124,11 @@ def register(cfg: dict, name: str) -> int:
         rec = _rec(k, v)
         if rec is not None and _alive(rec[0]):
             data[k] = v
-    data[str(pid)] = {"name": name, "started": time.time(), "cwd": os.getcwd()}
+    data[str(pid)] = {
+        "name": name, "started": time.time(), "cwd": os.getcwd(),
+        # set by webui for jobs it spawns; a terminal launch has no marker
+        "source": "dashboard" if os.environ.get("CLIPFORGE_DASHBOARD") == "1" else "cli",
+    }
     _write(cfg, data)
     atexit.register(unregister, cfg)
     _install_sigterm()

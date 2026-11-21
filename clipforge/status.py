@@ -8,6 +8,7 @@ form another program can parse.
 import time
 from pathlib import Path
 
+from . import runlock
 from .config import max_run_hours
 from .state import State
 
@@ -95,6 +96,9 @@ def summarize(cfg: dict, now: float | None = None) -> dict:
         "sources": len((cfg.get("sources") or {}).get("whitelist") or []),
         "last_run_h": _log_age("once"),
         "last_post_h": _log_age("post"),
+        "cli_runs": [{"name": r["name"], "pid": r["pid"],
+                      "seconds": max(0, int(now - r["started"]))}
+                     for r in runlock.running(cfg) if r.get("source") == "cli"],
         "raw_bytes": _bytes(raw),
         "out_bytes": _bytes(out),
         "part_count": len(parts),
@@ -108,6 +112,14 @@ def _gb(n: float) -> str:
     if n >= 1024 ** 3:
         return f"{n / 1024 ** 3:.1f} GB"
     return f"{n / 1024 ** 2:.0f} MB"
+
+
+def _dur(seconds: int) -> str:
+    if seconds >= 3600:
+        return f"{seconds // 3600}h {seconds % 3600 // 60}m"
+    if seconds >= 60:
+        return f"{seconds // 60}m {seconds % 60}s"
+    return f"{seconds}s"
 
 
 def _ago(hours: float | None) -> str:
@@ -140,6 +152,10 @@ def render(s: dict) -> str:
         lines.append("  winners      " + " · ".join(s["winners"]))
     lines.append(f"  sources      {s['sources']} whitelisted")
     lines.append(f"  runs         last run {_ago(s['last_run_h'])} · last post {_ago(s['last_post_h'])}")
+    if s.get("cli_runs"):
+        lines.append("  running      " + " · ".join(
+            f"{r['name']} ({_dur(r['seconds'])}, pid {r['pid']})" for r in s["cli_runs"]
+        ) + " — started outside the dashboard")
     disk = f"  disk         raw {_gb(s['raw_bytes'])} · out {_gb(s['out_bytes'])}"
     if s["part_count"]:
         disk += (f" · {s['part_count']} .part ({_gb(s['part_bytes'])})"

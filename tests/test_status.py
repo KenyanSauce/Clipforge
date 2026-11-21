@@ -69,6 +69,7 @@ class StatusTests(unittest.TestCase):
         self.assertIn("queue", text)
         self.assertIn("after 3h is stopped", text)
         self.assertIn("PAUSED", text)
+        self.assertNotIn("running      ", text)   # no run registered in this temp data dir
 
     def test_zero_disables_the_auto_stop_line(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -80,6 +81,35 @@ class StatusTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp))
             json.dumps(status.summarize(cfg))
+
+    def test_a_terminal_run_is_listed_with_its_age(self):
+        from unittest import mock
+        from clipforge import runlock
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(Path(tmp))
+            with mock.patch.dict("os.environ", {"CLIPFORGE_DASHBOARD": "0"}):
+                runlock.register(cfg, "once")
+            try:
+                s = status.summarize(cfg)
+                text = status.render(s)
+            finally:
+                runlock.unregister(cfg)
+        self.assertEqual(s["cli_runs"][0]["name"], "once")
+        self.assertEqual(s["cli_runs"][0]["pid"], runlock.os.getpid())
+        self.assertIn("once (", text)
+        self.assertIn("pid", text)
+
+    def test_dashboard_runs_are_not_called_cli_runs(self):
+        from unittest import mock
+        from clipforge import runlock
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(Path(tmp))
+            with mock.patch.dict("os.environ", {"CLIPFORGE_DASHBOARD": "1"}):
+                runlock.register(cfg, "once")
+            try:
+                self.assertEqual(status.summarize(cfg)["cli_runs"], [])
+            finally:
+                runlock.unregister(cfg)
 
 
 class RunLimitTests(unittest.TestCase):

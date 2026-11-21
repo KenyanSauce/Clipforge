@@ -209,6 +209,12 @@ def _track(name: str, proc) -> None:
     _PROC_STARTED[name] = time.time()
 
 
+def _job_env() -> dict:
+    """Mark children this dashboard spawns, so runlock can tell a dashboard
+    run from a run typed into a terminal."""
+    return {**os.environ, "CLIPFORGE_DASHBOARD": "1"}
+
+
 def _jobs_state(cfg: dict | None = None) -> dict:
     """Running jobs and how long they have been running.
 
@@ -246,16 +252,67 @@ def _external_jobs(cfg: dict | None) -> list[dict]:
     return [e for e in runlock.running(cfg) if e["pid"] not in owned]
 
 
-def _note_stop(name: str, reason: str) -> None:
-    _STOPPED[name] = {"at": time.time(), "reason": reason}
+STOP_KEEP_S = 2 * 3600   # how long a stop reason stays in the card
 
 
-def _stopped_state(max_age: float = 2 * 3600) -> dict:
+def _stop_file(cfg: dict | None) -> Path | None:
+    try:
+        return Path(cfg["_paths"]["data"]) / "stopped.json"
+    except (KeyError, TypeError):
+        return None
+
+
+def _read_stop_file(cfg: dict | None) -> dict:
+    p = _stop_file(cfg)
+    if p is None:
+        return {}
+    try:
+        data = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _note_stop(name: str, reason: str, cfg: dict | None = None) -> None:
+    """Remember a stop in memory *and* on disk, so a dashboard restart keeps it."""
+    now = time.time()
+    rec = {"at": now, "reason": reason}
+    _STOPPED[name] = rec
+    p = _stop_file(cfg)
+    if p is None:
+        return
+    data: dict[str, dict] = {}
+    for k, v in _read_stop_file(cfg).items():
+        if not isinstance(v, dict):
+            continue
+        try:
+            if now - float(v.get("at") or 0) < STOP_KEEP_S:
+                data[k] = v
+        except (TypeError, ValueError):
+            continue
+    data[name] = rec
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(data, sort_keys=True))
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def _stopped_state(max_age: float = STOP_KEEP_S, cfg: dict | None = None) -> dict:
     """Stops from the last couple of hours, so the jobs card can explain them."""
     now = time.time()
+    records = _read_stop_file(cfg)
+    records.update(_STOPPED)   # this process's newest reasons win
     out: dict[str, dict] = {}
-    for name, rec in list(_STOPPED.items()):
-        age = now - float(rec.get("at") or 0)
+    for name, rec in list(records.items()):
+        if not isinstance(rec, dict):
+            continue
+        try:
+            age = now - float(rec.get("at") or 0)
+        except (TypeError, ValueError):
+            continue
         if age > max_age:
             _STOPPED.pop(name, None)
             continue
@@ -327,9 +384,27 @@ def _stop_job(name: str, cfg: dict | None = None, pid: int | None = None,
         _PROC_STARTED.pop(name, None)
         return {"stopped": False, "error": f"{name} is not running"}
     _PROC_STARTED.pop(name, None)
-    _note_stop(name, reason)
+    _note_stop(name, reason, cfg)
     _log_stop(cfg, name, reason)
     return {"stopped": True, "pid": stopped_pid, "reason": reason}
+
+
+def _alert_auto_stop(cfg: dict, names: list[str], limit_h: float) -> None:
+    """One phone alert after the watchdog kills something, rate limited by
+    alerts.py per job kind. No webhook configured = nothing to do."""
+    if not names or not ((cfg.get("alerts") or {}).get("webhook_url") or "").strip():
+        return
+    try:
+        from . import alerts
+        from .state import State
+        who = ", ".join(names)
+        alerts.notify(
+            cfg, State(cfg["_paths"]["state"]), f"auto-stop:{who}",
+            "ClipForge: stopped a stuck run",
+            f"{who} ran longer than {limit_h:g}h (system.max_run_hours) and was stopped. "
+            f"Its log in the dashboard says why; raise the limit if this run was legitimate.")
+    except Exception as e:   # alerting must never break the guard
+        print(f"[watchdog] auto-stop alert skipped: {type(e).__name__}: {e}", flush=True)
 
 
 def _enforce_run_limit(cfg: dict) -> list[str]:
@@ -364,10 +439,11 @@ def _enforce_run_limit(cfg: dict) -> list[str]:
             continue
         if runlock.stop(cfg, ent["pid"]):
             stopped.append(ent["name"])
-            _note_stop(ent["name"], reason)
+            _note_stop(ent["name"], reason, cfg)
             _log_stop(cfg, ent["name"], reason)
             print(f"[watchdog] stopped CLI {ent['name']} (pid {ent['pid']}) after "
                   f"{limit_h:g}h — over system.max_run_hours", flush=True)
+    _alert_auto_stop(cfg, stopped, limit_h)
     return stopped
 
 
@@ -396,7 +472,7 @@ def _spawn(name: str, cfg: dict) -> dict:
     proc = subprocess.Popen(
         [sys.executable, str(PROJECT / "main.py"), name],
         stdout=logf, stderr=subprocess.STDOUT,
-        start_new_session=True, cwd=str(PROJECT),
+        start_new_session=True, cwd=str(PROJECT), env=_job_env(),
     )
     logf.close()  # child inherits its own descriptor; parent must not leak
     _track(name, proc)
@@ -2743,7 +2819,7 @@ def _state_payload(cfg: dict) -> dict:
         "system_on": system_on,
         "transcribing": _proc_running("transcribe"),
         "jobs": _jobs_state(cfg),
-        "jobs_stopped": _stopped_state(),
+        "jobs_stopped": _stopped_state(cfg=cfg),
         "queue": queue,
         "scheduler": sched,
         "config": cfgpub,
@@ -3000,7 +3076,7 @@ class Handler(BaseHTTPRequestHandler):
             p = subprocess.Popen(
                 [sys.executable, str(PROJECT / "main.py"), "reclip", key],
                 stdout=logf, stderr=subprocess.STDOUT,
-                start_new_session=True, cwd=str(PROJECT))
+                start_new_session=True, cwd=str(PROJECT), env=_job_env())
             _track("reclip", p)
             logf.close()
             return self._json({"started": True, "key": key, "log": "/logs/reclip.log"})
@@ -3018,7 +3094,7 @@ class Handler(BaseHTTPRequestHandler):
             logf.flush()
             p = subprocess.Popen([sys.executable, str(PROJECT / "main.py"), "pull", url],
                                  stdout=logf, stderr=subprocess.STDOUT,
-                                 start_new_session=True, cwd=str(PROJECT))
+                                 start_new_session=True, cwd=str(PROJECT), env=_job_env())
             _track("pull", p)
             logf.close()
             return self._json({"started": True, "log": "/logs/pull.log"})
@@ -3051,7 +3127,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.config_path is not None:   # this dashboard's config, not the default
                 cmd += ["--config", str(self.config_path)]
             p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
-                                 start_new_session=True, cwd=str(PROJECT))
+                                 start_new_session=True, cwd=str(PROJECT), env=_job_env())
             _track("transcribe", p)
             logf.close()
             return self._json({"started": True, "source": src.name,
@@ -3104,7 +3180,7 @@ class Handler(BaseHTTPRequestHandler):
             if not zoom:
                 cmd.append("--no-zoom")
             p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
-                                 start_new_session=True, cwd=str(PROJECT))
+                                 start_new_session=True, cwd=str(PROJECT), env=_job_env())
             _track("recut", p)
             logf.close()
             return self._json({"started": True, "key": key, "log": "/logs/recut.log"})
@@ -3197,7 +3273,7 @@ class Handler(BaseHTTPRequestHandler):
             if aid:
                 cmd += ["--account", aid]
             p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
-                                 start_new_session=True, cwd=str(PROJECT))
+                                 start_new_session=True, cwd=str(PROJECT), env=_job_env())
             _track("connect", p)
             logf.close()
             return self._json({"started": True, "log": "/logs/connect.log",
@@ -3225,7 +3301,7 @@ class Handler(BaseHTTPRequestHandler):
             cmd = _youtube_auth_cmd(aid, force)
             p = subprocess.Popen(
                 cmd, stdout=logf, stderr=subprocess.STDOUT,
-                start_new_session=True, cwd=str(PROJECT))
+                start_new_session=True, cwd=str(PROJECT), env=_job_env())
             _track("ytauth", p)
             logf.close()
             return self._json({"started": True, "log": "/logs/ytauth.log",
