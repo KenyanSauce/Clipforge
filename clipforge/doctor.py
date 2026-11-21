@@ -5,6 +5,8 @@ from shutil import which
 
 import requests
 
+from . import bench as _bench
+
 
 _ASR_RANK = {m: i for i, m in enumerate(("tiny", "base", "small", "medium", "large-v3"))}
 # genre -> smallest model that reliably hears it, and why it needs one at all
@@ -17,14 +19,14 @@ _LOUD_GENRES = {
 }
 
 
-def _asr_hints(wh: dict, genres) -> list[str]:
+def _asr_hints(wh: dict, genres, measured: dict | None = None) -> list[str]:
     """Which whitelisted genres are transcribed by too small a model.
 
     A genre's transcript model only matters when a source actually uses that
     genre, so suggestions are driven by the source list, not by the picker's
-    full genre menu. Measurements on 4 CPU cores: base runs at roughly 2x
-    realtime, and small did not finish 4 minutes in 10 — so suggest only what
-    the mix genuinely needs, and say why.
+    full genre menu. When this machine has been benchmarked, the advice is in
+    its own numbers ("small measured 0.4x realtime here") instead of a spec
+    sheet; without a measurement the genre minimum is the only claim made.
     """
     wh = wh or {}
     by = wh.get("by_genre") if isinstance(wh.get("by_genre"), dict) else {}
@@ -33,15 +35,34 @@ def _asr_hints(wh: dict, genres) -> list[str]:
         picks["sitcom"] = str(wh["sitcom_model"])
     default = str(wh.get("model") or "tiny")
     have = {str(g or "auto") for g in genres}
+    runs = (measured or {}).get("models") or {}
+
+    def speed(model: str) -> float:
+        return float((runs.get(model) or {}).get("x_realtime") or 0)
+
     hints = []
+    fastest = _bench.pick(measured) if runs else None
+    if runs and fastest and default in runs and speed(default) and speed(default) < 1.0:
+        if fastest != default:
+            hints.append(f"{default} measured {speed(default):g}x realtime on this "
+                         f"machine; {fastest} is the largest model that keeps up "
+                         f"({speed(fastest):g}x)")
+        else:
+            hints.append(f"no measured model keeps up with realtime here — "
+                         f"transcribing costs about {1 / max(speed(default), 0.01):.1f}x "
+                         f"the source length before any editing")
     for genre in sorted(have):
         need = _LOUD_GENRES.get(genre)
         if not need:
             continue
         current = picks.get(genre, default)
-        if _ASR_RANK.get(current, 99) < _ASR_RANK.get(need[0], 99):
-            hints.append(f"{genre} sources transcribe with {current}; {need[0]} is the "
-                         f"smallest model that hears them ({need[1]})")
+        if _ASR_RANK.get(current, 99) >= _ASR_RANK.get(need[0], 99):
+            continue
+        measured_note = ""
+        if speed(need[0]):
+            measured_note = f" (measured {speed(need[0]):g}x realtime here)"
+        hints.append(f"{genre} sources transcribe with {current}; {need[0]} is the "
+                     f"smallest model that hears them ({need[1]}){measured_note}")
     unused = [f"{g}→{m}" for g, m in sorted(picks.items()) if g not in have]
     if unused:
         hints.append(f"no source uses {', '.join(unused)} — that pick changes nothing")
@@ -72,7 +93,12 @@ def _routing_gaps(row: dict, entries: list[dict]) -> list[str]:
     return gaps
 
 
-def run_doctor() -> int:
+def _thinks(model: str, rows: list[dict]) -> bool:
+    """Is this model a reasoning model? (Ollama reports it as a capability.)"""
+    return any(m.get("id") == model and m.get("thinking") for m in rows)
+
+
+def run_doctor(measure: bool = False, config_path: str | None = None) -> int:
     print("=== ClipForge doctor ===")
 
     print("\n[system]")
@@ -158,8 +184,30 @@ def run_doctor() -> int:
     print("\n[config]")
     try:
         from .config import load_config
-        cfg = load_config()
+        cfg = load_config(config_path)
+        measured = _bench.load(cfg)
+        if measure:
+            rec = _bench.measure(cfg)
+            if rec.get("error"):
+                print(f"  bench:         could not measure — {rec['error']}")
+            else:
+                measured = rec
         warn = 0
+        system_on = bool((cfg.get("system") or {}).get("enabled", True))
+        every_h = float((cfg.get("schedule") or {}).get("every_h") or 0)
+        paused = bool((cfg.get("schedule") or {}).get("paused", False))
+        print(f"  master switch: {'ON' if system_on else 'OFF — nothing runs or posts until the dashboard switch (top right) is on'}")
+        if not system_on and every_h > 0:
+            print(f"  auto-pilot:    ARMED every {every_h:g} h but the master switch is OFF — it will never fire")
+            warn += 1
+        elif every_h:
+            print(f"  auto-pilot:    every {every_h:g} h"
+                  + (" — PAUSED in the Scheduler card (survives restarts)" if paused else ""))
+        else:
+            print("  auto-pilot:    off (manual runs only)")
+        from .config import max_run_hours
+        limit_h = max_run_hours(cfg)
+        print(f"  auto-stop:     {'any job still running after ' + format(limit_h, 'g') + ' h is stopped' if limit_h else 'off (system.max_run_hours = 0)'}")
         post = cfg.get("post", {})
         max_day = post.get("max_per_day", 8)
         if not (isinstance(max_day, (int, float)) and max_day >= 0):
@@ -211,8 +259,15 @@ def run_doctor() -> int:
         if str(cache_dir) != "asr_cache" and cache_dir.is_dir():
             cached = len(list(cache_dir.glob("*.json")))
         tail = f" · {cached} cached" if cached else ""
-        print(f"  transcripts:   {size}{extra} ({wh.get('compute_type') or 'int8'}, CPU"
-              f"{' — ~2x realtime on 4 cores' if size == 'base' else ''}){tail}")
+        run = ((measured or {}).get("models") or {}).get(size) or {}
+        if run.get("x_realtime"):
+            speed = f" · measured {run['x_realtime']:g}x realtime on this machine"
+        else:
+            speed = " — ~2x realtime on 4 cores" if size == "base" else ""
+        print(f"  transcripts:   {size}{extra} ({wh.get('compute_type') or 'int8'}, CPU{speed}){tail}")
+        if not run.get("x_realtime"):
+            print("  asr speed:     not measured here — `main.py bench` times a short "
+                  "sample (or `doctor --measure`) so the advice below is yours, not a spec sheet")
         mot = edit.get("motion") or {}
         if mot.get("enabled", True):
             print(f"  motion picks:  OK (sampling {mot.get('fps', 4):g} fps, "
@@ -236,15 +291,22 @@ def run_doctor() -> int:
                 how = "local, no key needed" if local else "key set"
                 print(f"  ai ranking:    OK ({model} at {host}, {how})")
                 if local:
-                    got = scoring.list_models(ai, timeout=2)
-                    names = [m["id"] for m in got.get("models") or []]
+                    got = scoring.list_models(ai, timeout=2, detail=True)
+                    rows = got.get("models") or []
+                    names = [m["id"] for m in rows]
+                    shown = [f"{n} (thinks)" if _thinks(n, rows) else n for n in names]
                     if names and model not in names and model + ":latest" not in names:
-                        print(f"  installed:     {', '.join(names)}")
+                        print(f"  installed:     {', '.join(shown)}")
                         print(f"                 '{model}' is not one of them — "
                               f"ranking will fall back to the heuristics")
                         warn += 1
                     elif not names:
                         print(f"  installed:     none found ({got.get('error') or 'endpoint silent'})")
+                        warn += 1
+                    elif _thinks(model, rows) or _thinks(model + ":latest", rows):
+                        print(f"  ai model:      {model} is a thinking model — it may return "
+                              f"reasoning instead of scores; prefer one without (thinks) "
+                              f"for ranking")
                         warn += 1
         music = (edit.get("music") or {}).get("path", "")
         if music and not Path(str(music)).expanduser().exists():
@@ -267,7 +329,7 @@ def run_doctor() -> int:
             print("  source mix:    " + ", ".join(f"{n} {t}" for t, n in sorted(mix.items()))
                   + (f" · libraries: {', '.join(libs)}" if libs else "")
                   + (f" · {picks} random" if picks else ""))
-            for hint in _asr_hints(wh, [e["genre"] for e in entries]):
+            for hint in _asr_hints(wh, [e["genre"] for e in entries], measured):
                 print(f"  asr hint:      {hint}")
             routed = []
             for plat in ("tiktok", "youtube", "instagram", "facebook"):

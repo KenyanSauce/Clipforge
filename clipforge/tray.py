@@ -18,7 +18,7 @@ PROJECT_PORT = 8888
 
 
 def run_tray(cfg: dict, host: str = "127.0.0.1", port: int = 8787,
-             every_h: float = 0.0, config_path: str | None = None) -> None:
+             every_h: float | None = None, config_path: str | None = None) -> None:
     try:
         import pystray
         from PIL import Image, ImageDraw
@@ -41,10 +41,9 @@ def run_tray(cfg: dict, host: str = "127.0.0.1", port: int = 8787,
     webui.Handler.config_path = Path(config_path or os.environ.get("CLIPFORGE_CONFIG", "config.json"))
     srv = ThreadingHTTPServer((host, port), webui.Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    # auto-pilot lives in config["schedule"]["every_h"]; the dashboard can
-    # turn it on/off live, and --every overrides it for this session.
-    persisted = float((cfg.get("schedule") or {}).get("every_h") or 0)
-    webui._SCHED["every_h"] = float(every_h or persisted)
+    # auto-pilot lives in config["schedule"]; the dashboard can turn it on/off
+    # live, and --every overrides it for this session.
+    webui._init_schedule(cfg, every_h)
     threading.Thread(target=webui._scheduler_loop, args=(cfg,), daemon=True).start()
 
     url = f"http://{host}:{port}"

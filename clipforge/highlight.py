@@ -1094,6 +1094,45 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
     return results
 
 
+def retranscribe(src: str, model: str | None = None, *,
+                 whisper_cfg: dict | None = None, genre: str = "auto",
+                 karaoke_cfg: dict | None = None,
+                 out_dir: str = "output",
+                 cache_dir: str | None = None) -> dict:
+    """Force a fresh transcript for one source, optionally with another model.
+
+    The normal path transcribes a source/model pair once and then reuses the
+    cache. This is the deliberate opposite: it always transcribes, so a source
+    that came out garbled (a laugh track on `base`, say) can be re-heard with a
+    model chosen after the fact. It writes the same cache entry
+    make_highlights reads, so the next run gets the better transcript for free.
+
+    `model` wins over the configured per-genre pick; a wrong/uninstalled size
+    raises, and the caller reports it rather than falling back silently (the
+    point of pressing the button is to know which model actually ran).
+    """
+    from faster_whisper import WhisperModel
+
+    wh = dict(whisper_cfg or {})
+    size = str(model or _whisper_size(wh, genre))
+    compute = str(wh.get("compute_type") or "int8")
+    opts = {"vad_filter": True,
+            "word_timestamps": bool(karaoke_cfg and karaoke_cfg.get("enabled"))}
+    if wh.get("language"):
+        opts["language"] = str(wh["language"])
+    cache_dir = Path(cache_dir) if cache_dir else Path(out_dir).parent / "asr_cache"
+    key = _transcript_key(src, size, compute, opts)
+    replaced = _transcript_read(cache_dir, key) is not None
+    started = time.time()
+    obj = WhisperModel(size, device="cpu", compute_type=compute)
+    segments, _info = obj.transcribe(src, **opts)
+    sents = split_sentences(list(segments))
+    _transcript_write(cache_dir, key, sents)
+    return {"source": Path(src).name, "model": size, "lines": len(sents),
+            "seconds": round(time.time() - started, 1),
+            "replaced": replaced, "cache_key": key}
+
+
 def print_summary(rows: list[dict]) -> None:
     print(f"\n{len(rows)} clips written:")
     for r in rows:

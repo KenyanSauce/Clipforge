@@ -410,9 +410,10 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
         print(f"[{ts()}] retention sweep: removed {removed} file(s) past the preview window")
     # 4) month-scale housekeeping: dead source downloads + bulky dead fields
     hk = housekeeping.run(cfg, st, targets)
-    if hk["raw_removed"] or hk["compacted"]:
+    if hk["raw_removed"] or hk["compacted"] or hk["partial_removed"]:
         print(f"[{ts()}] housekeeping: {hk['raw_removed']} raw file(s) removed "
-              f"({hk['mb_freed']} MB), {hk['compacted']} state field(s) compacted")
+              f"({hk['mb_freed']} MB), {hk['partial_removed']} abandoned .part file(s) "
+              f"({hk['partial_mb']} MB), {hk['compacted']} state field(s) compacted")
     # 5) watchdog: a queue that stopped moving, a full disk, an expiring token
     watchdog.check(cfg, st, targets)
     return 0
@@ -991,7 +992,31 @@ def main() -> int:
     cs.add_argument("--config", default=None)
     pl = sub.add_parser("plan", help="preview the next run: routing, caps, poll timing — changes nothing")
     pl.add_argument("--config", default=None)
-    sub.add_parser("doctor", help="check system deps + validate all poster credentials")
+    dr = sub.add_parser("doctor", help="check system deps + validate all poster credentials")
+    dr.add_argument("--measure", action="store_true",
+                    help="benchmark transcription speed on this machine first, instead of trusting the spec sheet")
+    dr.add_argument("--config", default=None)
+    bp = sub.add_parser("bench", help="measure how fast this machine transcribes (saved for doctor's advice)")
+    bp.add_argument("--seconds", type=float, default=20.0,
+                    help="length of the sample cut from a downloaded source (default 20)")
+    bp.add_argument("--models", default="tiny,base,small",
+                    help="comma-separated sizes to time (default tiny,base,small)")
+    bp.add_argument("--config", default=None)
+    stp = sub.add_parser("status", help="queue, runs, disk and auto-pilot in one screen (no network, changes nothing)")
+    stp.add_argument("--json", action="store_true", help="machine-readable output for scripts and cron")
+    stp.add_argument("--config", default=None)
+    md = sub.add_parser("models", help="list the AI models this endpoint serves, and what they can do")
+    md.add_argument("--config", default=None)
+    ts = sub.add_parser("transcribe", help="re-transcribe one downloaded source with a chosen model")
+    ts.add_argument("source", help="downloaded file name (or a local path) to re-hear")
+    ts.add_argument("--model", default=None,
+                    choices=["tiny", "base", "small", "medium", "large-v3"],
+                    help="force this transcript model (default: the source genre's configured pick)")
+    ts.add_argument("--genre", default="auto",
+                    choices=["auto", "movie", "series", "ted", "sitcom", "action",
+                             "comedy", "sports", "news", "celebrity"],
+                    help="used only when --model is omitted")
+    ts.add_argument("--config", default=None)
     sub.add_parser("config-check")
     hi = sub.add_parser("highlight", help="one video -> best 30-60s clips (no LLM, no keys)")
     hi.add_argument("source", help="YouTube URL or local MP4 path")
@@ -1004,8 +1029,9 @@ def main() -> int:
     sv = sub.add_parser("serve", help="glassmorphism dashboard on localhost")
     sv.add_argument("--port", type=int, default=8787)
     sv.add_argument("--host", default="127.0.0.1")
-    sv.add_argument("--every", type=float, default=0.0,
-                    metavar="HOURS", help="also auto-run the pipeline every HOURS (0 = off; 6 = 6h)")
+    sv.add_argument("--every", type=float, default=None,
+                    metavar="HOURS",
+                    help="auto-run the pipeline every HOURS (0 = off for this session; omit to use config)")
     sv.add_argument("--config", default=None)
     sv.add_argument("--detach", action="store_true",
                     help="keep running after you close the terminal")
@@ -1050,6 +1076,11 @@ def main() -> int:
             pass
 
     cfg = load_config(args.config) if hasattr(args, "config") and args.config else load_config()
+    # Long commands announce themselves so the dashboard's auto-stop can see a
+    # run started from this terminal too — and stop it, not just its Popen map.
+    from clipforge import runlock
+    if args.cmd in runlock.WATCHED:
+        runlock.register(cfg, args.cmd)
     if args.cmd == "once":
         return cmd_once(cfg, args.limit, not args.no_post, args.max_posts, args.force)
     if args.cmd == "alert-test":
@@ -1084,7 +1115,75 @@ def main() -> int:
         return run_plan(cfg)
     if args.cmd == "doctor":
         from clipforge.doctor import run_doctor
-        return run_doctor()
+        return run_doctor(measure=getattr(args, "measure", False), config_path=args.config)
+    if args.cmd == "bench":
+        from clipforge import bench
+        models = tuple(m.strip() for m in (args.models or "").split(",") if m.strip())
+        rec = bench.measure(cfg, models=models or bench.DEFAULT_MODELS,
+                            seconds=args.seconds)
+        if rec.get("error"):
+            print(f"[bench] {rec['error']}")
+            return 1
+        print(f"[bench] saved {bench.bench_path(cfg)}")
+        return 0
+    if args.cmd == "status":
+        import json as _json
+        from clipforge import status
+        summary = status.summarize(cfg)
+        print(_json.dumps(summary, indent=2) if args.json else status.render(summary))
+        return 0
+    if args.cmd == "models":
+        from clipforge import scoring
+        ai = cfg.get("ai") or {}
+        host = str(ai.get("base_url") or scoring.DEFAULT_BASE)
+        cur = str(ai.get("model") or scoring.DEFAULT_MODEL)
+        res = scoring.list_models(ai, detail=True)
+        rows = res.get("models") or []
+        print(f"[models] {host} — configured: {cur}"
+              f"{' (local, no key)' if scoring.is_local(ai) else ''}")
+        if not rows:
+            print(f"[models] none found — {res.get('error') or 'no answer'}")
+            return 1
+        for m in rows:
+            bits = []
+            if m.get("size"):
+                bits.append(f"{m['size'] / 1e9:.1f} GB")
+            if m.get("ctx"):
+                bits.append(f"{m['ctx'] // 1024}k context")
+            if m.get("thinking"):
+                bits.append("thinking — poor for ranking")
+            mark = "*" if m["id"] in (cur, cur + ":latest") else " "
+            print(f"  {mark} {m['id']}" + (f"  ({'; '.join(bits)})" if bits else ""))
+        if res.get("note"):
+            print(f"[models] note: {res['note']}")
+        print("[models] * = configured. Pick one in the dashboard (AI card) "
+              "or set ai.model in config.json")
+        return 0
+    if args.cmd == "transcribe":
+        from clipforge import bench
+        from clipforge.highlight import retranscribe
+        src = Path(args.source)
+        if not src.exists():
+            found = bench.find_source(cfg, args.source)
+            if found is None:
+                print(f"[transcribe] no downloaded source named {Path(args.source).name!r} "
+                      f"in {cfg['_paths']['raw']} or {cfg['_paths']['out']}")
+                return 1
+            src = found
+        try:
+            res = retranscribe(str(src), args.model,
+                               whisper_cfg=(cfg.get("edit") or {}).get("whisper"),
+                               genre=args.genre,
+                               karaoke_cfg=(cfg.get("edit") or {}).get("karaoke"),
+                               out_dir=str(cfg["_paths"]["out"]))
+        except Exception as e:
+            print(f"[transcribe] {Path(src).name}: {e}")
+            return 1
+        print(f"[transcribe] {res['source']}: {res['lines']} lines with {res['model']} "
+              f"in {res['seconds']:g}s"
+              f"{', replaced the previous cache entry' if res['replaced'] else ''}")
+        print(f"[transcribe] the next run of this source reuses it — no re-transcription")
+        return 0
     if args.cmd == "highlight":
         src = args.source
         if src.startswith("http") and not Path(src).exists():

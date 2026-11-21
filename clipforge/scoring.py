@@ -18,6 +18,10 @@ local Ollama behind its OpenAI shim…). The key is read through the same
 credential store as every other key, so the dashboard can set it.
 """
 import json
+import re
+import shutil
+import subprocess
+import time
 
 import requests
 
@@ -120,7 +124,71 @@ def _local_sizes(base: str, timeout: float = 6) -> dict:
         return {}
 
 
-def list_models(cfg: dict | None, timeout: float = 6) -> dict:
+def _cli_models(timeout: float = 6) -> list[dict]:
+    """Models installed on this machine, read from Ollama's own list.
+
+    Useful when the Ollama server is not running (the CLI reads the models on
+    disk), and it keeps the dashboard's picker useful without starting a
+    service first. Never raises: no CLI means no answer.
+    """
+    exe = shutil.which("ollama")
+    if not exe:
+        return []
+    try:
+        out = subprocess.run([exe, "list"], capture_output=True, text=True,
+                             timeout=timeout).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in out.splitlines()[1:]:          # first line is the header
+        parts = line.split()
+        if not parts:
+            continue
+        size = 0
+        m = re.search(r"([\d.]+)\s*(GB|MB|KB|B)\b", line)
+        if m:
+            size = int(float(m.group(1)) * {"B": 1, "KB": 1e3, "MB": 1e6, "GB": 1e9}[m.group(2)])
+        rows.append({"id": parts[0], "size": size})
+    return sorted(rows, key=lambda m: m["id"])
+
+
+def _show_info(base: str, model: str, timeout: float = 2) -> dict:
+    """What Ollama knows about one model: does it think, how much context.
+
+    `/api/show` exists on Ollama only, so a failed call just means "unknown" —
+    it must never break the listing itself.
+    """
+    root = base[:-3].rstrip("/") if base.endswith("/v1") else base
+    try:
+        body = _post(root + "/api/show", {"model": model}, {}, timeout=timeout)
+    except Exception:
+        return {}
+    if not isinstance(body, dict):
+        return {}
+    caps = [str(c) for c in (body.get("capabilities") or [])]
+    ctx = 0
+    for k, v in (body.get("model_info") or {}).items():
+        if str(k).endswith(".context_length"):
+            try:
+                ctx = int(v)
+            except (TypeError, ValueError):
+                ctx = 0
+            break
+    return {"thinking": "thinking" in caps, "ctx": ctx}
+
+
+def _describe(base: str, rows: list[dict], timeout: float = 2) -> None:
+    """Add thinking/context to local models in place, in parallel and bounded."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        infos = list(pool.map(lambda m: _show_info(base, m["id"],
+                                                 timeout=min(timeout, 2.0)), rows))
+    for row, info in zip(rows, infos):
+        row["thinking"] = bool(info.get("thinking"))
+        row["ctx"] = int(info.get("ctx") or 0)
+
+
+def list_models(cfg: dict | None, timeout: float = 6, detail: bool = False) -> dict:
     """The models this endpoint actually serves, so nobody has to guess names.
 
     OpenAI-compatible `/models` covers Groq, OpenAI, OpenRouter and Ollama's
@@ -140,6 +208,8 @@ def list_models(cfg: dict | None, timeout: float = 6) -> dict:
                 sizes = _local_sizes(base, timeout)
                 for m in rows:
                     m["size"] = sizes.get(m["id"]) or sizes.get(m["id"] + ":latest") or m["size"]
+            if detail and is_local(c):
+                _describe(base, rows, timeout)
             return {"models": sorted(rows, key=lambda m: m["id"]), "source": base + "/models"}
     except Exception:
         pass
@@ -149,16 +219,29 @@ def list_models(cfg: dict | None, timeout: float = 6) -> dict:
         return {"models": [],
                 "error": "this endpoint did not list its models — type the name instead"}
     root = base[:-3].rstrip("/") if base.endswith("/v1") else base
+    reason = "the endpoint did not answer"
     try:
         body = _get(root + "/api/tags", {}, timeout)
         rows = [{"id": str(m.get("name")), "size": int(m.get("size") or 0)}
                 for m in (body.get("models") or []) if isinstance(m, dict) and m.get("name")]
         if rows:
+            if detail:
+                _describe(root, rows, timeout)
             return {"models": sorted(rows, key=lambda m: m["id"]),
                     "source": root + "/api/tags"}
-        return {"models": [], "error": "the endpoint answered but no model is installed"}
+        reason = "the endpoint answered but no model is installed"
     except Exception as e:
-        return {"models": [], "error": (str(e) or "the endpoint did not answer")[:140]}
+        reason = (str(e) or reason)[:140]
+    # The server can be stopped while models sit on disk; the CLI still knows
+    # what is installed on *this* machine, which is what a local picker needs.
+    # A cloud endpoint must never borrow the local Ollama list.
+    if is_local(c):
+        rows = _cli_models()
+        if rows:
+            return {"models": rows, "source": "ollama list",
+                    "note": f"the Ollama server is not answering ({reason}); "
+                            "these models are installed on this machine"}
+    return {"models": [], "error": reason}
 
 
 def _parse(body: dict, n: int) -> list[float] | None:
@@ -205,10 +288,16 @@ def _parse(body: dict, n: int) -> list[float] | None:
 
 
 def rank(texts: list[str], cfg: dict | None, title: str = "",
-         genre: str = "auto") -> list[float] | None:
-    """Scores 0-10 aligned with `texts`, or None when scoring is unavailable."""
+         genre: str = "auto", why: dict | None = None) -> list[float] | None:
+    """Scores 0-10 aligned with `texts`, or None when scoring is unavailable.
+
+    `why` (optional) receives the failure reason, for callers that show it
+    instead of failing quietly the way the pipeline does.
+    """
     c = cfg or {}
     if not texts or not enabled(c):
+        if why is not None:
+            why["error"] = "AI ranking is switched off"
         return None
     items = [str(t or "").strip()[:MAX_CHARS] for t in texts[:MAX_ITEMS]]
     if not items:
@@ -238,16 +327,71 @@ def rank(texts: list[str], cfg: dict | None, title: str = "",
             detail = (e.response.text or "")[:200].strip()
         except Exception:
             pass
-        print(f"[ai] scoring skipped: HTTP {getattr(e.response, 'status_code', '?')} "
+        code = getattr(e.response, "status_code", "?")
+        if why is not None:
+            why["error"] = f"HTTP {code} from {base}" + (f": {detail}" if detail else "")
+        print(f"[ai] scoring skipped: HTTP {code} "
               f"from {base}" + (f" — {detail}" if detail else ""))
         return None
     except Exception as e:                      # network, auth, quota, timeout
+        if why is not None:
+            why["error"] = str(e) or type(e).__name__
         print(f"[ai] scoring skipped: {e}")
         return None
     scores = _parse(body, len(items))
     if scores is None:
-        print("[ai] scoring skipped: unreadable answer")
+        # A "thinking" model can spend the whole answer budget on hidden
+        # reasoning and return empty content; the run log should say that
+        # instead of blaming the JSON.
+        try:
+            msg = (body.get("choices") or [{}])[0].get("message") or {}
+        except (AttributeError, IndexError, TypeError):
+            msg = {}
+        reasoning = (str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+                     if isinstance(msg, dict) else "")
+        thinking = (not str(msg.get("content") or "").strip() and bool(reasoning)
+                    if isinstance(msg, dict) else False)
+        if why is not None:
+            why["error"] = ("the model answered with reasoning only (a thinking model) "
+                            "— pick a non-thinking model for ranking" if thinking
+                            else "the model answered, but not with usable scores")
+        print(f"[ai] scoring skipped: {'reasoning-only answer' if thinking else 'unreadable answer'}")
     return scores
+
+
+def probe(cfg: dict | None) -> dict:
+    """One tiny scoring call: does this endpoint/model answer, and how fast?
+
+    The pipeline's rank() swallows failures on purpose. When someone has just
+    picked a model from the dropdown, though, they want the opposite: prove it
+    answers before a run depends on it. Two throwaway lines, no state touched.
+    """
+    c = dict(cfg or {})
+    c["enabled"] = True        # a test is explicit: prove the model before enabling it
+    model = str(c.get("model") or DEFAULT_MODEL)
+    c["timeout"] = 120 if is_local(c) else 20
+    why: dict = {}
+    started = time.time()
+    scores = rank(["A dog works out how to open the fridge.",
+                   "A council votes on a new bus route."], c, why=why)
+    seconds = round(time.time() - started, 1)
+    if scores is None:
+        reason = why.get("error") or "no usable answer"
+        low = reason.lower()
+        if "timed out" in low or "timeout" in low:
+            hint = " — it may still be loading, or too slow for this machine; retry, or pick a smaller model"
+        elif "404" in reason or "not found" in low:
+            hint = " — is that model installed? the picker lists what is; pull it in Ollama first"
+        elif "401" in reason or "403" in reason or "unauthor" in low:
+            hint = " — the API key was rejected; check the key for this provider"
+        elif seconds < 1:
+            hint = " — the endpoint did not answer; is the server running / URL right?"
+        else:
+            hint = ""
+        return {"ok": False, "model": model, "seconds": seconds,
+                "error": f"{model}: {reason}{hint}"}
+    return {"ok": True, "model": model, "seconds": seconds,
+            "scores": scores}
 
 
 def bonus(scores, weight: float) -> list[float]:

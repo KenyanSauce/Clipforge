@@ -101,6 +101,86 @@ class OneFilmThreeFormatsTests(unittest.TestCase):
         self.assertEqual(got[0]["id"], "yt:vid1", "existing state keys must keep working")
 
 
+class LiveSourceTests(unittest.TestCase):
+    """A live stream has no end, so it must never become a source."""
+
+    def _fetch(self, info):
+        import sys
+        import types
+        from unittest import mock
+        from clipforge import fetch as F
+
+        class FakeYDL:
+            def __init__(self, opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def extract_info(self, url, download=False):
+                return info
+
+        fake = types.ModuleType("yt_dlp")
+        fake.YoutubeDL = FakeYDL
+        cfg = {"fetch": {"poll_every_h": 0, "min_source_duration_seconds": 60},
+               "sources": {"whitelist": [{"url": "https://x.test/v"}]}}
+        with mock.patch.dict(sys.modules, {"yt_dlp": fake}), \
+             mock.patch("builtins.print"):
+            return F.fetch_youtube_whitelist(cfg, 5)
+
+    def test_a_live_video_is_skipped(self):
+        self.assertEqual(self._fetch({"id": "live1", "title": "radio",
+                                      "duration": None, "live_status": "is_live"}), [])
+        self.assertEqual(self._fetch({"id": "soon1", "title": "premiere",
+                                      "duration": None, "live_status": "is_upcoming"}), [])
+        self.assertEqual(self._fetch({"id": "old1", "title": "ended",
+                                      "is_live": True}), [])
+
+    def test_a_mixed_playlist_keeps_only_the_finished_videos(self):
+        got = self._fetch({"id": "tab", "entries": [
+            {"id": "live1", "title": "radio", "duration": None, "live_status": "is_live"},
+            {"id": "vid1", "title": "talk", "duration": 600, "live_status": "not_live"},
+        ]})
+        self.assertEqual([c["id"] for c in got], ["yt:vid1"])
+
+    def test_the_downloader_refuses_a_live_stream_too(self):
+        from unittest import mock
+        from clipforge import fetch as F
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def extract_info(self, url, download=False):
+                reason = self.opts["match_filter"]({"id": "live1",
+                                                     "live_status": "is_live"})
+                if download and reason:
+                    raise RuntimeError(reason)
+                return {"id": "live1"}
+
+        import sys
+        import types
+        fake = types.ModuleType("yt_dlp")
+        fake.YoutubeDL = FakeYDL
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(sys.modules, {"yt_dlp": fake}), \
+             mock.patch("builtins.print"):
+            cfg = {"_paths": {"raw": tmp}, "fetch": {}}
+            got = F.download_youtube_downloadable(cfg, {"id": "yt:live1",
+                                                        "url": "https://x.test/live"})
+        self.assertIsNone(got)
+        self.assertIsNone(F._reject_live({"id": "vid1", "live_status": "not_live"}))
+
+
 class PickModeTests(unittest.TestCase):
     def test_latest_is_the_default(self):
         self.assertEqual(_normalize_source("https://x.test/c")["pick"], "latest")
@@ -419,6 +499,32 @@ class DoctorAsrHintTests(unittest.TestCase):
         from clipforge.doctor import _asr_hints
         hints = _asr_hints({"model": "base", "by_genre": {"news": "small"}}, ["movie"])
         self.assertTrue(any("news→small" in h for h in hints))
+
+    def test_a_thinking_model_is_recognised_from_the_listing(self):
+        from clipforge.doctor import _thinks
+        rows = [{"id": "lfm3:1.7b", "thinking": True},
+                {"id": "llama3.2:1b", "thinking": False}]
+        self.assertTrue(_thinks("lfm3:1.7b", rows))
+        self.assertFalse(_thinks("llama3.2:1b", rows))
+        self.assertFalse(_thinks("missing:1b", rows))
+
+    def test_advice_quotes_this_machines_measurement(self):
+        from clipforge.doctor import _asr_hints
+        measured = {"models": {"base": {"x_realtime": 2.4},
+                               "small": {"x_realtime": 0.7}}}
+        hints = _asr_hints({"model": "base"}, ["sitcom"], measured)
+        self.assertEqual(len(hints), 1)
+        self.assertIn("0.7x realtime here", hints[0])
+
+    def test_a_model_too_slow_for_realtime_is_traded_down(self):
+        from clipforge.doctor import _asr_hints
+        measured = {"models": {"tiny": {"x_realtime": 4.0},
+                               "base": {"x_realtime": 0.6},
+                               "small": {"x_realtime": 0.2}}}
+        hints = _asr_hints({"model": "base"}, [], measured)
+        self.assertEqual(len(hints), 1)
+        self.assertIn("tiny", hints[0])
+        self.assertIn("0.6x realtime", hints[0])
 
 
 class SourceSaveTests(unittest.TestCase):

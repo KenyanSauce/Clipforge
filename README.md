@@ -25,6 +25,7 @@ clipforge/
   locking.py         cross-process posting lock (no double posts)
   fetch.py           yt-dlp whitelist + Pexels/Pixabay stock
   highlight.py       one long video → its best 62–95 s moments (heuristics; optional LLM re-rank)
+  bench.py           measures this machine's real transcription speed (doctor reads it)
   edit.py            9:16 crop, punch-in zoom, watermark (ffmpeg)
   subtitles.py       optional burned-in captions (faster-whisper)
   posters/           tiktok.py youtube.py instagram.py facebook.py
@@ -295,10 +296,24 @@ Requires `pip install -r requirements-subtitles.txt` (faster-whisper tiny/int8, 
 
 The words are found by faster-whisper, and a word it hears wrong is a moment scored
 wrongly. The default is `base` (`edit.whisper.model`); `tiny`, `small`, `medium` and
-`large-v3` are the other sizes. Measured on 4 CPU cores: `base` runs at roughly **2x
-realtime**, so a 26-minute source costs about 13 minutes once, and `small` did not
-finish 4 minutes in 10 — treat it as an overnight/beefier-box choice, and
-`medium`/`large-v3` as GPU-only.
+`large-v3` are the other sizes.
+
+How fast a size runs is a property of **your** machine, not of the model name, so
+ClipForge measures it instead of quoting a spec sheet:
+
+```bash
+python main.py bench                 # times tiny/base/small on a 20 s sample you already downloaded
+python main.py bench --models base,small --seconds 30
+python main.py doctor --measure      # refresh the measurement, then check the whole config
+```
+
+The sample is cut from a source in `data/raw` (or a finished clip in `data/out`) and
+the result lands in `data/asr_bench.json`, so it is measured once and reused. Doctor
+prints the measured throughput next to the model and shapes its advice from those
+numbers — including when the configured model is slower than realtime on this box
+(transcribing then costs more than the source's own length). For reference, on the
+4-core machine this was built on, `base` measured about **2x realtime** and `small`
+about **0.5x**; `medium`/`large-v3` are GPU territory.
 
 A laugh track, a crowd or a score buries the dialogue, so those genres can spend a
 bigger model while clean speech keeps the cheap one:
@@ -317,9 +332,24 @@ Only a source in that genre pays for the bigger model; genres left out inherit
 sitcom. Transcripts are cached per source **and per model** in `data/out/asr_cache/`,
 so a model change re-transcribes once and every later run of that source is free.
 
+When a transcript has already been made with the wrong model, re-hear that one
+source without touching anything else:
+
+```bash
+python main.py transcribe data/raw/yt_abc.mp4 --model small
+python main.py transcribe yt_abc.mp4 --genre sitcom    # use the genre's configured pick
+```
+
+or use the **re-transcribe** control under the dashboard's Highlight picking card
+(source + model). Either way it writes the cache entry the next run reads, so the
+better transcript costs nothing extra from then on. While a pass is running the card
+disables the picker and links its log, so a long model is visibly working rather
+than looking ignored.
+
 `python main.py doctor` suggests models only for genres your whitelist actually
 contains: it flags a loud genre still on too small a model (and says what the mix
-does to the words), and points out a per-genre pick that no source uses.
+does to the words), points out a per-genre pick that no source uses, and — once you
+have run `bench` — quotes this machine's measured speed in that advice.
 
 ## AI re-ranking of the moments (optional)
 
@@ -345,22 +375,41 @@ works (OpenAI, Groq, OpenRouter, Gemini's compatibility layer, a local Ollama or
 Studio).
 
 The dashboard's AI card sets the provider, endpoint, model and key in one place, so
-switching provider cannot leave a new host paired with an old model. Its
-**installed** dropdown asks the endpoint which models it actually serves (`/models`,
-or `/api/tags` on a bare Ollama) and shows sizes where known, instead of making you
-type a name from memory. A local endpoint (Ollama, llama.cpp, LM Studio) needs no key
-at all. `python main.py doctor` live-checks the endpoint and warns when the
-configured local model is not installed, listing what is.
+switching provider cannot leave a new host paired with an old model. The **model**
+field is a dropdown of what actually exists — no model names to remember: it asks
+the endpoint which models it serves (`/models`, or `/api/tags` on a bare Ollama) and
+shows sizes and context where known. For a local Ollama it also asks `/api/show`
+what each model can do: reasoning (“thinking”) models are marked **thinks** and
+sorted last, because they spend their answer budget on hidden reasoning and often
+return no scores at all — fine for chat, wrong tool for ranking. If Ollama's server
+is stopped, it falls back to `ollama list`, which still reads the models installed
+on this machine; a ↻ button
+re-asks after you pull a new one. Only when neither answers does it offer a
+text field. The same list is available from the terminal:
+
+```bash
+python main.py models     # installed models, sizes, context, and which ones think
+``` A local endpoint (Ollama, llama.cpp, LM Studio) needs no key at all,
+and a configured model that is not in the list is shown as “(not listed)” rather
+than silently kept. A **test** button sends two throwaway lines to the selected
+model and reports how long it took (or the exact reason it failed — timeout, 404,
+rejected key), so a new pick is proven before a run depends on it.
+`python main.py doctor` live-checks the endpoint, warns when the configured local
+model is not installed (listing what is, and which of those think), warns when the
+configured model is itself a thinking model, and flags auto-pilot armed while the
+master switch is off.
 
 ### What ranking and caching did — the Highlight picking card
 
 Every highlight run appends one line to `data/out/impact.jsonl` (last 40 kept): the
 transcript model, cache hit or miss, line count, how many moments the model scored,
 how many changed place (and whether the new best came from a heuristic), plus the
-clip count. The dashboard's **Highlight picking** card shows the last six runs,
-newest first, and how many transcripts are cached — which is how you tell “the
-model agreed with the heuristics” from “the model was off or had no key” without
-re-reading the run log.
+clip count. The dashboard's **Highlight picking** card shows a **ranking trend** (one bar per
+run: how much of the candidate list the model reordered, solid when the transcript
+was new and faint when it came from the cache), the last six runs newest first, how
+many transcripts are cached, and the **re-transcribe** control for any downloaded
+source. That is how you tell “the model agreed with the heuristics” from “the model
+was off or had no key” without re-reading the run log.
 
 ## Hook voiceover + retention text (default ON)
 
@@ -592,7 +641,18 @@ python main.py serve --every 6  # ...and auto-run the pipeline every 6 h
 
 The **Scheduler** card turns auto-pilot on/off and changes the interval live; the value
 is saved to `config.json` → `schedule.every_h` so it survives restarts (`0` = off, and
-`--every` still wins for the current session).
+`--every` still wins for the current session — including `serve --every 0`, which
+turns a saved schedule off for that run). **Pause** is saved as
+`schedule.paused` too, so restarting the dashboard no longer quietly resumes an
+auto-pilot you stopped; turning the master switch back on does not override it
+either — only **Resume** clears it.
+
+The **master switch at the top right** stops the whole system: no scheduled pipeline
+runs and no publishing, with **Run once now** and **Post approved now** disabled while
+it is off. The state is saved as `config.json` → `system.enabled`, so a restart does
+not quietly un-pause it. Buttons that only inspect or fix things (**Run doctor**,
+**Collect results**) keep working, so the off switch never locks you out of the tool
+that gets you unstuck.
 
 A zero-dependency dark-glassmorphism dashboard (stdlib `http.server`, no npm):
 live queue stats, a **Previews gallery** (click any thumbnail to stream the
@@ -600,7 +660,22 @@ finished vertical with seek support), per-clip posting chips, a **posted today
 X/cap** progress counter, config snapshot, a **Highlight picking** card (what the
 transcript cache and the optional model ranking did on recent runs), and one-click
 **Run once now** / **Run doctor** buttons that stream their output to a rotating
-viewable log.
+viewable log. While a job runs, the Pipeline card shows it with its elapsed time
+and a **⏹ stop** button; past 90 minutes it is marked *looks stuck*. Stop signals
+the job's whole process group, so a hung ffmpeg/yt-dlp download is taken down with
+it rather than left recording in the background. A job that has still not finished
+after `system.max_run_hours` (default **6 h**; `0` disables) is stopped
+automatically and the reason is written to its log — the kill switch cannot help
+when the thing that hung is the run itself. The jobs card keeps the reason
+visible for two hours (`⏹ once — stopped automatically after 6h …`), so a run
+that vanishes is never a mystery.
+
+The same timer covers runs started from a terminal: `once`, `post`, `results`,
+`doctor`, `pull`, `reclip`, `recut`, `transcribe` and `bench` register themselves
+in `data/running.json` while they work. The dashboard lists them with a **· CLI**
+mark and can stop them the same way, sending SIGTERM to the job and its children
+(never to the terminal's shared process group). This needs the dashboard to be
+running; with no dashboard there is no watchdog to enforce the limit.
 Run logs auto-rotate past ~400KB. Nothing posts from the UI without tokens —
 it runs exactly what the CLI runs.
 
@@ -755,7 +830,9 @@ opens the identical text in place, without leaving the page.
 
 `python main.py doctor` also validates your `config.json` knobs — post cap,
 retention window, color-grade name, music path, whitelist and enabled
-posters — and flags anything that would silently stall a run.
+posters — and flags anything that would silently stall a run. Add `--measure` to
+benchmark transcription speed on this machine first (see
+[Choosing the transcript model](#choosing-the-transcript-model-editwhisper)).
 
 ```bash
 python main.py doctor
@@ -979,12 +1056,23 @@ quietly stops moving. Four things keep it alive:
 - **Housekeeping, every run:** source downloads that nothing queued needs are
   deleted (`storage.raw_keep_hours`, default 48 h), finished clips are compacted
   in state, and fully-posted files are removed after the preview window. A
-  year-long run does not grow without bound.
+  year-long run does not grow without bound. Abandoned download fragments
+  (`*.part`, `*.part-Frag*`) older than `storage.partial_keep_hours` (default
+  6 h) are deleted too — a dead stream can otherwise leave gigabytes invisible;
+  a fragment still being written has a fresh mtime and is left for yt-dlp to
+  resume.
 - **Token refresh before posting** (`clipforge/tokens.py`): TikTok's ~24 h token
   is renewed from the refresh token automatically; YouTube OAuth refreshes itself.
 
-Check in with `python main.py plan` (what the next run would do) and
-`journalctl --user -u clipforge -f` (what it actually did). Both are read-only.
+Check in with `python main.py plan` (what the next run would do),
+`python main.py status` (queue, runs, disk, auto-pilot — one screen, no network)
+and `journalctl --user -u clipforge -f` (what it actually did). All three are
+read-only. `status --json` prints the same numbers for a cron job or script:
+
+```bash
+python main.py status
+python main.py status --json
+```
 
 ## Known managed scope
 

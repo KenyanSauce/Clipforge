@@ -60,6 +60,19 @@ def _normalize_source(item) -> dict:
 CHANNEL_TABS = ("videos", "streams", "shorts")  # preferred order
 
 
+LIVE_STATUS = ("is_live", "is_upcoming", "post_live")
+
+
+def _is_live(info: dict) -> bool:
+    """A live stream never ends, so downloading one blocks every later run."""
+    return bool(info.get("is_live")) or str(info.get("live_status") or "") in LIVE_STATUS
+
+
+def _reject_live(info, *, incomplete=False):
+    """yt-dlp match filter: refuse a live source before bytes are pulled."""
+    return "live stream (it never ends) — not a clip source" if _is_live(info) else None
+
+
 def resolve_channel_tabs(ydl, info: dict) -> dict:
     """A channel URL lists its *tabs*, not its videos.
 
@@ -167,6 +180,10 @@ def fetch_youtube_whitelist(cfg: dict, limit: int, state=None) -> list[dict]:
         for e in entries:
             if not e:
                 continue
+            if _is_live(e):
+                print(f"[fetch] skipping live/upcoming video {e.get('id') or '?'} — "
+                      f"a stream has no end, so it would hold the run open forever")
+                continue
             dur = e.get("duration") or 0
             dur = dur if dur else None  # flat channel pages may omit duration
             # Only apply the floor here; videos longer than the ceiling go to
@@ -203,6 +220,9 @@ def download_youtube_downloadable(cfg: dict, item: dict) -> str | None:
         "merge_output_format": "mp4",  # ensure the container has audio
         "noplaylist": True,
         "overwrites": False,
+        # Belt and braces: discovery skips live entries, but a URL pasted into
+        # `pull` or a changed whitelist entry still reaches this function.
+        "match_filter": _reject_live,
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:

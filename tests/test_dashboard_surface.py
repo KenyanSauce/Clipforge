@@ -1,6 +1,9 @@
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,6 +26,228 @@ class DashboardSurfaceTests(unittest.TestCase):
         self.assertEqual(webui._config_file({"_config_path": loaded}, str(tmp / "x.json")),
                          tmp / "x.json")
         self.assertEqual(webui._config_file({}), webui.PROJECT / "config.json")
+
+    def test_running_jobs_report_their_age(self):
+        fake = mock.Mock()
+        fake.poll.return_value = None
+        with mock.patch.dict(webui.Handler.procs, {"once": fake}, clear=True), \
+             mock.patch.dict(webui._PROC_STARTED, {"once": time.time() - 130}, clear=True):
+            jobs = webui._jobs_state()
+        self.assertGreaterEqual(jobs["once"]["seconds"], 129)
+
+    def test_finished_jobs_are_not_reported(self):
+        fake = mock.Mock()
+        fake.poll.return_value = 0
+        with mock.patch.dict(webui.Handler.procs, {"post": fake}, clear=True), \
+             mock.patch.dict(webui._PROC_STARTED, {"post": time.time()}, clear=True):
+            self.assertEqual(webui._jobs_state(), {})
+
+    def test_an_unknown_name_cannot_stop_a_process(self):
+        self.assertFalse(webui._stop_job("rm -rf /")["stopped"])
+        self.assertFalse(webui._stop_job("transcribe")["stopped"])   # nothing running
+
+    def test_stop_signals_the_whole_process_group(self):
+        fake = mock.Mock()
+        fake.pid = 4242
+        fake.poll.return_value = None
+        fake.wait.return_value = 0
+        with mock.patch.dict(webui.Handler.procs, {"once": fake}, clear=True), \
+             mock.patch.dict(webui._PROC_STARTED, {"once": time.time()}, clear=True), \
+             mock.patch.object(webui.os, "getpgid", return_value=4242), \
+             mock.patch.object(webui.os, "killpg") as killpg:
+            res = webui._stop_job("once")
+        self.assertTrue(res["stopped"])
+        killpg.assert_called_once_with(4242, webui.signal.SIGTERM)
+
+    def test_a_job_past_the_limit_is_stopped_automatically(self):
+        fake = mock.Mock()
+        fake.poll.return_value = None
+        with mock.patch.dict(webui.Handler.procs, {"once": fake}, clear=True), \
+             mock.patch.dict(webui._PROC_STARTED,
+                             {"once": time.time() - 7 * 3600}, clear=True), \
+             mock.patch.object(webui, "_stop_job",
+                               return_value={"stopped": True}) as stop, \
+             mock.patch("builtins.print"):
+            got = webui._enforce_run_limit({"system": {"max_run_hours": 6}})
+        self.assertEqual(got, ["once"])
+        stop.assert_called_once()
+
+    def test_a_young_job_is_left_alone(self):
+        fake = mock.Mock()
+        fake.poll.return_value = None
+        with mock.patch.dict(webui.Handler.procs, {"once": fake}, clear=True), \
+             mock.patch.dict(webui._PROC_STARTED,
+                             {"once": time.time() - 3600}, clear=True), \
+             mock.patch.object(webui, "_stop_job") as stop:
+            self.assertEqual(webui._enforce_run_limit({"system": {"max_run_hours": 6}}), [])
+        stop.assert_not_called()
+
+    def test_the_limit_can_be_switched_off(self):
+        fake = mock.Mock()
+        fake.poll.return_value = None
+        with mock.patch.dict(webui.Handler.procs, {"once": fake}, clear=True), \
+             mock.patch.dict(webui._PROC_STARTED,
+                             {"once": time.time() - 99 * 3600}, clear=True), \
+             mock.patch.object(webui, "_stop_job") as stop:
+            self.assertEqual(webui._enforce_run_limit({"system": {"max_run_hours": 0}}), [])
+        stop.assert_not_called()
+
+    def test_a_real_job_is_stopped(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+        try:
+            with mock.patch.dict(webui.Handler.procs, {"doctor": p}, clear=True), \
+                 mock.patch.dict(webui._PROC_STARTED, {"doctor": time.time()}, clear=True):
+                res = webui._stop_job("doctor")
+            self.assertTrue(res["stopped"])
+            self.assertIsNotNone(p.poll())
+        finally:
+            if p.poll() is None:
+                p.kill()
+
+    def _cli_cfg(self, tmp):
+        return {"system": {"max_run_hours": 6},
+                "_paths": {"data": str(tmp), "out": str(tmp / "out")}}
+
+    def test_a_cli_run_shows_up_in_the_jobs_card(self):
+        from clipforge import runlock
+        tmp = Path(tempfile.mkdtemp())
+        cfg = self._cli_cfg(tmp)
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+        try:
+            runlock._write(cfg, {str(p.pid): {"name": "once", "started": time.time()}})
+            jobs = webui._jobs_state(cfg)
+            self.assertEqual(jobs["once"]["source"], "cli")
+            self.assertEqual(jobs["once"]["pid"], p.pid)
+        finally:
+            p.kill()
+            p.wait(timeout=5)
+
+    def test_a_dashboard_job_is_not_listed_twice_by_the_registry(self):
+        from clipforge import runlock
+        tmp = Path(tempfile.mkdtemp())
+        fake = mock.Mock()
+        fake.poll.return_value = None
+        fake.pid = 4242
+        with mock.patch.dict(webui.Handler.procs, {"once": fake}, clear=True), \
+             mock.patch.dict(webui._PROC_STARTED, {"once": time.time()}, clear=True):
+            runlock._write(self._cli_cfg(tmp),
+                           {"4242": {"name": "once", "started": time.time()}})
+            jobs = webui._jobs_state(self._cli_cfg(tmp))
+        self.assertEqual(list(jobs), ["once"])
+        self.assertEqual(jobs["once"]["source"], "dashboard")
+
+    def test_a_cli_run_past_the_limit_is_stopped_and_explained(self):
+        from clipforge import runlock
+        tmp = Path(tempfile.mkdtemp())
+        cfg = self._cli_cfg(tmp)
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+        try:
+            runlock._write(cfg, {str(p.pid): {"name": "once",
+                                              "started": time.time() - 7 * 3600}})
+            with mock.patch.dict(webui._STOPPED, {}, clear=True), \
+                 mock.patch("builtins.print"):
+                got = webui._enforce_run_limit(cfg)
+                self.assertEqual(got, ["once"])
+                self.assertIsNotNone(p.poll())
+                self.assertIn("6h", webui._stopped_state()["once"]["reason"])
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+
+    def test_a_stop_writes_its_reason_to_the_job_log(self):
+        tmp = Path(tempfile.mkdtemp())
+        cfg = self._cli_cfg(tmp)
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+        try:
+            from clipforge import runlock
+            runlock._write(cfg, {str(p.pid): {"name": "once", "started": time.time()}})
+            with mock.patch.dict(webui._STOPPED, {}, clear=True):
+                res = webui._stop_job("once", cfg, pid=p.pid, reason="ran too long")
+                self.assertTrue(res["stopped"])
+                self.assertIsNotNone(p.poll())
+                self.assertEqual(webui._stopped_state()["once"]["reason"], "ran too long")
+            log = tmp / "once.log"
+            self.assertIn("ran too long", log.read_text())
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+
+    def test_a_second_model_test_is_refused_while_one_runs(self):
+        with mock.patch.object(webui, "_AI_TESTING", mock.Mock()):
+            webui._AI_TESTING.acquire.return_value = False   # already held
+            payload, code = webui._probe_ai({"ai": {}})
+            self.assertEqual(code, 409)
+            self.assertIn("already running", payload["error"])
+        payload, code = webui._probe_ai({"ai": {"base_url": "http://127.0.0.1:9/v1",
+                                               "model": "gone:1b"}})
+        self.assertEqual(code, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("gone:1b", payload["error"])
+
+    def test_an_explicit_every_zero_turns_autopilot_off(self):
+        # 0 used to be treated as "no flag", so a saved 6 h schedule survived it
+        self.assertEqual(webui._start_interval(0, 6), 0)
+        self.assertEqual(webui._start_interval(None, 6), 6)
+        self.assertEqual(webui._start_interval(3, 6), 3)
+        self.assertEqual(webui._start_interval(None, 0), 0)
+
+    def test_a_paused_schedule_survives_a_restart(self):
+        saved = dict(webui._SCHED)
+        try:
+            webui._init_schedule({"schedule": {"every_h": 6, "paused": True}}, None)
+            self.assertEqual(webui._SCHED["every_h"], 6)
+            self.assertTrue(webui._SCHED["paused"])
+            webui._init_schedule({"schedule": {"every_h": 6}}, 0)
+            self.assertEqual(webui._SCHED["every_h"], 0)   # an explicit --every 0 wins
+            self.assertFalse(webui._SCHED["paused"])
+        finally:
+            webui._SCHED.update(saved)
+
+    def test_pausing_is_saved_to_the_config(self):
+        tmp = Path(tempfile.mkdtemp())
+        path = tmp / "config.json"
+        path.write_text(json.dumps({"schedule": {"every_h": 6}}))
+        webui._save_config_updates(path, {"schedule_paused": True})
+        self.assertTrue(json.loads(path.read_text())["schedule"]["paused"])
+        webui._save_config_updates(path, {"schedule_paused": False})
+        self.assertFalse(json.loads(path.read_text())["schedule"]["paused"])
+        self.assertEqual(json.loads(path.read_text())["schedule"]["every_h"], 6)
+
+    def test_a_running_re_transcription_is_visible_to_the_ui(self):
+        class Running:
+            def poll(self):
+                return None
+
+        class Done:
+            def poll(self):
+                return 0
+
+        self.assertFalse(webui._proc_running("transcribe"))
+        with mock.patch.dict(webui.Handler.procs, {"transcribe": Running()}):
+            self.assertTrue(webui._proc_running("transcribe"))
+        with mock.patch.dict(webui.Handler.procs, {"transcribe": Done()}):
+            self.assertFalse(webui._proc_running("transcribe"))
+
+    def test_the_master_switch_defaults_on(self):
+        self.assertTrue(webui._system_on({}))
+        self.assertTrue(webui._system_on({"system": {}}))
+        self.assertFalse(webui._system_on({"system": {"enabled": False}}))
+
+    def test_turning_the_system_off_is_saved_to_the_config(self):
+        tmp = Path(tempfile.mkdtemp())
+        path = tmp / "config.json"
+        path.write_text(json.dumps({"data_dir": "data"}))
+        res = webui._save_config_updates(path, {"system_enabled": False})
+        self.assertTrue(res.get("saved", True))
+        self.assertFalse(json.loads(path.read_text())["system"]["enabled"])
+        webui._save_config_updates(path, {"system_enabled": True})
+        self.assertTrue(json.loads(path.read_text())["system"]["enabled"])
 
     def test_reload_picks_up_a_config_written_by_another_dashboard(self):
         from clipforge.config import load_config

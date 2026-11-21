@@ -33,6 +33,21 @@ def load_config(path: str | None = None) -> dict:
     return cfg
 
 
+DEFAULT_MAX_RUN_H = 6.0
+
+
+def max_run_hours(cfg: dict) -> float:
+    """system.max_run_hours — a job still running after this is stopped.
+
+    0 (or a negative) disables the automatic stop.
+    """
+    raw = (cfg.get("system") or {}).get("max_run_hours", DEFAULT_MAX_RUN_H)
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_RUN_H
+
+
 def ensure_dirs(cfg: dict) -> None:
     for p in ("data", "raw", "out"):
         Path(cfg["_paths"][p]).mkdir(parents=True, exist_ok=True)

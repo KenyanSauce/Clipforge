@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -19,7 +20,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import publishing
+from . import publishing, runlock
 
 PROJECT = Path(__file__).resolve().parent.parent
 
@@ -124,6 +125,59 @@ def _path_warnings(cfg: dict) -> list[str]:
 
 # --- shared run/process registry --------------------------------------------
 _SCHED = {"every_h": 0.0, "paused": False, "next": 0.0, "wake": threading.Event()}
+# A model test loads a local model into RAM, so a double-click must not start a
+# second one while the first is still answering.
+_AI_TESTING = threading.Lock()
+
+
+def _start_interval(cli_every: float | None, persisted: float) -> float:
+    """No `--every` flag keeps the saved schedule; `--every 0` means off.
+
+    Treating 0 as "not given" made the documented off-switch a no-op whenever
+    config.json already had an interval.
+    """
+    return float(persisted if cli_every is None else cli_every)
+
+
+def _probe_ai(cfg: dict) -> tuple[dict, int]:
+    """Run one model test, or refuse when one is already loading a model."""
+    from . import scoring
+    if not _AI_TESTING.acquire(blocking=False):
+        return {"ok": False,
+                "error": "a model test is already running — wait for it to answer"}, 409
+    try:
+        return scoring.probe(cfg.get("ai") or {}), 200
+    finally:
+        _AI_TESTING.release()
+
+
+def _init_schedule(cfg: dict, cli_every: float | None) -> None:
+    """Restore the saved interval *and* a deliberate pause across restarts.
+
+    Pause used to live only in memory, so restarting the dashboard quietly
+    resumed a schedule the user had stopped.
+    """
+    sched = cfg.get("schedule") or {}
+    persisted = float(sched.get("every_h") or 0)
+    _SCHED["every_h"] = _start_interval(cli_every, persisted)
+    _SCHED["paused"] = bool(sched.get("paused", False))
+
+
+def _proc_running(name: str) -> bool:
+    p = Handler.procs.get(name)
+    return p is not None and p.poll() is None
+
+
+def _system_on(cfg: dict | None = None) -> bool:
+    """The master switch, persisted in config so a restart cannot un-pause it.
+
+    Off stops scheduled pipeline runs and automatic publishing; explicit
+    buttons (post, doctor, results) still work, so a kill switch never locks
+    you out of the thing that fixes the problem.
+    """
+    if cfg is None:
+        cfg = Handler._reload_config()
+    return bool((cfg.get("system") or {}).get("enabled", True))
 _WAKEMUT = threading.Lock()
 
 
@@ -136,6 +190,195 @@ def _open_log(path: Path):
     except OSError:
         pass
     return open(path, "a")
+
+
+# name -> when the dashboard started it, so a job's age can be shown even
+# though Popen itself only reports whether it is still alive.
+_PROC_STARTED: dict[str, float] = {}
+# name -> {"at": timestamp, "reason": ...}. Recent stops are shown in the jobs
+# card so "the run vanished" always has a visible cause.
+_STOPPED: dict[str, dict] = {}
+# Every job the dashboard can spawn. A stop request is limited to these names
+# so an endpoint call can never signal an arbitrary process.
+STOPPABLE = ("once", "post", "doctor", "results", "pull", "reclip", "recut",
+             "transcribe", "connect", "ytauth")
+
+
+def _track(name: str, proc) -> None:
+    Handler.procs[name] = proc
+    _PROC_STARTED[name] = time.time()
+
+
+def _jobs_state(cfg: dict | None = None) -> dict:
+    """Running jobs and how long they have been running.
+
+    A pipeline run that never ends is invisible otherwise: the queue just stops
+    moving. 90 minutes is the point where a once pass is treated as suspect.
+    Includes CLI runs that registered in data/running.json, which the dashboard
+    did not spawn but still has to be able to stop.
+    """
+    out: dict[str, dict] = {}
+    now = time.time()
+    for name, p in list(Handler.procs.items()):
+        if p is None or p.poll() is not None:
+            continue
+        out[name] = {"seconds": max(0, int(now - _PROC_STARTED.get(name, now))),
+                     "source": "dashboard", "pid": p.pid}
+    owned = {v["pid"] for v in out.values()}
+    for ent in _external_jobs(cfg):
+        if ent["pid"] in owned:
+            continue
+        label = ent["name"]
+        if label in out:   # a dashboard run of the same kind is already listed
+            label = f"{label} (CLI)"
+        out[label] = {"seconds": max(0, int(now - ent["started"])),
+                      "source": "cli", "pid": ent["pid"],
+                      "name": ent["name"]}
+    return out
+
+
+def _external_jobs(cfg: dict | None) -> list[dict]:
+    """CLI runs registered by main.py, minus the ones this dashboard spawned."""
+    if not cfg:
+        return []
+    owned = {p.pid for p in Handler.procs.values()
+             if p is not None and p.poll() is None}
+    return [e for e in runlock.running(cfg) if e["pid"] not in owned]
+
+
+def _note_stop(name: str, reason: str) -> None:
+    _STOPPED[name] = {"at": time.time(), "reason": reason}
+
+
+def _stopped_state(max_age: float = 2 * 3600) -> dict:
+    """Stops from the last couple of hours, so the jobs card can explain them."""
+    now = time.time()
+    out: dict[str, dict] = {}
+    for name, rec in list(_STOPPED.items()):
+        age = now - float(rec.get("at") or 0)
+        if age > max_age:
+            _STOPPED.pop(name, None)
+            continue
+        out[name] = {"seconds": max(0, int(age)),
+                     "reason": str(rec.get("reason") or "stopped")}
+    return out
+
+
+def _log_stop(cfg: dict | None, name: str, reason: str) -> None:
+    if cfg is None:
+        return
+    try:
+        log = Path(cfg["_paths"]["out"]).parent / f"{name}.log"
+        with open(log, "a") as fh:
+            fh.write(f"\n[stopped at {time.strftime('%F %T')} — {reason}]\n")
+    except (OSError, KeyError, TypeError):
+        pass
+
+
+def _stop_job(name: str, cfg: dict | None = None, pid: int | None = None,
+              reason: str = "stopped by you") -> dict:
+    """Stop one job *and its children* (ffmpeg, yt-dlp, whisper).
+
+    Dashboard jobs are signalled by process group (they run in their own
+    session), so a download recording behind `once` dies with it. A CLI run
+    registered in data/running.json is stopped through that registry, which
+    never signals the terminal's shared group.
+    """
+    if name not in STOPPABLE:
+        return {"stopped": False, "error": "unknown job"}
+    stopped_pid: int | None = None
+    p = Handler.procs.get(name)
+    if p is not None and p.poll() is None:
+        stopped_pid = p.pid
+        try:
+            os.killpg(os.getpgid(stopped_pid), signal.SIGTERM)
+        except OSError:
+            p.terminate()
+        try:
+            p.wait(timeout=8)   # lets the run release its locks and close files
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(stopped_pid), signal.SIGKILL)
+            except OSError:
+                p.kill()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    elif pid and cfg is not None:
+        # Only a pid the registry actually names for this job: the stop endpoint
+        # must never become a way to signal an arbitrary process.
+        for ent in _external_jobs(cfg):
+            if ent["pid"] == int(pid) and ent["name"] == name:
+                if runlock.stop(cfg, ent["pid"]):
+                    stopped_pid = ent["pid"]
+                break
+    elif cfg is not None:
+        for ent in reversed(_external_jobs(cfg)):
+            if ent["name"] == name and runlock.stop(cfg, ent["pid"]):
+                stopped_pid = ent["pid"]
+                break
+    else:
+        Handler.procs.pop(name, None)
+        _PROC_STARTED.pop(name, None)
+        return {"stopped": False, "error": f"{name} is not running"}
+    if stopped_pid is None:
+        Handler.procs.pop(name, None)
+        _PROC_STARTED.pop(name, None)
+        return {"stopped": False, "error": f"{name} is not running"}
+    _PROC_STARTED.pop(name, None)
+    _note_stop(name, reason)
+    _log_stop(cfg, name, reason)
+    return {"stopped": True, "pid": stopped_pid, "reason": reason}
+
+
+def _enforce_run_limit(cfg: dict) -> list[str]:
+    """Stop jobs that have outlived system.max_run_hours.
+
+    The kill switch alone cannot help when the thing that hung is the run
+    itself: nothing is left to notice it. Covers dashboard jobs and CLI runs
+    that registered in data/running.json. Returns the names that were stopped.
+    """
+    from .config import max_run_hours
+    limit_h = max_run_hours(cfg)
+    if limit_h <= 0:
+        return []
+    cutoff = limit_h * 3600
+    now = time.time()
+    reason = f"stopped automatically after {limit_h:g}h (system.max_run_hours)"
+    stopped: list[str] = []
+    for name in STOPPABLE:
+        p = Handler.procs.get(name)
+        if p is None or p.poll() is not None:
+            continue
+        started = _PROC_STARTED.get(name)
+        if started is None or now - started < cutoff:
+            continue
+        if _stop_job(name, cfg, reason=reason).get("stopped"):
+            stopped.append(name)
+            print(f"[watchdog] stopped {name} after {limit_h:g}h — it is over "
+                  f"system.max_run_hours; raise or disable that limit in config.json",
+                  flush=True)
+    for ent in _external_jobs(cfg):
+        if now - ent["started"] < cutoff:
+            continue
+        if runlock.stop(cfg, ent["pid"]):
+            stopped.append(ent["name"])
+            _note_stop(ent["name"], reason)
+            _log_stop(cfg, ent["name"], reason)
+            print(f"[watchdog] stopped CLI {ent['name']} (pid {ent['pid']}) after "
+                  f"{limit_h:g}h — over system.max_run_hours", flush=True)
+    return stopped
+
+
+def _run_guard_loop() -> None:
+    """Check the age of dashboard-started jobs once a minute."""
+    while True:
+        time.sleep(60)
+        try:
+            _enforce_run_limit(Handler._reload_config())
+        except Exception as e:   # a guard must never take the dashboard down
+            print(f"[watchdog] run guard skipped: {type(e).__name__}: {e}", flush=True)
 
 
 def _spawn(name: str, cfg: dict) -> dict:
@@ -156,7 +399,7 @@ def _spawn(name: str, cfg: dict) -> dict:
         start_new_session=True, cwd=str(PROJECT),
     )
     logf.close()  # child inherits its own descriptor; parent must not leak
-    Handler.procs[name] = proc
+    _track(name, proc)
     if name == "once":  # scheduler marks us running right after a manual kick
         with _WAKEMUT:
             if _SCHED["every_h"] > 0:
@@ -215,7 +458,7 @@ def _review_loop(cfg: dict) -> None:
         time.sleep(30)
         try:
             cfg = Handler._reload_config()
-            if not publishing.automatic(cfg):
+            if not _system_on(cfg) or not publishing.automatic(cfg):
                 continue
             proc = Handler.procs.get("post")
             if proc is not None and proc.poll() is None:
@@ -263,8 +506,9 @@ def _scheduler_loop(cfg: dict) -> None:
                 print(f"[watchdog] skipped: {type(e).__name__}: {e}", flush=True)
         with _WAKEMUT:
             # read live so the dashboard can change the interval / off-switch
+            on = _system_on(cfg)
             every_h = float(_SCHED.get("every_h") or 0)
-            if not _SCHED["paused"] and every_h > 0:
+            if on and not _SCHED["paused"] and every_h > 0:
                 target = _SCHED.get("next") or time.time() + every_h * 3600
                 _SCHED["next"] = target
             else:
@@ -330,6 +574,15 @@ _GLANG = """<!doctype html>
   h1 span{color:var(--dim);font-weight:400}
   .pill{font-size:12px;color:var(--dim);border:1px solid var(--line);
     padding:5px 12px;border-radius:999px;background:var(--glass)}
+  .master{margin-left:auto;display:flex;align-items:center;gap:8px;cursor:pointer;
+    font:inherit;font-size:11.5px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;
+    color:#fca5a5;background:#1b1220;border:1px solid #7f1d1d;border-radius:999px;
+    padding:8px 14px;transition:border-color .2s,background .2s,color .2s}
+  .master .dot{width:9px;height:9px;border-radius:50%;background:#ef4444;
+    box-shadow:0 0 10px #ef4444}
+  .master.on{color:#a7f3d0;background:#0f1d19;border-color:#065f46}
+  .master.on .dot{background:#34d399;box-shadow:0 0 10px #34d399}
+  .master:disabled{opacity:.6;cursor:progress}
   .grid{display:grid;gap:16px}
   .card{
     background:var(--glass);border:1px solid var(--line);border-radius:20px;
@@ -436,6 +689,8 @@ _GLANG = """<!doctype html>
     <div class="logo">🎬</div>
     <h1>ClipForge <span>control room</span></h1>
     <div class="pill" id="tick">live</div>
+    <button class="master on" id="master" onclick="toggleSystem()" title="Master switch">
+      <span class="dot"></span><span id="master-txt">system on</span></button>
   </header>
 
   <div id="path-banner"></div>
@@ -477,6 +732,7 @@ _GLANG = """<!doctype html>
         <button onclick="showPlan()" title="which clip goes to which page, what is held by caps, which sources are due — nothing is posted">Preview next run</button>
         <span class="msg" id="runmsg"></span>
       </div>
+      <div class="row" id="jobs" style="display:none;margin-top:8px"></div>
       <div class="row" style="margin-top:12px">
         <input id="paste-url" placeholder="Paste a video URL to pull & edit right now (skips the whitelist)" style="flex:1;min-width:230px">
         <button onclick="pullUrl()">⬇ Pull & edit</button>
@@ -603,6 +859,7 @@ async function refresh(){
            <button class="icon" onclick="schedCfg()">Turn on</button>
            <span class="empty">runs the pipeline on a timer while this server stays open</span>`;
     }
+    renderJobs(s.jobs || {}, s.jobs_stopped || {});
     // stats
     const st = s.stats;
     document.getElementById('stats').innerHTML = `
@@ -715,7 +972,7 @@ async function refresh(){
       ? `learning from ${ins.samples} measured post${ins.samples===1?'':'s'}`
       : 'no hook data yet';
       // what the AI did to the pick order, and what the transcript cache saved
-    renderImpact(s.impact || {runs:[], asr_cached:0});
+    renderImpact(Object.assign({transcribing: !!s.transcribing}, s.impact || {}));
     document.getElementById('insights').innerHTML = (ins.hooks && ins.hooks.length)
       ? `<table><tr><th>Hook</th><th>Measured / posted</th><th>Views/day</th></tr>
          ${ins.hooks.map(h=>`<tr><td>“${esc(h.sample)}”</td><td>${h.measured}/${h.posts}</td>
@@ -731,6 +988,7 @@ async function refresh(){
            <td>${p.views.toLocaleString()}</td><td>${p.avg.toLocaleString()}</td></tr>`).join('')}</table>
          <div class="empty">Views per page, counted from the account that actually published each clip.</div>`;
     }
+    renderMaster(s);
     renderSetup(s, c);
     lastState = s;
   }catch(e){
@@ -818,6 +1076,40 @@ async function run(what){
       : `<span class="err">${esc(r.error||'failed to start')}</span>`;
   }catch(e){ m.innerHTML = '<span class="err">'+esc(String(e))+'</span>'; }
   b.disabled = false; setTimeout(refresh, 1500);
+}
+function ago(secs){
+  return secs>=3600 ? `${Math.floor(secs/3600)}h ${Math.floor(secs%3600/60)}m`
+       : secs>=60 ? `${Math.floor(secs/60)}m ${secs%60}s` : `${secs}s`;
+}
+function renderJobs(jobs, stopped){
+  const box = document.getElementById('jobs');
+  if(!box) return;
+  const names = Object.keys(jobs || {});
+  const stops = Object.keys(stopped || {});
+  box.style.display = (names.length || stops.length) ? '' : 'none';
+  const run = names.map(n=>{
+    const j = jobs[n], secs = j.seconds || 0, t = ago(secs);
+    const stuck = secs > 5400;   // a once pass has no business taking 90 min
+    const kind = j.source === 'cli' ? ' · CLI' : '';
+    return `<span class="chip ${stuck?'warn':'ok'}">▶ ${esc(j.name || n)} running ${t}${kind}${stuck?' — looks stuck':''}</span>
+      <button class="icon danger" onclick="stopJob('${esc(j.name || n)}', ${j.pid || 0})" title="stop this job and everything it started (ffmpeg, downloads)">⏹ stop</button>`;
+  });
+  const done = stops.map(n=>{
+    const s = stopped[n];
+    return `<span class="chip" title="shown for two hours">⏹ ${esc(n)} — ${esc(s.reason)} · ${ago(s.seconds || 0)} ago</span>`;
+  });
+  box.innerHTML = run.join(' ') + (done.length ? ' ' + done.join(' ') : '');
+}
+async function stopJob(name, pid){
+  if(!confirm('Stop ' + name + '? Any partial download is kept.')) return;
+  const m = document.getElementById('runmsg');
+  try{
+    const r = await post('/api/stop', {name, pid: pid || undefined});
+    m.innerHTML = r.stopped
+      ? `<span class="ok">⏹ ${esc(name)} stopped — ${esc(r.reason || 'stopped by you')}</span>`
+      : `<span class="err">${esc(r.error || 'nothing to stop')}</span>`;
+  }catch(e){ m.innerHTML = '<span class="err">' + esc(String(e)) + '</span>'; }
+  refresh();
 }
 async function showPlan(){
   const out = document.getElementById('planout');
@@ -1157,12 +1449,27 @@ async function loadAIModels(){
   refresh();
 }
 function aiModelPick(c){
-  if(!AIM) return `<button class="icon" onclick="loadAIModels()" title="ask the endpoint which models it has, instead of typing a name">list models</button>`;
+  const cur = (c.ai_model || '').trim();
+  const again = `<button class="icon" onclick="loadAIModels()" title="ask again which models are installed">↻</button>`;
+  if(!AIM) return `<span class="empty">asking which models are installed… ${again}</span>`;
   const rows = AIM.models || [];
-  if(!rows.length) return `<span class="empty" title="${esc(AIM.error||'')}">none found — ${esc((AIM.error||'the endpoint did not answer').slice(0,60))} <button class="icon" onclick="loadAIModels()">retry</button></span>`;
-  return `<select onchange="chg('ai_model',this.value)" title="models this endpoint actually serves">
-      <option value="">${rows.length} installed${c.ai_model && rows.some(m=>m.id===c.ai_model)?'' : ' — pick one'}</option>
-      ${rows.map(m=>`<option value="${esc(m.id)}" ${m.id===c.ai_model?'selected':''}>${esc(m.id)}${m.size?' · '+(m.size/1e9).toFixed(1)+' GB':''}</option>`).join('')}</select>`;
+  if(!rows.length){
+    return `<input style="width:190px" value="${esc(cur)}" placeholder="type the model name"
+        onchange="chgModel(this.value)">
+      <span class="empty" title="${esc(AIM.error||'')}">${esc((AIM.error||'nothing found').slice(0,70))} ${again}</span>`;
+  }
+  const known = rows.some(m=>m.id===cur);
+  // Non-thinking models first: a thinking model spends its budget reasoning
+  // and comes back with no scores, which is exactly the trap this picker is
+  // meant to avoid. They stay selectable, clearly labelled.
+  const ordered = rows.slice().sort((a,b)=>((a.thinking?1:0)-(b.thinking?1:0)) || a.id.localeCompare(b.id));
+  const ctx = n => !n ? '' : n >= 1024 ? ` · ${Math.round(n/1024)}k ctx` : ` · ${n} ctx`;
+  return `<select onchange="chgModel(this.value)" title="models installed on this machine / offered by this endpoint — no names to remember">
+      ${cur && !known ? `<option value="${esc(cur)}" selected>${esc(cur)} (not listed)</option>` : ''}
+      ${!cur ? `<option value="" selected>${rows.length} available — pick one</option>` : ''}
+      ${ordered.map(m=>`<option value="${esc(m.id)}" ${m.id===cur?'selected':''}>${esc(m.id)}${m.size?' · '+(m.size/1e9).toFixed(1)+' GB':''}${ctx(m.ctx)}${m.thinking?' · thinks':''}</option>`).join('')}</select> ${again}
+    ${AIM.note ? `<span class="empty" title="${esc(AIM.note)}">installed on this PC</span>` : ''}
+    ${rows.some(m=>m.thinking) ? `<span class="empty" title="Thinking models (qwen3, deepseek-r1, lfm3…) spend the answer budget on hidden reasoning and often return no scores. Fine for chat; for ranking pick one without the label.">‘thinks’ models rarely rank well</span>` : ''}`;
 }
 function aiBlock(s){
   const c = s.config;
@@ -1174,11 +1481,10 @@ function aiBlock(s){
     <div class="row">
       <label class="empty" title="Where the ranking call goes. Local runs Ollama on this machine — no account, no key, nothing leaves the computer, but a big source takes longer to rank.">provider
         <select onchange="chg('ai_provider',this.value)">${AIPROV.map(([v,l])=>`<option value="${v}" ${prov===v?'selected':''}>${l}</option>`).join('')}</select></label>
-      <label class="empty" title="The model name exactly as the provider spells it — e.g. openai/gpt-oss-120b on Groq, qwen3:8b on Ollama">model
-        <input style="width:220px" value="${esc(c.ai_model||'')}" placeholder="e.g. qwen3:8b"
-               onchange="chg('ai_model',this.value)"></label>
-      <label class="empty" title="Ask the endpoint which models it has — a local Ollama lists what is on this machine, a cloud provider lists what your key can reach.">installed
-        ${aiModelPick(c)}</label>
+      <label class="empty" title="Pick from what the endpoint actually serves — a local Ollama lists the models installed on this machine (even when its server is stopped), a cloud provider lists what your key can reach.">model
+        ${aiModelPick(c)}
+        <button class="icon" id="aitest" onclick="testModel()" title="send two throwaway lines to this model and time the answer — proves it works before a run depends on it">test</button>
+        <span class="msg" id="aimsg"></span></label>
       <label class="empty" title="Only needed for a custom endpoint; the preset providers fill this in.">endpoint
         <input style="width:230px" value="${esc(c.ai_base||'')}" placeholder="https://…/v1"
                onchange="chg('ai_base',this.value)"></label>
@@ -1213,6 +1519,53 @@ function capsRow(s){
     });
   });
   return parts.length ? parts.join(' &middot; ') : '<span class="empty">none enabled</span>';
+}
+function renderMaster(s){
+  const on = s.system_on !== false;
+  const btn = document.getElementById('master');
+  if(!btn) return;
+  btn.classList.toggle('on', on);
+  btn.title = on
+    ? 'Everything is live. Press to stop scheduled runs and automatic publishing.'
+    : 'System is OFF: no scheduled pipeline runs and no publishing. Press to turn it back on.';
+  const label = document.getElementById('master-txt');
+  if(label) label.textContent = on ? 'system on' : 'system off';
+  ['b-once', 'b-post'].forEach(id=>{
+    const b = document.getElementById(id);
+    if(!b) return;
+    b.disabled = !on;
+    b.title = on ? '' : 'System is OFF — turn it on (top right) to run or post';
+  });
+}
+function chgModel(v){
+  const msg = document.getElementById('aimsg');
+  if(msg) msg.textContent = '';   // an old model's result must not label a new pick
+  chg('ai_model', v);
+}
+async function testModel(){
+  const msg = document.getElementById('aimsg');
+  const btn = document.getElementById('aitest');
+  if(msg) msg.textContent = 'asking the model (a local one can take a few seconds to load)…';
+  if(btn) btn.disabled = true;
+  try{
+    const r = await post('/api/ai/test', {});
+    if(msg) msg.innerHTML = r.ok
+      ? `<span class="ok">✔ ${esc(r.model)} answered in ${r.seconds}s — scores ${r.scores.join(', ')}</span>`
+      : `<span class="err">${esc(r.error || 'no answer')}</span>`;
+  }catch(e){
+    if(msg) msg.innerHTML = `<span class="err">${esc(String(e))}</span>`;
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+async function toggleSystem(){
+  const btn = document.getElementById('master');
+  const on = !(btn && btn.classList.contains('on'));
+  if(btn) btn.disabled = true;
+  const r = await post('/api/system', {enabled: on});
+  if(btn) btn.disabled = false;
+  if(r.error) alert(r.error);
+  refresh();
 }
 function renderSetup(s, c){
   const keys = ['tiktok','youtube','instagram','facebook'];
@@ -1284,30 +1637,77 @@ function wgenreBlock(c){
       </select></label>`).join('')}
   </details>`;
 }
+let impactSig = null;
 function renderImpact(im){
-  const runs = im.runs || [];
+  const runs = im.runs || [], trend = im.trend || [], sources = im.sources || [];
   const cached = im.asr_cached || 0;
   const sum = document.getElementById('impact-sum');
   if(sum) sum.textContent = cached
     ? `${cached} transcript${cached===1?'':'s'} cached` : 'no transcript cached yet';
   const el = document.getElementById('impact');
   if(!el) return;
+  const busy = !!im.transcribing;
+  const sig = JSON.stringify([runs, trend, cached, sources, busy]);
+  if(sig === impactSig) return;   // a 5 s refresh must not reset the picker mid-choice
+  impactSig = sig;
+  let html = impactTrend(trend);
   if(!runs.length){
-    el.innerHTML = `<div class="empty">Nothing yet — the first run records how many moments the model reordered and whether the transcript came from the cache. Each run costs a line here, not a re-read of the log.</div>`;
-    return;
+    html += `<div class="empty">Nothing yet — the first run records how many moments the model reordered and whether the transcript came from the cache. Each run costs a line here, not a re-read of the log.</div>`;
+  } else {
+    html += `<table><tr><th>When</th><th>Source</th><th>Transcript</th><th>Ranking</th></tr>
+      ${runs.map(r=>{
+        const a = r.asr || {}, ai = r.ai;
+        const asr = `<b>${esc(a.model||'?')}</b> · ${a.cached?'cached':'new'} · ${a.lines||0} lines`;
+        const rank = ai
+          ? `<b>${esc(ai.model)}</b> · ${ai.moved} of ${ai.scored} moved${ai.new_best>1?` · <span class="chip">new best (was #${ai.new_best})</span>`:''}`
+          : '<span class="empty">heuristics only (AI off or no answer)</span>';
+        return `<tr><td class="mono">${esc((r.at||'').replace('T',' '))}</td>
+          <td>${esc(r.source||'')}${r.genre&&r.genre!=='auto'?` <span class="empty">${esc(r.genre)}</span>`:''}</td>
+          <td>${asr}</td><td>${rank}</td></tr>`;
+      }).join('')}</table>
+      <div class="empty">“Moved” counts candidate moments whose position the model changed. A high number means the words beat the heuristics; zero means it agreed with them.</div>`;
   }
-  el.innerHTML = `<table><tr><th>When</th><th>Source</th><th>Transcript</th><th>Ranking</th></tr>
-    ${runs.map(r=>{
-      const a = r.asr || {}, ai = r.ai;
-      const asr = `<b>${esc(a.model||'?')}</b> · ${a.cached?'cached':'new'} · ${a.lines||0} lines`;
-      const rank = ai
-        ? `<b>${esc(ai.model)}</b> · ${ai.moved} of ${ai.scored} moved${ai.new_best>1?` · <span class="chip">new best (was #${ai.new_best})</span>`:''}`
-        : '<span class="empty">heuristics only (AI off or no answer)</span>';
-      return `<tr><td class="mono">${esc((r.at||'').replace('T',' '))}</td>
-        <td>${esc(r.source||'')}${r.genre&&r.genre!=='auto'?` <span class="empty">${esc(r.genre)}</span>`:''}</td>
-        <td>${asr}</td><td>${rank}</td></tr>`;
-    }).join('')}</table>
-    <div class="empty">“Moved” counts candidate moments whose position the model changed. A high number means the words beat the heuristics; zero means it agreed with them.</div>`;
+  html += `<div class="empty" style="margin-top:10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+    <span title="Re-hear one downloaded source with another transcript model. The new transcript replaces the cached one, so the next run uses it without paying again.">re-transcribe</span>`;
+  if(sources.length){
+    html += `<select id="rt-src" ${busy?'disabled':''} title="downloaded sources on this machine">${sources.map(s=>
+        `<option value="${esc(s.name)}" data-genre="${esc(s.genre||'auto')}">${esc(s.name)}${s.genre&&s.genre!=='auto'?' · '+esc(s.genre):''}</option>`).join('')}</select>
+      <select id="rt-model" ${busy?'disabled':''} title="the model to re-hear it with; the genre's model is used when left alone">
+        <option value="">genre's model</option>${ASRMODELS.map(m=>`<option value="${m}">${m}</option>`).join('')}</select>
+      <button class="icon" onclick="retranscribe()" ${busy?'disabled':''}>re-transcribe</button>
+      <span id="rtmsg">${busy ? '<span class="ok">re-transcribing…</span> <a href="/logs/transcribe.log" target="_blank">watch log</a>' : ''}</span>`;
+  } else {
+    html += `<span class="empty">no downloaded source yet — run the pipeline once so one lands in data/raw</span>`;
+  }
+  el.innerHTML = html + `</div>`;
+}
+function impactTrend(trend){
+  const pts = (trend||[]).filter(t=>t && t.scored > 0);
+  if(pts.length < 2) return '';
+  const avg = pts.reduce((s,t)=>s + (t.moved/t.scored), 0) / pts.length;
+  const w = 7, gap = 3, h = 34;
+  const bars = pts.map((t,i)=>{
+    const bh = Math.max(2, Math.round((t.moved/t.scored) * h));
+    const label = `${t.at||''} · ${t.source||'source'} · ${t.moved}/${t.scored} moved · ${t.cached?'cached':'new'} ${t.model||'transcript'}`;
+    return `<rect x="${i*(w+gap)}" y="${h-bh}" width="${w}" height="${bh}" rx="1.5" fill="currentColor" opacity="${t.cached?'.35':'.8'}"><title>${esc(label)}</title></rect>`;
+  }).join('');
+  return `<div class="empty" style="margin-bottom:2px">Ranking trend — ${pts.length} runs, ${Math.round(avg*100)}% of moments reordered on average · solid = new transcript, faint = cached</div>
+    <svg width="${pts.length*(w+gap)-gap}" height="${h+2}" role="img" aria-label="moments reordered per run" style="display:block;margin:2px 0 8px">${bars}</svg>`;
+}
+async function retranscribe(){
+  const s = document.getElementById('rt-src'), m = document.getElementById('rt-model');
+  const msg = document.getElementById('rtmsg');
+  if(!s || !s.value){ if(msg) msg.textContent = 'pick a source first'; return; }
+  if(msg) msg.textContent = 'starting…';
+  try{
+    const genre = (s.options[s.selectedIndex].dataset.genre || 'auto');
+    const r = await (await fetch('/api/retranscribe', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({source: s.value, model: (m&&m.value)||'', genre})})).json();
+    if(msg) msg.innerHTML = r.started
+      ? `<span class="ok">✔ re-transcribing ${esc(r.source)} (${esc(r.model)})</span> — <a href="/logs/transcribe.log" target="_blank">watch log</a>`
+      : `<span class="err">${esc(r.error||'failed to start')}</span>`;
+  }catch(e){ if(msg) msg.innerHTML = `<span class="err">${esc(String(e))}</span>`; }
+  setTimeout(refresh, 2000);
 }
 function renderBanner(s){
   const keys = ['tiktok','youtube','instagram','facebook'];
@@ -1315,7 +1715,8 @@ function renderBanner(s){
   const conn = keys.filter(k=>s.platforms[k].connected);
   const sources = (s.config.whitelist||[]).length;
   let msg = '';
-  if(!anyOn) msg = conn.length
+  if(s.system_on === false) msg = '⏸ <b>System is OFF</b> — no scheduled pipeline runs and no publishing. The switch at the top right turns it back on.';
+  else if(!anyOn) msg = conn.length
     ? `✅ ${conn.map(k=>PLLBL[k]).join(', ')} connected — flip <b>include in pipeline runs</b> on for at least one platform below, then press <b>Run once now</b>. Nothing posts until a platform is switched on.`
     : '🚀 <b>Three-step setup:</b> ① connect an account below · ② add at least one <b>source</b> that lets you clip it · ③ press <b>Run once now</b>. Nothing posts until a platform is switched on below.';
   else if(!sources) msg = 'Almost there — add a clip-friendly source below (a channel that allows clipping), then hit <b>Run once now</b>.';
@@ -1943,29 +2344,56 @@ WHISPER_GENRES = ("sitcom", "comedy", "movie", "series", "ted", "action",
                   "sports", "news", "celebrity")
 
 
-def _recent_impact(out_dir) -> dict:
-    """Latest ranking/caching outcomes plus how many transcripts are on disk."""
+IMPACT_RUNS = 6          # rows in the table
+IMPACT_TREND = 24        # points in the trend, oldest first
+
+
+def _recent_impact(out_dir, cfg: dict | None = None) -> dict:
+    """Latest ranking/caching outcomes, their trend, and re-transcribable sources."""
     out = Path(out_dir)
-    runs: list[dict] = []
     try:
         with open(out / "impact.jsonl", encoding="utf-8") as f:
-            rows = f.read().splitlines()[-6:]
+            rows = f.read().splitlines()[-IMPACT_TREND:]
     except OSError:
         rows = []
-    for line in reversed(rows):          # newest first, the way it is read
+    records: list[dict] = []
+    for line in rows:
         try:
             rec = json.loads(line)
         except ValueError:
             continue
         if isinstance(rec, dict):
-            runs.append(rec)
+            records.append(rec)
+    runs = list(reversed(records))[:IMPACT_RUNS]   # newest first, as it is read
+    trend = [{"at": rec.get("at") or "", "source": rec.get("source") or "",
+              "moved": int((rec.get("ai") or {}).get("moved") or 0),
+              "scored": int((rec.get("ai") or {}).get("scored") or 0),
+              "cached": bool((rec.get("asr") or {}).get("cached")),
+              "model": str((rec.get("asr") or {}).get("model") or "")}
+             for rec in records]
     cached = 0
     asr_dir = out / "asr_cache"
     try:
         cached = sum(1 for p in asr_dir.iterdir() if p.suffix == ".json")
     except OSError:
         pass
-    return {"runs": runs, "asr_cached": cached}
+    result = {"runs": runs, "trend": trend, "asr_cached": cached}
+    if cfg is not None:
+        # Sources already on disk are what a re-transcription can target; the
+        # genre comes from the last run that mentioned the same file.
+        from . import bench
+        genres: dict[str, str] = {}
+        for rec in records:
+            if rec.get("source"):
+                genres.setdefault(str(rec["source"]), str(rec.get("genre") or "auto"))
+        sources, seen = [], set()
+        for p in bench.local_media(cfg):
+            if p.name in seen:
+                continue
+            seen.add(p.name)
+            sources.append({"name": p.name, "genre": genres.get(p.name) or "auto"})
+        result["sources"] = sources
+    return result
 
 
 def _ai_is_local(cfg: dict) -> bool:
@@ -2022,6 +2450,13 @@ def _save_config_updates(path: Path, body: dict) -> dict:
             if not 0 <= v <= 168:
                 return {"saved": False, "error": "auto-pilot interval must be 0-168 hours"}
             raw.setdefault("schedule", {})["every_h"] = v
+        if "system_enabled" in body:
+            v = body["system_enabled"]
+            if not isinstance(v, bool):
+                v = str(v).strip().lower() not in ("", "0", "false", "off", "no")
+            raw.setdefault("system", {})["enabled"] = v
+        if "schedule_paused" in body:
+            raw.setdefault("schedule", {})["paused"] = bool(body["schedule_paused"])
         if "spacing_minutes" in body:
             v = float(body["spacing_minutes"])
             if not 0 <= v <= 1440:
@@ -2256,6 +2691,7 @@ def _state_payload(cfg: dict) -> dict:
             "next_in": ("" if not _SCHED["next"] or _SCHED["paused"] else
                         f"{max(0, int((_SCHED['next'] - time.time()) // 60))} min"),
         }
+    system_on = _system_on(cfg)
     cfgpub = {
         "whitelist": cfg.get("sources", {}).get("whitelist", []),
         "targets": targets,
@@ -2304,6 +2740,10 @@ def _state_payload(cfg: dict) -> dict:
             "posted_today_platforms": posted_today,
             "posted_today_accounts": posted_today_acct,
         },
+        "system_on": system_on,
+        "transcribing": _proc_running("transcribe"),
+        "jobs": _jobs_state(cfg),
+        "jobs_stopped": _stopped_state(),
         "queue": queue,
         "scheduler": sched,
         "config": cfgpub,
@@ -2321,7 +2761,7 @@ def _state_payload(cfg: dict) -> dict:
                         "out": str(cfg["_paths"]["out"])}
     payload["path_warnings"] = _path_warnings(cfg)
     payload["insights"] = learn.summary(st)  # which hooks are earning views
-    payload["impact"] = _recent_impact(cfg["_paths"]["out"])
+    payload["impact"] = _recent_impact(cfg["_paths"]["out"], cfg)
     from . import metrics as _metrics
     payload["pages"] = _metrics.page_summary(st)  # which page earns the views
     from . import health
@@ -2394,7 +2834,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"text": _plan_text(cfg)})
         if self.path == "/api/ai/models":
             from . import scoring
-            return self._json(scoring.list_models(cfg.get("ai")))
+            return self._json(scoring.list_models(cfg.get("ai"), detail=True))
         if self.path == "/api/state":
             try:
                 payload = _state_payload(cfg)
@@ -2531,6 +2971,9 @@ class Handler(BaseHTTPRequestHandler):
         # not just to the next /api/state read (e.g. "send test" after saving
         # the alert webhook in a different process).
         self._reload_config()
+        if self.path == "/api/ai/test":
+            payload, code = _probe_ai(self.cfg)
+            return self._json(payload, code)
         if self.path.startswith("/api/clip/") and self.path.endswith("/approve"):
             from urllib.parse import unquote
             from .state import State
@@ -2558,7 +3001,7 @@ class Handler(BaseHTTPRequestHandler):
                 [sys.executable, str(PROJECT / "main.py"), "reclip", key],
                 stdout=logf, stderr=subprocess.STDOUT,
                 start_new_session=True, cwd=str(PROJECT))
-            Handler.procs["reclip"] = p
+            _track("reclip", p)
             logf.close()
             return self._json({"started": True, "key": key, "log": "/logs/reclip.log"})
         if self.path == "/api/pull":
@@ -2576,9 +3019,44 @@ class Handler(BaseHTTPRequestHandler):
             p = subprocess.Popen([sys.executable, str(PROJECT / "main.py"), "pull", url],
                                  stdout=logf, stderr=subprocess.STDOUT,
                                  start_new_session=True, cwd=str(PROJECT))
-            Handler.procs["pull"] = p
+            _track("pull", p)
             logf.close()
             return self._json({"started": True, "log": "/logs/pull.log"})
+        if self.path == "/api/retranscribe":
+            body = self._read_json()
+            name = str(body.get("source") or "").strip()
+            model = str(body.get("model") or "").strip()
+            genre = str(body.get("genre") or "auto").strip().lower()
+            if model and model not in WHISPER_MODELS:
+                return self._json({"started": False,
+                                   "error": f"transcript model must be one of {', '.join(WHISPER_MODELS)}"}, 400)
+            if genre not in WHISPER_GENRES:
+                genre = "auto"
+            from . import bench
+            src = bench.find_source(self.cfg, name)
+            if src is None:
+                return self._json({"started": False,
+                                   "error": f"no downloaded source named {Path(name).name} — run the pipeline once so it lands in data/raw"}, 404)
+            proc = Handler.procs.get("transcribe")
+            if proc is not None and proc.poll() is None:
+                return self._json({"started": False, "error": "a re-transcription is already running"})
+            logf = _open_log(Path(self.cfg["_paths"]["out"]).parent / "transcribe.log")
+            logf.write(f"\n===== transcribe {src.name} as {model or genre} "
+                       f"{time.strftime('%F %T')} =====\n")
+            logf.flush()
+            cmd = [sys.executable, str(PROJECT / "main.py"), "transcribe", str(src),
+                   "--genre", genre]
+            if model:
+                cmd += ["--model", model]
+            if self.config_path is not None:   # this dashboard's config, not the default
+                cmd += ["--config", str(self.config_path)]
+            p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
+                                 start_new_session=True, cwd=str(PROJECT))
+            _track("transcribe", p)
+            logf.close()
+            return self._json({"started": True, "source": src.name,
+                               "model": model or "genre pick",
+                               "log": "/logs/transcribe.log"})
         if self.path.startswith("/api/clip/") and self.path.endswith("/override"):
             from urllib.parse import unquote
             from .state import State
@@ -2627,7 +3105,7 @@ class Handler(BaseHTTPRequestHandler):
                 cmd.append("--no-zoom")
             p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
                                  start_new_session=True, cwd=str(PROJECT))
-            Handler.procs["recut"] = p
+            _track("recut", p)
             logf.close()
             return self._json({"started": True, "key": key, "log": "/logs/recut.log"})
         if self.path == "/api/setup/creds":
@@ -2720,7 +3198,7 @@ class Handler(BaseHTTPRequestHandler):
                 cmd += ["--account", aid]
             p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
                                  start_new_session=True, cwd=str(PROJECT))
-            Handler.procs["connect"] = p
+            _track("connect", p)
             logf.close()
             return self._json({"started": True, "log": "/logs/connect.log",
                                "note": "your browser is opening the provider's sign-in page"})
@@ -2748,7 +3226,7 @@ class Handler(BaseHTTPRequestHandler):
             p = subprocess.Popen(
                 cmd, stdout=logf, stderr=subprocess.STDOUT,
                 start_new_session=True, cwd=str(PROJECT))
-            Handler.procs["ytauth"] = p
+            _track("ytauth", p)
             logf.close()
             return self._json({"started": True, "log": "/logs/ytauth.log",
                                "note": "a browser window should open to authorize — pick your YouTube account"})
@@ -2777,7 +3255,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "every_h must be a number of hours"}, 400)
             if not 0 <= every <= 168:
                 return self._json({"error": "interval must be 0-168 hours (0 = off)"}, 400)
-            res = _apply_config(self, {"schedule_every_h": every})
+            res = _apply_config(self, {"schedule_every_h": every,
+                                       "schedule_paused": False})
             with _WAKEMUT:
                 _SCHED["every_h"] = every
                 _SCHED["paused"] = False
@@ -2786,22 +3265,50 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"every_h": every, "paused": False,
                                "saved": bool(res.get("saved")),
                                "warning": None if res.get("saved") else res.get("error")})
+        if self.path == "/api/stop":
+            body = self._read_json()
+            try:
+                pid = int(body.get("pid") or 0)
+            except (TypeError, ValueError):
+                pid = None
+            return self._json(_stop_job(str(body.get("name") or ""), self.cfg,
+                                        pid=pid))
+        if self.path == "/api/system":
+            body = self._read_json()
+            on = body.get("enabled")
+            if not isinstance(on, bool):
+                on = str(on).strip().lower() not in ("", "0", "false", "off", "no")
+            res = _apply_config(self, {"system_enabled": on})
+            with _WAKEMUT:
+                if on and _SCHED["every_h"] and not _SCHED["paused"]:
+                    # resume the timer from now instead of firing a catch-up run;
+                    # a deliberate scheduler Pause is a separate switch and stays
+                    _SCHED["next"] = time.time() + _SCHED["every_h"] * 3600
+                _SCHED["wake"].set()
+            return self._json({"saved": bool(res.get("saved")), "enabled": on,
+                               "error": res.get("error") if not res.get("saved") else None})
         if self.path == "/api/sched/pause":
+            res = _apply_config(self, {"schedule_paused": True})
             with _WAKEMUT:
                 _SCHED["paused"] = True
                 _SCHED["wake"].set()
-            return self._json({"paused": True})
+            return self._json({"paused": True, "saved": bool(res.get("saved"))})
         if self.path == "/api/sched/resume":
+            res = _apply_config(self, {"schedule_paused": False})
             with _WAKEMUT:
                 _SCHED["paused"] = False
                 if _SCHED["every_h"]:
                     # re-arm the timer instead of firing an instant catch-up run
                     _SCHED["next"] = time.time() + _SCHED["every_h"] * 3600
                 _SCHED["wake"].set()
-            return self._json({"paused": False, "next_in": _SCHED["every_h"]})
+            return self._json({"paused": False, "next_in": _SCHED["every_h"],
+                               "saved": bool(res.get("saved"))})
         if not self.path.startswith("/api/run/"):
             return self._json({"error": "not found"}, 404)
         what = self.path.rsplit("/", 1)[-1]
+        if what in ("once", "post") and not _system_on(self.cfg):
+            return self._json({"started": False,
+                               "error": "the system is OFF — turn it on (top right) to run or post"})
         return self._json(_spawn(what, self.cfg))
 
 
@@ -2823,16 +3330,16 @@ def _retention_loop(cfg: dict) -> None:
 
 
 def serve(cfg: dict, host: str = "127.0.0.1", port: int = 8787,
-          every_h: float = 0.0, config_path: str | None = None) -> None:
+          every_h: float | None = None, config_path: str | None = None) -> None:
     Handler.cfg = cfg
     Handler.config_path = _config_file(cfg, config_path)
     threading.Thread(target=_retention_loop, args=(cfg,), daemon=True).start()
     # Auto-pilot setting persists in config["schedule"]["every_h"] so a
     # dashboard toggle survives a restart; --every still wins when given.
-    persisted = float((cfg.get("schedule") or {}).get("every_h") or 0)
-    _SCHED["every_h"] = float(every_h or persisted)
+    _init_schedule(cfg, every_h)
     threading.Thread(target=_scheduler_loop, args=(cfg,), daemon=True).start()
     threading.Thread(target=_review_loop, args=(cfg,), daemon=True).start()
+    threading.Thread(target=_run_guard_loop, daemon=True).start()
     if _SCHED["every_h"]:
         print(f"auto-pilot armed: 'once' every {_SCHED['every_h']:g} h "
               "(pause/change it in the dashboard)", flush=True)

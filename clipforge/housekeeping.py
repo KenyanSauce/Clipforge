@@ -15,6 +15,43 @@ import time
 from pathlib import Path
 
 DEFAULT_RAW_KEEP_H = 48.0
+# An abandoned download is not a source: yt-dlp/ffmpeg leave .part files behind
+# when a stream dies (a 2.9 GB one can sit invisible for weeks). Recent ones are
+# left alone because a download in progress resumes from them.
+DEFAULT_PART_KEEP_H = 6.0
+
+
+def prune_partials(cfg: dict, keep_hours: float | None = None) -> dict:
+    """Delete stale .part / .part-Frag* downloads from the raw folder.
+
+    Only files whose mtime is older than storage.partial_keep_hours (default 6)
+    are touched, so an active download is never interrupted. Returns
+    {removed, bytes}.
+    """
+    raw_dir = Path((cfg.get("_paths") or {}).get("raw") or Path(cfg.get("data_dir", "data")) / "raw")
+    if not raw_dir.exists():
+        return {"removed": 0, "bytes": 0}
+    keep_h = float(keep_hours if keep_hours is not None
+                   else ((cfg.get("storage") or {}).get("partial_keep_hours", DEFAULT_PART_KEEP_H) or 0))
+    cutoff = time.time() - keep_h * 3600
+    removed = freed = 0
+    try:
+        candidates = list(raw_dir.rglob("*"))
+    except OSError:
+        return {"removed": 0, "bytes": 0}
+    for f in candidates:
+        if not f.is_file() or ".part" not in f.name:
+            continue
+        try:
+            if f.stat().st_mtime >= cutoff:
+                continue
+            size = f.stat().st_size
+            f.unlink()
+            removed += 1
+            freed += size
+        except OSError:
+            continue
+    return {"removed": removed, "bytes": freed}
 
 
 def _targets(cfg: dict, targets: list[str] | None) -> list[str]:
@@ -121,7 +158,10 @@ def prune_asr_cache(cfg: dict, keep_days: float = 30.0) -> int:
 def run(cfg: dict, st, targets: list[str] | None = None) -> dict:
     """All passes; returns what happened (for the log line)."""
     raw = prune_raw(cfg, st, targets)
+    parts = prune_partials(cfg)
     compacted = compact_state(st)
     cached = prune_asr_cache(cfg)
     return {"raw_removed": raw["removed"], "mb_freed": round(raw["bytes"] / (1024 * 1024), 1),
+            "partial_removed": parts["removed"],
+            "partial_mb": round(parts["bytes"] / (1024 * 1024), 1),
             "compacted": compacted, "asr_pruned": cached}

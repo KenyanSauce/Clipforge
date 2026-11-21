@@ -184,11 +184,108 @@ class ImpactLogTests(unittest.TestCase):
         self.assertEqual(len(lines), H.IMPACT_KEEP)
         self.assertIn("s%d.mp4" % (H.IMPACT_KEEP + 9), lines[-1])
 
+    def test_the_trend_runs_oldest_to_newest(self):
+        from clipforge.webui import _recent_impact
+        for i in range(3):
+            H._record_impact(self.path, {"at": f"2026-11-17T10:0{i}:00",
+                                         "source": f"s{i}.mp4", "genre": "auto",
+                                         "asr": {"model": "base", "cached": i > 0},
+                                         "ai": {"moved": i, "scored": 10}})
+        im = _recent_impact(self.dir)
+        self.assertEqual([t["source"] for t in im["trend"]],
+                         ["s0.mp4", "s1.mp4", "s2.mp4"])
+        self.assertEqual([t["cached"] for t in im["trend"]],
+                         [False, True, True])
+        self.assertEqual([t["moved"] for t in im["trend"]], [0, 1, 2])
+
+    def test_local_sources_are_offered_with_their_genre(self):
+        from clipforge.webui import _recent_impact
+        raw = self.dir / "raw"
+        raw.mkdir()
+        (raw / "yt_x.mp4").write_bytes(b"x")
+        (self.dir / "out").mkdir()
+        H._record_impact(self.path, {"at": "now", "source": "yt_x.mp4",
+                                     "genre": "sitcom"})
+        cfg = {"_paths": {"data": self.dir, "raw": raw, "out": self.dir / "out"}}
+        im = _recent_impact(self.dir, cfg)
+        self.assertEqual(im["sources"], [{"name": "yt_x.mp4", "genre": "sitcom"}])
+
     def test_an_unwritable_path_does_not_break_a_render(self):
         blocker = self.dir / "file"
         blocker.write_text("x")
         H._record_impact(blocker / "impact.jsonl", {"at": "now"})   # no raise
         self.assertEqual(len(self.path.read_text() if self.path.exists() else ""), 0)
+
+
+class RetranscribeTests(unittest.TestCase):
+    """Re-hear one source with a chosen model, regardless of what was cached."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.src = self.dir / "episode.mp4"
+        self.src.write_bytes(b"video bytes")
+        self.out = self.dir / "out"
+        self.out.mkdir()
+
+    def _fake_whisper(self, transcript="first line. second line. third line."):
+        class FakeModel:
+            calls = []
+
+            def __init__(self, size, device="cpu", compute_type="int8"):
+                self.size = size
+                FakeModel.calls.append(size)
+
+            def transcribe(self, path, **opts):
+                def segments():
+                    yield mock.Mock(start=0.0, end=9.0, text=transcript, words=None)
+                return segments(), mock.Mock(duration=9.0)
+        return FakeModel
+
+    def test_the_chosen_model_writes_a_cache_highlights_will_use(self):
+        import sys
+        fake = self._fake_whisper()
+        with mock.patch.dict(sys.modules, {"faster_whisper":
+                               mock.Mock(WhisperModel=fake)}):
+            res = H.retranscribe(str(self.src), "small",
+                                 whisper_cfg={"model": "base"},
+                                 out_dir=str(self.out))
+        self.assertEqual(res["model"], "small")
+        self.assertFalse(res["replaced"])
+        key = H._transcript_key(str(self.src), "small", "int8",
+                                {"vad_filter": True, "word_timestamps": False})
+        self.assertIsNotNone(H._transcript_read(self.out.parent / "asr_cache", key))
+
+    def test_no_model_uses_the_genre_pick(self):
+        import sys
+        fake = self._fake_whisper()
+        with mock.patch.dict(sys.modules, {"faster_whisper":
+                               mock.Mock(WhisperModel=fake)}):
+            res = H.retranscribe(str(self.src), None, genre="sitcom",
+                                 whisper_cfg={"model": "base",
+                                              "by_genre": {"sitcom": "medium"}},
+                                 out_dir=str(self.out))
+        self.assertEqual(res["model"], "medium")
+
+    def test_a_second_pass_says_it_replaced_the_cache(self):
+        import sys
+        fake = self._fake_whisper()
+        with mock.patch.dict(sys.modules, {"faster_whisper":
+                               mock.Mock(WhisperModel=fake)}):
+            H.retranscribe(str(self.src), "base", out_dir=str(self.out))
+            again = H.retranscribe(str(self.src), "base", out_dir=str(self.out))
+        self.assertTrue(again["replaced"])
+
+    def test_a_bad_model_raises_so_the_caller_can_report_it(self):
+        import sys
+
+        class Boom:
+            def __init__(self, *a, **k):
+                raise ValueError("unknown model")
+        with mock.patch.dict(sys.modules, {"faster_whisper":
+                               mock.Mock(WhisperModel=Boom)}):
+            with self.assertRaises(ValueError):
+                H.retranscribe(str(self.src), "huge", out_dir=str(self.out))
 
 
 if __name__ == "__main__":

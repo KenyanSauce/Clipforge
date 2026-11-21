@@ -50,6 +50,15 @@ class RankTests(unittest.TestCase):
             self.assertIsNone(scoring.rank(["a"], {**CFG, "enabled": False}))
             post.assert_not_called()
 
+    def test_a_thinking_model_with_no_answer_says_so(self):
+        body = {"choices": [{"message": {"content": "",
+                                            "reasoning_content": "let me think about this…"}}]}
+        why: dict = {}
+        with mock.patch.object(scoring.creds, "get", return_value="k"), \
+             mock.patch.object(scoring, "_post", return_value=body):
+            self.assertIsNone(scoring.rank(["a", "b"], CFG, why=why))
+        self.assertIn("thinking model", why["error"])
+
     def test_a_failed_request_falls_back(self):
         with mock.patch.object(scoring.creds, "get", return_value="k"), \
              mock.patch.object(scoring, "_post", side_effect=OSError("down")):
@@ -88,6 +97,52 @@ class RankTests(unittest.TestCase):
             scoring.rank(["a"], cfg)
             self.assertGreater(post.call_args.kwargs["timeout"], scoring.TIMEOUT)
 
+    def test_a_probe_reports_the_answer_and_how_long_it_took(self):
+        with mock.patch.object(scoring.creds, "get", return_value="k"), \
+             mock.patch.object(scoring, "_post", return_value=reply("[6, 3]")):
+            got = scoring.probe(CFG)
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["model"], "m")
+        self.assertEqual(got["scores"], [6.0, 3.0])
+        self.assertGreaterEqual(got["seconds"], 0)
+
+    def test_a_probe_works_even_before_ranking_is_enabled(self):
+        # the whole point is to prove a new model before turning the pipeline on
+        with mock.patch.object(scoring.creds, "get", return_value="k"), \
+             mock.patch.object(scoring, "_post", return_value=reply("[8, 2]")) as post:
+            got = scoring.probe({**CFG, "enabled": False})
+            post.assert_called_once()
+        self.assertTrue(got["ok"])
+
+    def test_a_probe_says_why_it_failed_without_raising(self):
+        with mock.patch.object(scoring.creds, "get", return_value="k"), \
+             mock.patch.object(scoring, "_post", side_effect=OSError("down")):
+            got = scoring.probe(CFG)
+        self.assertFalse(got["ok"])
+        self.assertIn("m: down", got["error"])
+        self.assertIn("did not answer", got["error"])
+
+    def test_a_timeout_points_at_the_model_not_the_network(self):
+        import requests
+        with mock.patch.object(scoring.creds, "get", return_value="k"), \
+             mock.patch.object(scoring, "_post", side_effect=requests.Timeout()):
+            got = scoring.probe(CFG)
+        self.assertFalse(got["ok"])
+        self.assertIn("may still be loading", got["error"])
+
+    def test_a_missing_model_is_reported_as_a_404(self):
+        class Resp:
+            status_code = 404
+            text = '{"error":"model not found"}'
+        import requests
+        err = requests.HTTPError(response=Resp())
+        with mock.patch.object(scoring.creds, "get", return_value="k"), \
+             mock.patch.object(scoring, "_post", side_effect=err):
+            got = scoring.probe(CFG)
+        self.assertFalse(got["ok"])
+        self.assertIn("404", got["error"])
+        self.assertIn("installed", got["error"])
+
     def test_the_picker_lists_what_the_endpoint_serves(self):
         # OpenAI-compatible /models: names, and sizes merged in for a local host
         def fake(url, headers, timeout=6):
@@ -100,6 +155,46 @@ class RankTests(unittest.TestCase):
         self.assertEqual([m["id"] for m in got["models"]], ["big:8b", "small:1b"])
         self.assertEqual(got["models"][0]["size"], 4_000_000_000)
 
+    def test_a_detailed_local_listing_marks_thinking_models_and_context(self):
+        def fake_get(url, headers, timeout=6):
+            if url.endswith("/models"):
+                return {"data": [{"id": "lfm3:1.7b"}, {"id": "llama3.2:1b"}]}
+            return {"models": [{"name": "lfm3:1.7b", "size": 1_100_000_000},
+                               {"name": "llama3.2:1b", "size": 1_300_000_000}]}
+
+        def fake_post(url, payload, headers, timeout=2):
+            self.assertTrue(url.endswith("/api/show"))
+            if payload["model"].startswith("lfm3"):
+                return {"capabilities": ["completion", "thinking"],
+                        "model_info": {"llama.context_length": 4096}}
+            return {"capabilities": ["completion"],
+                    "model_info": {"llama.context_length": 131072}}
+
+        with mock.patch.object(scoring, "_get", side_effect=fake_get), \
+             mock.patch.object(scoring, "_post", side_effect=fake_post):
+            got = scoring.list_models({"base_url": "http://127.0.0.1:11434/v1"}, detail=True)
+        rows = {m["id"]: m for m in got["models"]}
+        self.assertTrue(rows["lfm3:1.7b"]["thinking"])
+        self.assertEqual(rows["lfm3:1.7b"]["ctx"], 4096)
+        self.assertFalse(rows["llama3.2:1b"]["thinking"])
+        self.assertEqual(rows["llama3.2:1b"]["ctx"], 131072)
+
+    def test_a_show_failure_leaves_the_listing_intact(self):
+        with mock.patch.object(scoring, "_get",
+                               return_value={"data": [{"id": "m:1b"}]}), \
+             mock.patch.object(scoring, "_post", side_effect=OSError("no /api/show")):
+            got = scoring.list_models({"base_url": "http://127.0.0.1:11434/v1"}, detail=True)
+        self.assertEqual(got["models"][0]["id"], "m:1b")
+        self.assertFalse(got["models"][0]["thinking"])
+        self.assertEqual(got["models"][0]["ctx"], 0)
+
+    def test_detail_is_off_by_default(self):
+        with mock.patch.object(scoring, "_get",
+                               return_value={"data": [{"id": "m:1b"}]}), \
+             mock.patch.object(scoring, "_post") as post:
+            scoring.list_models({"base_url": "http://127.0.0.1:11434/v1"})
+            post.assert_not_called()
+
     def test_a_bare_ollama_is_asked_on_its_own_api(self):
         with mock.patch.object(scoring, "_get",
                                return_value={"models": [{"name": "qwen3.5:4b"}]}) as get:
@@ -108,10 +203,47 @@ class RankTests(unittest.TestCase):
         self.assertTrue(get.call_args[0][0].endswith("/api/tags"))
 
     def test_an_offline_endpoint_reports_a_reason_not_an_exception(self):
-        with mock.patch.object(scoring, "_get", side_effect=OSError("connection refused")):
+        with mock.patch.object(scoring, "_get", side_effect=OSError("connection refused")), \
+             mock.patch.object(scoring, "_cli_models", return_value=[]):
             got = scoring.list_models({"base_url": "http://127.0.0.1:9/v1"}, timeout=0.5)
         self.assertEqual(got["models"], [])
         self.assertIn("refused", got["error"])
+
+    def test_installed_models_are_listed_when_the_server_is_stopped(self):
+        # the CLI reads the models on disk, so the picker still works offline
+        with mock.patch.object(scoring, "_get", side_effect=OSError("connection refused")), \
+             mock.patch.object(scoring, "_cli_models",
+                               return_value=[{"id": "gemma3:4b", "size": 3_300_000_000}]):
+            got = scoring.list_models({"base_url": "http://127.0.0.1:11434/v1"})
+        self.assertEqual([m["id"] for m in got["models"]], ["gemma3:4b"])
+        self.assertIn("installed on this machine", got["note"])
+        self.assertIn("refused", got["note"])
+
+    def test_the_ollama_cli_list_is_parsed(self):
+        out = ("NAME            ID    SIZE      MODIFIED\n"
+               "qwen3:8b        abc   4.7 GB    2 days ago\n"
+               "gemma3:latest   def   900 MB    3 weeks ago\n\n")
+        done = mock.Mock(stdout=out)
+        with mock.patch.object(scoring.shutil, "which", return_value="/usr/bin/ollama"), \
+             mock.patch.object(scoring.subprocess, "run", return_value=done):
+            rows = scoring._cli_models()
+        self.assertEqual([r["id"] for r in rows], ["gemma3:latest", "qwen3:8b"])
+        self.assertEqual(rows[1]["size"], 4_700_000_000)
+        self.assertEqual(rows[0]["size"], 900_000_000)
+
+    def test_a_cloud_endpoint_never_borrows_the_local_model_list(self):
+        # Gemini's compatibility URL does not end in /v1, so it reaches the
+        # second attempt; the machine's own Ollama models must not appear there.
+        with mock.patch.object(scoring, "_get", side_effect=OSError("404")), \
+             mock.patch.object(scoring, "_cli_models",
+                               return_value=[{"id": "qwen3:8b", "size": 0}]):
+            got = scoring.list_models({"base_url": "https://generativelanguage.googleapis.com/v1beta/openai"})
+        self.assertEqual(got["models"], [])
+        self.assertIn("404", got["error"])
+
+    def test_no_ollama_cli_is_not_an_error(self):
+        with mock.patch.object(scoring.shutil, "which", return_value=None):
+            self.assertEqual(scoring._cli_models(), [])
 
     def test_a_cloud_endpoint_is_never_asked_for_ollama_tags(self):
         # a 404 on api.openai.com/api/tags hides the real answer: no listing
