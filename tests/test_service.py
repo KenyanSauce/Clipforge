@@ -56,6 +56,26 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(any(c[:2] == ["loginctl", "enable-linger"] for c in self.calls),
                         "must enable linger, or the dashboard only starts after a login")
 
+    def test_install_wires_the_health_timer(self):
+        with mock.patch.object(service, "_run", self._fake_run), \
+             mock.patch.object(sys, "platform", "linux"):
+            self.assertEqual(service.install(8787, 0), 0)
+        svc = self.tmp / ".config/systemd/user/clipforge-health.service"
+        timer = self.tmp / ".config/systemd/user/clipforge-health.timer"
+        self.assertIn(" main.py healthcheck", svc.read_text())
+        self.assertIn("Type=oneshot", svc.read_text())
+        self.assertIn("OnUnitActiveSec=5min", timer.read_text())
+        self.assertIn(["systemctl", "--user", "enable", "--now", "clipforge-health.timer"],
+                      self.calls)
+
+    def test_uninstall_removes_the_health_timer_too(self):
+        with mock.patch.object(service, "_run", self._fake_run), \
+             mock.patch.object(sys, "platform", "linux"):
+            service.install(8787, 0)
+            self.assertEqual(service.uninstall(), 0)
+        self.assertFalse((self.tmp / ".config/systemd/user/clipforge-health.service").exists())
+        self.assertFalse((self.tmp / ".config/systemd/user/clipforge-health.timer").exists())
+
     def test_status_then_uninstall_removes_it(self):
         with mock.patch.object(service, "_run", self._fake_run), \
              mock.patch.object(sys, "platform", "linux"):

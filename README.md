@@ -681,6 +681,35 @@ mark and can stop them the same way, sending SIGTERM to the job and its children
 small guard thread for itself, so `system.max_run_hours` holds on a CI box or an
 SSH session with no dashboard at all; the dashboard watchdog adds the stop
 reason to the card and can end a run before the limit.
+
+Stop one from any terminal with the same reach — dashboard running or not:
+
+```bash
+python main.py stop            # list what is running
+python main.py stop once       # stop that job (and its ffmpeg/yt-dlp children)
+python main.py stop --all      # stop everything
+```
+
+It signals only pids listed in `data/running.json`, so it can never hit an
+unrelated process (or itself), and it records *stopped by you* in the job's
+log, the jobs card and `data/stopped.json`, exactly like the dashboard button.
+
+**Is the dashboard alive?** It writes `data/heartbeat.json` every 30 s, and
+`python main.py status` reads that stamp: a live dashboard shows
+`dashboard    running (pid …, last beat 4s ago)`, a dead or missing one shows
+`NOT RUNNING — nothing auto-runs` (the scheduler, auto-stop watchdog and review
+approvals all live in it). The same check runs unattended:
+
+```bash
+python main.py healthcheck           # exit 0 = alive, 1 = down
+python main.py healthcheck --no-alert  # report only
+```
+
+A beat older than five minutes counts as down, and it sends one alert
+(`dashboard-down`, at most once per 6 h) when `alerts.webhook_url` is set — so
+a dashboard that stays down is one phone message, not silence. `service install`
+on Linux also installs `clipforge-health.timer` to run this every five minutes;
+on macOS/Windows put the same command in cron or Task Scheduler.
 Run logs auto-rotate past ~400KB. Nothing posts from the UI without tokens —
 it runs exactly what the CLI runs.
 
@@ -882,9 +911,15 @@ anyone logs in** — `service status` states this explicitly:
 installed: /home/you/.config/systemd/user/clipforge.service
 running: active
 starts at login: yes
+health check: every 5 min
 starts at boot without a login: yes
 survives closing the terminal or agent: yes — systemd owns it, not your shell
 ```
+
+On Linux `install` also writes `clipforge-health.service` + `.timer`, which run
+`python main.py healthcheck` every five minutes: if the dashboard stops beating
+for five minutes, one webhook alert says so (see **Is the dashboard alive?**
+above). `service uninstall` removes the timer with the unit.
 
 If you move the project folder, run `service install` again (the unit records
 the absolute interpreter path). `service install` without `--every` keeps the

@@ -73,6 +73,42 @@ def launchd_plist(port: int, every_h: float, host: str = "127.0.0.1") -> str:
 """
 
 
+HEALTH = "clipforge-health"
+
+
+def health_paths() -> tuple[Path, Path]:
+    """(service, timer) for the dashboard health check (systemd only)."""
+    base = Path.home() / ".config" / "systemd" / "user"
+    return base / f"{HEALTH}.service", base / f"{HEALTH}.timer"
+
+
+def health_service_unit() -> str:
+    exe = " ".join([f'"{_py()}"', "main.py", "healthcheck"])
+    return f"""[Unit]
+Description=ClipForge dashboard health check
+
+[Service]
+Type=oneshot
+WorkingDirectory={ROOT}
+ExecStart={exe}
+"""
+
+
+def health_timer_unit() -> str:
+    return f"""[Unit]
+Description=Check the ClipForge dashboard every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit={HEALTH}.service
+
+[Install]
+WantedBy=timers.target
+"""
+
+
 def unit_path() -> Path:
     if sys.platform.startswith("win"):
         return Path("schtasks")  # not a file; kept so callers can branch
@@ -131,6 +167,17 @@ def install(port: int = 8787, every_h: float = 0.0, host: str = "127.0.0.1") -> 
               "from a real login, or use `python main.py serve --detach` + cron.")
         return 1
     print(f"Installed {path} — ClipForge starts at login and restarts if it stops.")
+    # The scheduler lives inside the dashboard, so a dashboard that stays down
+    # is a silently paused ClipForge. A timer runs `healthcheck`, which reads
+    # the heartbeat file and sends one alert (webhook) when the beats stop.
+    hsvc, htimer = health_paths()
+    hsvc.write_text(health_service_unit(), encoding="utf-8")
+    htimer.write_text(health_timer_unit(), encoding="utf-8")
+    _run(["systemctl", "--user", "daemon-reload"])
+    hcode, hout = _run(["systemctl", "--user", "enable", "--now", f"{HEALTH}.timer"])
+    print("Health alert: every 5 min" + (" — one message when the dashboard stops."
+                                         if hcode == 0 else
+                                         f" — timer NOT enabled ({hout or 'systemctl failed'})."))
     # Linger keeps the *user* systemd instance alive after logout, so the
     # dashboard is up at boot without anyone logging in first.
     code, out = _run(["loginctl", "enable-linger", _user()])
@@ -151,6 +198,13 @@ def uninstall() -> int:
         _run(["launchctl", "unload", "-w", str(path)])
     else:
         _run(["systemctl", "--user", "disable", "--now", f"{NAME}.service"])
+        hsvc, htimer = health_paths()
+        _run(["systemctl", "--user", "disable", "--now", f"{HEALTH}.timer"])
+        for extra in (hsvc, htimer):
+            try:
+                extra.unlink(missing_ok=True)
+            except OSError:
+                pass
         _run(["systemctl", "--user", "daemon-reload"])
     if not path.exists():
         print("nothing installed")
@@ -181,6 +235,9 @@ def status() -> int:
     enabled, _ = _run(["systemctl", "--user", "is-enabled", f"{NAME}.service"])
     print("starts at login: " + ("yes" if enabled == 0
           else "NO — run `python main.py service install`"))
+    hcode, hout = _run(["systemctl", "--user", "is-active", f"{HEALTH}.timer"])
+    print("health check: " + ("every 5 min" if hcode == 0 else
+                             "NOT installed — re-run `python main.py service install`"))
     linger, linger_out = _run(["loginctl", "show-user", _user(), "-p", "Linger"])
     long_lived = linger == 0 and linger_out.strip().endswith("yes")
     print("starts at boot without a login: " + ("yes" if long_lived

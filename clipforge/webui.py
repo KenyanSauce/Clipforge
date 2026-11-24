@@ -20,7 +20,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import publishing, runlock
+from . import heartbeat, publishing, runlock, stops
 
 PROJECT = Path(__file__).resolve().parent.parent
 
@@ -197,7 +197,7 @@ def _open_log(path: Path):
 _PROC_STARTED: dict[str, float] = {}
 # name -> {"at": timestamp, "reason": ...}. Recent stops are shown in the jobs
 # card so "the run vanished" always has a visible cause.
-_STOPPED: dict[str, dict] = {}
+_STOPPED: dict[str, dict] = stops.MEM
 # Every job the dashboard can spawn. A stop request is limited to these names
 # so an endpoint call can never signal an arbitrary process.
 STOPPABLE = ("once", "post", "doctor", "results", "pull", "reclip", "recut",
@@ -252,73 +252,25 @@ def _external_jobs(cfg: dict | None) -> list[dict]:
     return [e for e in runlock.running(cfg) if e["pid"] not in owned]
 
 
-STOP_KEEP_S = 2 * 3600   # how long a stop reason stays in the card
+STOP_KEEP_S = stops.KEEP_S   # how long a stop reason stays in the card
 
 
 def _stop_file(cfg: dict | None) -> Path | None:
-    try:
-        return Path(cfg["_paths"]["data"]) / "stopped.json"
-    except (KeyError, TypeError):
-        return None
+    return stops.file(cfg)
 
 
 def _read_stop_file(cfg: dict | None) -> dict:
-    p = _stop_file(cfg)
-    if p is None:
-        return {}
-    try:
-        data = json.loads(p.read_text())
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    return stops.read(cfg)
 
 
 def _note_stop(name: str, reason: str, cfg: dict | None = None) -> None:
     """Remember a stop in memory *and* on disk, so a dashboard restart keeps it."""
-    now = time.time()
-    rec = {"at": now, "reason": reason}
-    _STOPPED[name] = rec
-    p = _stop_file(cfg)
-    if p is None:
-        return
-    data: dict[str, dict] = {}
-    for k, v in _read_stop_file(cfg).items():
-        if not isinstance(v, dict):
-            continue
-        try:
-            if now - float(v.get("at") or 0) < STOP_KEEP_S:
-                data[k] = v
-        except (TypeError, ValueError):
-            continue
-    data[name] = rec
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(data, sort_keys=True))
-        os.replace(tmp, p)
-    except OSError:
-        pass
+    stops.note(cfg, name, reason)
 
 
 def _stopped_state(max_age: float = STOP_KEEP_S, cfg: dict | None = None) -> dict:
     """Stops from the last couple of hours, so the jobs card can explain them."""
-    now = time.time()
-    records = _read_stop_file(cfg)
-    records.update(_STOPPED)   # this process's newest reasons win
-    out: dict[str, dict] = {}
-    for name, rec in list(records.items()):
-        if not isinstance(rec, dict):
-            continue
-        try:
-            age = now - float(rec.get("at") or 0)
-        except (TypeError, ValueError):
-            continue
-        if age > max_age:
-            _STOPPED.pop(name, None)
-            continue
-        out[name] = {"seconds": max(0, int(age)),
-                     "reason": str(rec.get("reason") or "stopped")}
-    return out
+    return stops.state(max_age, cfg)
 
 
 def _log_stop(cfg: dict | None, name: str, reason: str) -> None:
@@ -3392,6 +3344,9 @@ def serve(cfg: dict, host: str = "127.0.0.1", port: int = 8787,
           every_h: float | None = None, config_path: str | None = None) -> None:
     Handler.cfg = cfg
     Handler.config_path = _config_file(cfg, config_path)
+    # One beat now and one every 30 s: status and healthcheck use it to tell
+    # "the dashboard is up" from "the scheduler quietly died" without a port.
+    heartbeat.beat(cfg, port=port)
     threading.Thread(target=_retention_loop, args=(cfg,), daemon=True).start()
     # Auto-pilot setting persists in config["schedule"]["every_h"] so a
     # dashboard toggle survives a restart; --every still wins when given.

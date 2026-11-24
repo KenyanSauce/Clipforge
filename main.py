@@ -21,7 +21,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 from clipforge.config import load_config, ensure_dirs
 from clipforge.state import State
 from clipforge import (accounts, alerts, discover, housekeeping, learn, publishing,
-                       quality, tokens, watchdog, fetch as F, edit as E, subtitles as S)
+                       quality, stops, tokens, watchdog, fetch as F, edit as E,
+                       subtitles as S)
 from clipforge.caption import caption_for
 from clipforge.posters import POSTERS
 
@@ -201,6 +202,74 @@ def cmd_alert_test(cfg: dict) -> int:
     print("alert sent — check your phone" if ok else
           "alert NOT sent — the endpoint refused it (see the line above)")
     return 0 if ok else 1
+
+
+def cmd_stop(cfg: dict, name: str = "", all_: bool = False) -> int:
+    """Stop a registered run from any terminal, dashboard running or not.
+
+    The same registry the dashboard uses, so a run started here and a run
+    started from the web UI are both reachable; only a pid listed in the
+    registry is ever signalled.
+    """
+    from clipforge import runlock
+    running = runlock.running(cfg)
+    if not running:
+        print("nothing is running")
+        return 1
+    if not all_ and not name:
+        print("running:")
+        for e in running:
+            print(f"  {e['name']:<12} pid {e['pid']:<8} "
+                  f"{int(max(0, time.time() - e['started']) // 60)}m")
+        print("stop one with:  python main.py stop <name>")
+        return 0
+    targets = running if all_ else [e for e in running if e["name"] == name]
+    if not targets:
+        names = ", ".join(sorted({e['name'] for e in running}))
+        print(f"no running job named {name!r} (running: {names})")
+        return 1
+    for e in targets:
+        if runlock.stop(cfg, e["pid"], grace=8.0):
+            stops.note(cfg, e["name"], "stopped by you")
+            runlock.log_stop(cfg, e["name"], "stopped by you")
+            print(f"stopped {e['name']} (pid {e['pid']})")
+        else:
+            print(f"{e['name']} (pid {e['pid']}) had already exited")
+    return 0
+
+
+def cmd_healthcheck(cfg: dict, alert: bool = True) -> int:
+    """Say whether the dashboard is alive; alert once when it is not.
+
+    Meant for cron or a systemd timer. The dashboard restarts itself under
+    systemd, so a single missed beat is normal; the file is only "stale" after
+    five minutes, and the alert key is rate limited so a long outage is one
+    message, not one every five minutes.
+    """
+    from clipforge import heartbeat
+    info = heartbeat.status(cfg)
+    if info["alive"]:
+        print(f"dashboard is running (pid {info['pid'] or '?'}, "
+              f"last beat {info['age_s']}s ago)")
+        return 0
+    age = info["age_s"]
+    seen = "never seen" if age is None else f"last beat {age // 60}m ago"
+    print(f"dashboard is NOT running ({seen}) — auto-pilot, the watchdog "
+          "and review approvals are paused")
+    if not alert:
+        return 1
+    url = ((cfg.get("alerts") or {}).get("webhook_url") or "").strip()
+    if not url:
+        print("no alerts.webhook_url set — this check only prints")
+        return 1
+    st = State(cfg["_paths"]["state"])
+    sent = alerts.notify(
+        cfg, st, "dashboard-down", "ClipForge: dashboard is down",
+        f"No dashboard heartbeat ({seen}). Auto-pilot and the watchdog are "
+        "paused. Start it with `python main.py service install` (or `serve`).")
+    print("alert sent — check your phone" if sent else
+          "alert suppressed (already sent in the last 6h, or the endpoint refused it)")
+    return 1
 
 
 def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
@@ -943,6 +1012,15 @@ def main() -> int:
     p = ap.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("results", help="collect engagement metrics for posted clips, show winners")
+    sp = sub.add_parser("stop", help="stop a running job from this terminal (dashboard or CLI)")
+    sp.add_argument("name", nargs="?", default="",
+                    help="job name, e.g. once — omit to list what is running")
+    sp.add_argument("--all", action="store_true", help="stop every registered run")
+    sp.add_argument("--config", default=None)
+    hc = sub.add_parser("healthcheck", help="alert when the dashboard heartbeat stops "
+                                             "(for cron or a systemd timer)")
+    hc.add_argument("--no-alert", action="store_true", help="only report, do not notify")
+    hc.add_argument("--config", default=None)
     sub.add_parser("post", help="post pending clips now (approve-gated in manual publishing mode)")
     rp = sub.add_parser("reclip", help="winners loop: cut more highlights from a winning clip's source")
     rp.add_argument("key", help="state key of the winning clip, e.g. yt:abc123#hl01")
@@ -1086,6 +1164,10 @@ def main() -> int:
         return cmd_once(cfg, args.limit, not args.no_post, args.max_posts, args.force)
     if args.cmd == "alert-test":
         return cmd_alert_test(cfg)
+    if args.cmd == "stop":
+        return cmd_stop(cfg, args.name, args.all)
+    if args.cmd == "healthcheck":
+        return cmd_healthcheck(cfg, alert=not args.no_alert)
     if args.cmd == "connect":
         return cmd_connect(args)
     if args.cmd == "desktop":

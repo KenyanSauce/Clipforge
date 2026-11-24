@@ -8,7 +8,7 @@ form another program can parse.
 import time
 from pathlib import Path
 
-from . import runlock
+from . import heartbeat, runlock
 from .config import max_run_hours
 from .state import State
 
@@ -96,6 +96,7 @@ def summarize(cfg: dict, now: float | None = None) -> dict:
         "sources": len((cfg.get("sources") or {}).get("whitelist") or []),
         "last_run_h": _log_age("once"),
         "last_post_h": _log_age("post"),
+        "dashboard": heartbeat.status(cfg, now),
         "cli_runs": [{"name": r["name"], "pid": r["pid"],
                       "seconds": max(0, int(now - r["started"]))}
                      for r in runlock.running(cfg) if r.get("source") == "cli"],
@@ -135,10 +136,19 @@ def render(s: dict) -> str:
     lines.append(f"  system       {'ON' if s['system_on'] else 'OFF — nothing runs or posts'}"
                  f" · {s['mode']} publishing"
                  + (f" · review {s['review_minutes']:g}m" if s['review_minutes'] else ""))
+    dash = s.get("dashboard") or {}
+    if dash.get("alive"):
+        lines.append(f"  dashboard    running (pid {dash['pid'] or '?'}, "
+                     f"last beat {_dur(int(dash['age_s'] or 0))} ago)")
+    else:
+        seen = ("never seen" if dash.get("age_s") is None
+                else f"last beat {_dur(int(dash['age_s']))} ago")
+        lines.append(f"  dashboard    NOT RUNNING ({seen}) — nothing auto-runs")
     if s["every_h"]:
         lines.append(f"  auto-pilot   every {s['every_h']:g}h"
                      + (" · PAUSED" if s["paused"] else "")
-                     + " (the dashboard owns the timer)")
+                     + (" (the dashboard runs it)" if dash.get("alive")
+                        else " — but the dashboard is down, so it will not fire"))
     else:
         lines.append("  auto-pilot   off (manual runs only)")
     lines.append("  auto-stop    " + (f"a job still running after {s['max_run_hours']:g}h is stopped"
