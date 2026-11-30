@@ -424,7 +424,6 @@ def auto_pick(cfg: dict | None, task: str = "rank",
     # A model that *is* installed but cannot hold the task's prompt is not a
     # candidate, even if it is the largest one on disk.
     fitting = [m for m in candidates if fits(m)] or candidates
-    sized = {str(m["id"]): int(m.get("size") or 0) for m in fitting}
 
     # Measured beats guessed: `models --compare` actually ran this task, so its
     # winner is a better answer than "the biggest model that did not think".
@@ -433,6 +432,10 @@ def auto_pick(cfg: dict | None, task: str = "rank",
     def stem(name) -> str:
         s = str(name or "").strip().lower()
         return s[:-7] if s.endswith(":latest") else s
+
+    # Keyed by stem too: a measured row saved without its tag must still find
+    # the model's size instead of sorting as a 0 GB model.
+    sized = {stem(m["id"]): int(m.get("size") or 0) for m in fitting}
 
     installed = {stem(m["id"]): str(m["id"]) for m in fitting}
     measured = [r for r in _measured(cfg, task)
@@ -446,7 +449,7 @@ def auto_pick(cfg: dict | None, task: str = "rank",
         else:
             # No objective quality score for the others; keep the capacity
             # prior, using speed only to break a tie.
-            measured.sort(key=lambda r: (sized.get(str(r["model"]), 0),
+            measured.sort(key=lambda r: (sized.get(stem(r["model"]), 0),
                                          -float(r.get("seconds") or 1e9)),
                           reverse=True)
         pick = measured[0]

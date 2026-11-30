@@ -1089,6 +1089,13 @@ async function refresh(){
       ${gp.filter(p=>p.top[0]).map(p=>{const acct=(p.accounts||[]).find(a=>a.account===p.top[0].account);
         return `<div class="empty">${esc(p.platform)} best${acct?` · <b>${esc(acct.label)}</b>`:''}: <b class="mono">${esc(p.top[0].key)}</b>
         — ${p.top[0].views.toLocaleString()} views · ${Math.round(p.top[0].per_day).toLocaleString()}/day${p.top[0].hook?` · “${esc(p.top[0].hook)}”`:''}</div>`;}).join('')}
+      ${(g.copy||[]).length ? `<div class="empty" style="margin-top:8px">copy A/B (views/day per title):</div>
+        <table><tr><th>Title</th><th>Variant</th><th>Platform</th><th>Posts</th><th>Views/day</th></tr>
+        ${(g.copy||[]).filter(v=>v.sample||v.title).slice(0,6).map(v=>{const w=(g.copy_winners||{})[v.platform];
+          const won=w&&w.variant===v.variant&&(w.sample||'')===(v.sample||'');
+          return `<tr><td>“${esc(v.sample||v.title||'')}”${won?' <span class="chip return">winner</span>':''}</td>
+            <td>${v.variant+1}</td><td>${esc(v.platform)}</td><td>${v.posts}</td>
+            <td style="text-align:right">${Math.round(v.per_day).toLocaleString()}</td></tr>`;}).join('')}</table>` : ''}
       ${(g.recommend||[]).length ? `<div class="empty" style="margin-top:8px">what to cut next:</div>` +
         (g.recommend||[]).map(r=>`<div class="row"><span class="chip return">→</span><span class="empty" style="flex:1">${esc(r)}</span></div>`).join('') : ''}`
       : `<div class="empty">Nothing measured yet — post a few clips, then <b>Collect results</b>. Followers are read from YouTube/TikTok on the same run.</div>`;
@@ -1237,7 +1244,7 @@ function renderTrends(s){
   const ideas = t.topics || [];
   // Rows that are already sources should not offer "+ source" again.
   const srcUrls = new Set(((lastState && lastState.config && lastState.config.whitelist) || [])
-    .map(w=> typeof w==='string' ? w : ((w && w.url) || '')));
+    .map(w=> srcKey(typeof w==='string' ? w : ((w && w.url) || ''))));
   const reuse = {};
   (t.reuse||[]).forEach(r=>{ reuse[r.topic] = r; });
   // Say where the ideas came from: a model answer reads differently from the
@@ -1262,7 +1269,7 @@ function renderTrends(s){
     ideas.map((i,idx)=>{
       const r = reuse[i.topic];
       const srcUrl = 'ytsearch5:' + (((i.queries || [])[0] || i.topic || '').trim());
-      const isSrc = srcUrls.has(srcUrl);
+      const isSrc = srcUrls.has(srcKey(srcUrl));
       const cc = !r ? '<span class="empty" title="this scan did not run the licence check — use Scan now">—</span>'
         : r.error ? `<span class="err" title="${esc(r.error)}">?</span>`
         : r.candidates ? `${r.candidates} CC candidate(s)`
@@ -1299,7 +1306,7 @@ async function addTrendSource(idx){
   if(!query){ if(m) m.innerHTML = '<span class="err">that idea has no search query</span>'; return; }
   const url = 'ytsearch5:' + query;
   const rows = ((lastState.config && lastState.config.whitelist) || []).map(normEntry);
-  if(rows.some(r=>r.url === url)){
+  if(rows.some(r=>srcKey(r.url) === srcKey(url))){
     if(m) m.innerHTML = `<span class="ok">already a source: ${esc(url)}</span>`;
     return;
   }
@@ -2363,6 +2370,7 @@ async function saveSettings(){
 const GENRES = ['auto','movie','series','ted','sitcom','action','comedy','sports','news','celebrity'];
 const CTYPES = ['clip','promo','recap','full','episode'];
 const PICKS = ['latest','random'];
+function srcKey(u){ return String(u||'').trim().toLowerCase().replace(/\s+/g,' '); }
 function normEntry(w){
   return typeof w==='string'
     ? {url:w.trim(), genre:'auto', content_type:'clip', series:'', source_name:'', pick:'latest', full_episode:false, every:0}

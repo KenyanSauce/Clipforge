@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from clipforge import copywriter, copytools, learn, scoring, translator
+from clipforge import copywriter, copytools, growth, learn, scoring, translator
 from clipforge.state import State
 from clipforge.subtitles import read_srt_segments
 from clipforge import webui
@@ -85,6 +85,22 @@ class CopyFeatureTests(unittest.TestCase):
         previews = copytools.preview_captions({"caption": {}}, item, "k",
                                               ["tiktok"], perf=perf)
         self.assertTrue(previews["tiktok"].startswith("Variant two"))
+
+    def test_a_variant_with_two_titles_is_scored_as_one_variant(self):
+        item = {"title": "Source", "ai_copy_variants": [
+            {"title": "English title", "localized": {"title": "Titulo"}},
+            {"title": "Other title"}]}
+        perf = [{"variant": 0, "platform": "tiktok", "posts": 3, "per_day": 900.0,
+                 "title": "english title"},
+                {"variant": 0, "platform": "tiktok", "posts": 3, "per_day": 850.0,
+                 "title": "titulo"},
+                {"variant": 1, "platform": "tiktok", "posts": 4, "per_day": 200.0,
+                 "title": "other title"}]
+        # Row-based picking compared 900 with 850 from the *same* variant and
+        # gave up, falling back to the hash (which points at variant 1 here).
+        # Weighted by posts, variant 0 is one contender at 875 and wins.
+        self.assertEqual(copytools.variant_index(item, "split-case", "tiktok",
+                                                perf=perf), 0)
 
     def test_a_close_or_thin_result_keeps_the_stable_hash(self):
         item = {"title": "Source", "ai_copy_variants": [
@@ -198,6 +214,39 @@ class CopyFeatureTests(unittest.TestCase):
         ai = json.loads(path.read_text())["ai"]
         self.assertEqual(ai["copy_variants"], 2)
         self.assertEqual(ai["translate_to"], "Spanish")
+
+    def test_auto_pick_finds_a_measured_model_whose_tag_changed(self):
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "model_compare.json").write_text(json.dumps({"tasks": {"copy": {
+            "at": time.time(),
+            "models": [{"model": "big", "ok": True, "seconds": 4.0},
+                       {"model": "small", "ok": True, "seconds": 1.0}]}}}))
+        listing = {"models": [
+            {"id": "big:latest", "size": 9_000_000_000, "caps": ["completion"]},
+            {"id": "small", "size": 5_000_000_000, "caps": ["completion"]},
+        ]}
+        got = scoring.auto_pick({"_paths": {"data": str(tmp)}}, "copy",
+                                listing=listing)
+        self.assertEqual(got["model"], "big:latest")
+
+    def test_growth_reports_copy_ab_and_its_clear_winner(self):
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        d = {}
+        for i in range(3):
+            d[f"c{i}"] = {"posted_at": {"tiktok": now},
+                          "metrics": {"tiktok": {"views": 300, "likes": 0}},
+                          "copy_variant": {"tiktok": 0},
+                          "copy_variant_title": {"tiktok": "Weak title"}}
+        for i in range(4):
+            d[f"w{i}"] = {"posted_at": {"tiktok": now},
+                          "metrics": {"tiktok": {"views": 3000, "likes": 0}},
+                          "copy_variant": {"tiktok": 1},
+                          "copy_variant_title": {"tiktok": "Strong title"}}
+        with mock.patch("clipforge.growth.follower_rows", return_value=[]):
+            rep = growth.report({"post": {"tiktok": {"enabled": True}},
+                                 "caption": {}}, SimpleNamespace(d=d))
+        self.assertEqual(rep["copy_winners"]["tiktok"]["variant"], 1)
+        self.assertIn("copy A/B", growth.render(rep))
 
     def test_compare_runs_the_copy_and_edit_tasks(self):
         listing = {"models": [{"id": "m:1b", "caps": ["completion"]}]}

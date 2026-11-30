@@ -945,8 +945,11 @@ def cmd_results(cfg: dict) -> int:
     if variants:
         print("copy A/B (views/day, same clip can use a different variant per platform):")
         for v in variants:
+            # print the measured text, not only the index: two variants are
+            # only useful if you can tell which title actually earned the views
+            title = f"  “{(v.get('sample') or v.get('title') or '')[:52]}”"
             print(f"  variant {v['variant'] + 1} · {v['platform']:<10} "
-                  f"{v['per_day']:>10,.1f} views/day  {v['posts']} post(s)")
+                  f"{v['per_day']:>10,.1f} views/day  {v['posts']} post(s){title}")
     return 0
 
 

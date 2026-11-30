@@ -83,14 +83,19 @@ def learned_variant(perf, platform: str, count: int,
     """
     if count <= 1 or not perf:
         return None
-    rows = []
+    # Evidence is grouped by variant, not by report row: one variant can
+    # publish more than one title (its original and the localized version),
+    # and those rows must not compete with each other — nor must the top two
+    # rows be allowed to be the same variant, which would fake a winner.
+    groups: dict[int, list[tuple[float, int]]] = {}
     for r in perf:
         try:
             idx = int(r.get("variant"))
         except (TypeError, ValueError):
             continue
+        posts = int(r.get("posts") or 0)
         if r.get("platform") != platform or not 0 <= idx < count \
-                or int(r.get("posts") or 0) < AB_MIN_POSTS:
+                or posts < AB_MIN_POSTS:
             continue
         if titles is not None:
             # Only evidence for the exact text still on this variant counts;
@@ -98,11 +103,16 @@ def learned_variant(perf, platform: str, count: int,
             allowed = titles[idx] if idx < len(titles) else set()
             if _norm_title(r.get("title")) not in allowed:
                 continue
-        rows.append((idx, float(r.get("per_day") or 0)))
-    if len({idx for idx, _ in rows}) < 2:
+        groups.setdefault(idx, []).append((float(r.get("per_day") or 0), posts))
+    if len(groups) < 2:
         return None
-    rows.sort(key=lambda row: -row[1])
-    (best, best_score), (_, next_score) = rows[0], rows[1]
+    scored = []
+    for idx, rows in groups.items():
+        posts = sum(n for _, n in rows)
+        # posts-weighted mean, so a title with more evidence carries more
+        scored.append((idx, sum(score * n for score, n in rows) / posts))
+    scored.sort(key=lambda row: -row[1])
+    (best, best_score), (_, next_score) = scored[0], scored[1]
     if best_score <= 0:
         return None
     if next_score > 0 and best_score < next_score * (1 + AB_MARGIN):

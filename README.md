@@ -232,10 +232,17 @@ python main.py growth --refresh  # collect views + followers first
 python main.py growth --days 30 --json
 ```
 
+The same report carries the **copy A/B** evidence: every measured title with its
+platform, variant, post count and views/day, plus a **winner** line only where a
+title has 3+ posts and leads the next one by 25% — the same bar the publisher
+uses before it stops splitting reach on a clip. So "which title works" is
+answered by the read-only command, not only by `results` after a network round.
+
 Recommendations only repeat what the numbers support: a hook needs 2+ measured
 posts, a "best posting hour" needs 8+ measured posts across 3+ distinct hours,
 and each claim prints its sample size. The dashboard's **Growth** card shows the
-same table and recommendations live.
+same per-page table, copy A/B rows and recommendations live, and `results` prints
+each A/B row with the measured title.
 
 The dashboard then ranks clips by views (⭐ top performer) and any viewed clip gets a ⏭
 **winners-loop** button that cuts *more highlights from that winning source*. Metrics also

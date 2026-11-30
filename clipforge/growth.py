@@ -230,6 +230,35 @@ def _recommend(cfg: dict, platforms: list[dict], accounts: list[dict],
     return recs[:8]
 
 
+def _copy_winners(rows: list[dict]) -> dict[str, dict]:
+    """The title clearly ahead on each platform, by the publisher's own rule.
+
+    A/B only abandons the stable per-clip hash when one title has enough posts
+    and a clear lead, so the report marks a winner under that same bar rather
+    than calling a single lucky post a winner.
+    """
+    from .copytools import AB_MARGIN, AB_MIN_POSTS
+
+    out: dict[str, dict] = {}
+    for platform in PLATFORMS:
+        # Rows from before titles were recorded cannot say which text won, and
+        # the publisher ignores them too.
+        per = sorted((r for r in rows
+                      if r.get("platform") == platform and r.get("title")),
+                     key=lambda r: -float(r.get("per_day") or 0))
+        if len(per) < 2:
+            continue
+        best, runner = per[0], per[1]
+        top = float(best.get("per_day") or 0)
+        nxt = float(runner.get("per_day") or 0)
+        if int(best.get("posts") or 0) < AB_MIN_POSTS or top <= 0:
+            continue
+        if nxt > 0 and top < nxt * (1 + AB_MARGIN):
+            continue
+        out[platform] = best
+    return out
+
+
 def report(cfg: dict, st, days: float = 7) -> dict:
     """One dict for `main.py growth --json` and the dashboard card."""
     targets = [p for p in PLATFORMS
@@ -274,6 +303,7 @@ def report(cfg: dict, st, days: float = 7) -> dict:
     hooks = learn.hook_report(st)
     series = _series_rows(clips)
     hour = _best_hour(clips)
+    copy = learn.copy_variant_report(st)
     recs = _recommend(cfg, platforms, accounts, series, hooks, hour, clips)
     return {
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -282,6 +312,8 @@ def report(cfg: dict, st, days: float = 7) -> dict:
         "accounts": accounts,
         "hooks": hooks[:6],
         "series": series[:6],
+        "copy": copy[:8],
+        "copy_winners": _copy_winners(copy),
         "best_hour": hour,
         "recommend": recs,
         "measured_posts": len({c["key"] for c in clips}),
@@ -332,6 +364,18 @@ def render(rep: dict) -> str:
         lines.append("  sources worth cutting again:")
         for s in rep["series"][:4]:
             lines.append(f"    {s['per_day']:>9,.0f} views/day  {s['clips']} clip(s)  {s['series']}")
+    if rep.get("copy"):
+        lines.append("  copy A/B (views/day per title):")
+        for v in [r for r in rep["copy"] if r.get("sample")][:6]:
+            lines.append(
+                f"    {v['per_day']:>9,.0f}  {v['posts']} post(s)  "
+                f"{LABELS.get(v['platform'], v['platform'])} · variant {v['variant'] + 1}  "
+                f"“{(v.get('sample') or v.get('title') or '')[:46]}”")
+        for platform, win in (rep.get("copy_winners") or {}).items():
+            lines.append(
+                f"    → {LABELS.get(platform, platform)} winner: variant "
+                f"{win['variant'] + 1} “{(win.get('sample') or '')[:40]}” "
+                f"({win['per_day']:,.0f}/day, {win['posts']} posts)")
     if rep["recommend"]:
         lines.append("  what to cut next:")
         lines.extend(f"    • {r}" for r in rep["recommend"])
