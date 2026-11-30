@@ -115,11 +115,15 @@ def _truncate(text: str, limit: int) -> str:
 
 
 def caption_for(platform: str, title: str, cfg: dict | None = None, key: str = "",
-                credit: str = "", genre: str = "", series: str = "") -> str:
+                credit: str = "", genre: str = "", series: str = "",
+                extra_tags: list[str] | None = None, description: str = "") -> str:
     """Build the caption for one platform. `key` seeds the rotating choices.
 
     `credit` is an attribution line (e.g. "via streamex") for footage that comes
-    from a licensed library; it is dropped when empty.
+    from a licensed library; it is dropped when empty. `extra_tags` and
+    `description` are optional AI copy: tags are preferred over the generic
+    filler, and the description is used where the caption is the description
+    (never as a YouTube title).
     """
     ccfg = (cfg or {}).get("caption") or {}
     head = clean_title(title)
@@ -139,7 +143,9 @@ def caption_for(platform: str, title: str, cfg: dict | None = None, key: str = "
     taken = {t.lower() for t in fixed}
     pool = [t for t in (ccfg.get("niche_tags") or NICHE_TAGS) if t.lower() not in taken]
     want = max(0, int(tag_over.get(platform, TAG_COUNT.get(platform, 3))) - len(fixed))
-    topical = [t for t in topical_tags(head, series, genre)
+    ai_tags = _uniq([str(t).strip() for t in (extra_tags or [])
+                     if str(t).strip().startswith("#")])
+    topical = [t for t in (ai_tags + topical_tags(head, series, genre))
                if t.lower() not in taken | {p.lower() for p in pool}][:want]
     rest = [t for t in pool if t.lower() not in {x.lower() for x in topical}]
     tags = fixed + topical + rng.sample(rest, min(max(0, want - len(topical)), len(rest)))
@@ -158,5 +164,9 @@ def caption_for(platform: str, title: str, cfg: dict | None = None, key: str = "
     if room < 12:                    # still tight: keep only the tags
         tail = " ".join(tags)
         room = limit - len(tail) - 2
-    body = head if len(head) <= room else _truncate(head, max(12, room))
+    body_text = head
+    desc = " ".join(str(description or "").split())[:240]
+    if desc and platform != "youtube":       # YouTube uses the title as its title
+        body_text = f"{head}\n{desc}"
+    body = body_text if len(body_text) <= room else _truncate(body_text, max(12, room))
     return f"{body}\n\n{tail}".strip() if tail else body

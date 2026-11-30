@@ -161,6 +161,22 @@ class ComplianceTests(unittest.TestCase):
         self.assertEqual(s["ok"] + s["info"] + s["warn"] + s["risk"], len(s["rows"]))
 
 
+class GateTitleTests(unittest.TestCase):
+    def test_every_publishable_title_is_included(self):
+        item = {
+            "title": "source title",
+            "ai_copy_variants": [
+                {"title": "AI title", "localized": {"title": "AI localized"}}],
+            "ai_copy_platform": {"tiktok": {"title": "TT override"}},
+        }
+        text = M._gate_titles(item)
+        for title in ("source title", "AI title", "AI localized", "TT override"):
+            self.assertIn(title, text)
+
+    def test_a_clip_with_no_titles_is_empty(self):
+        self.assertEqual(M._gate_titles({}), "")
+
+
 class PublishOptsTests(unittest.TestCase):
     def test_youtube_privacy_comes_from_config(self):
         for privacy in ("public", "unlisted", "private"):

@@ -86,6 +86,27 @@ class HookReportTests(unittest.TestCase):
         self.assertFalse(learn.summary(empty)["learning"])
 
 
+class PerformanceBriefTests(unittest.TestCase):
+    def test_no_brief_without_enough_measured_posts(self):
+        st = State(Path(tempfile.mkdtemp()) / "state.json")
+        _clip(st, "one", GOOD, views=5000)
+        self.assertIsNone(learn.performance_brief(st, min_measured=3))
+
+    def test_brief_names_the_sources_and_genres_with_evidence(self):
+        st = State(Path(tempfile.mkdtemp()) / "state.json")
+        for i in range(2):
+            _clip(st, f"a{i}", GOOD, views=50000)
+            st.d[f"a{i}"]["source_name"] = "Library A"
+            st.d[f"a{i}"]["genre"] = "sitcom"
+            _clip(st, f"b{i}", MEH, views=100)
+            st.d[f"b{i}"]["source_name"] = "Library B"
+            st.d[f"b{i}"]["genre"] = "news"
+        brief = learn.performance_brief(st)
+        self.assertIn("Library A", brief)
+        self.assertIn("best genres", brief)
+        self.assertLess(len(brief), 700)
+
+
 class WeightedPickTests(unittest.TestCase):
     def test_weights_bias_selection_but_never_block_a_line(self):
         picks = Counter()

@@ -48,6 +48,21 @@ def max_run_hours(cfg: dict) -> float:
         return DEFAULT_MAX_RUN_H
 
 
+def ai_settings(cfg: dict) -> dict:
+    """The `ai` block plus the paths task routing needs.
+
+    Model measurements live in the data dir, but the AI modules are handed only
+    the `ai` block. Attaching `_paths` here keeps that lookup working for a real
+    run, the dashboard and doctor without teaching scoring about config files.
+    The copy is private: saving config re-reads the file, so `_paths` never gets
+    written into `ai`.
+    """
+    ai = dict(cfg.get("ai") or {})
+    if cfg.get("_paths"):
+        ai["_paths"] = cfg["_paths"]
+    return ai
+
+
 def ensure_dirs(cfg: dict) -> None:
     for p in ("data", "raw", "out"):
         Path(cfg["_paths"][p]).mkdir(parents=True, exist_ok=True)

@@ -54,6 +54,9 @@ def _normalize_source(item) -> dict:
     d["pick"] = pick if pick in PICK_MODES else "latest"
     d.setdefault("full_episode", False)
     d.setdefault("every", None)
+    # Discovery from a trend scan attaches the reason the topic is hot; copy
+    # uses it as the angle. A plain source simply has none.
+    d.setdefault("angle", "")
     return d
 
 
@@ -124,6 +127,33 @@ def _due(state, url: str, hours: float | None) -> bool:
     return (time.time() - last) >= hours * 3600
 
 
+def _search_query(url: str) -> str:
+    """The text of a `ytsearchN:query` source, or "" for anything else."""
+    raw = str(url or "")
+    if not raw.startswith("ytsearch") or ":" not in raw:
+        return ""
+    return " ".join(raw.split(":", 1)[1].split())
+
+
+def _trend_angles(cfg: dict) -> dict[str, str]:
+    """query -> angle for a fresh trend scan, or {} when there is none.
+
+    A `ytsearchN:` source added from a trend idea (the dashboard's *+ source*)
+    is a trend search, so it inherits that idea's angle; the copy step uses it.
+    """
+    try:
+        from .trends import angles
+        from . import discover
+        discover_cfg = discover.settings(cfg)
+        # Every idea in the report, not only the top `trend_topics`: a source
+        # added with the card's *+ source* can be any row, and the cap only
+        # exists to bound how many searches discovery spends per run.
+        return angles(cfg, max_age_h=float(discover_cfg.get("trend_max_age_h") or 12),
+                      topics=None)
+    except Exception:  # noqa: BLE001 - trends are optional, never a run stopper
+        return {}
+
+
 def fetch_youtube_whitelist(cfg: dict, limit: int, state=None) -> list[dict]:
     """Return newest eligible videos (metadata, not downloaded) for each whitelist entry.
 
@@ -138,6 +168,7 @@ def fetch_youtube_whitelist(cfg: dict, limit: int, state=None) -> list[dict]:
     default_every = float(wcfg.get("poll_every_h", 0) or 0)
     out = []
     per_source: list[list[dict]] = []
+    angle_by_query = _trend_angles(cfg)
     for raw in cfg["sources"]["whitelist"]:
         entry = _normalize_source(raw)
         url = entry["url"]
@@ -155,6 +186,11 @@ def fetch_youtube_whitelist(cfg: dict, limit: int, state=None) -> list[dict]:
             "playlistend": 200 if entry["pick"] == "random" else 12,
             "noplaylist": True,
         }
+        # A search is not a curated list: one age-gated hit (GTA-style uploads
+        # are full of them) would otherwise raise and take the whole source
+        # down, quietly leaving nothing to clip. Keep the survivors.
+        if str(url).startswith("ytsearch"):
+            opts["ignoreerrors"] = True
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
@@ -199,6 +235,8 @@ def fetch_youtube_whitelist(cfg: dict, limit: int, state=None) -> list[dict]:
                     "content_type": entry["content_type"],
                     "series": entry.get("series", ""),
                     "source_name": entry.get("source_name", ""),
+                    "angle": str(entry.get("angle") or "" or angle_by_query.get(
+                        _search_query(entry["url"]).lower(), ""))[:200],
                     "full_episode": bool(entry["full_episode"] or entry["content_type"] in ("full", "episode")),
                 }
                 found.append(item)

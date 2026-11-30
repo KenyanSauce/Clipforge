@@ -43,6 +43,29 @@ class YoutubeUploadTests(unittest.TestCase):
         self.assertEqual(self._post([(None, {"id": "abc123"})], {"privacy": "private"}),
                          "ok(https://youtu.be/abc123 private)")
 
+    def test_title_description_and_tags_are_sent_as_separate_fields(self):
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "client_secret.json").write_text("{}")
+        video = tmp / "clip.mp4"
+        video.write_bytes(b"\x00")
+        insert = mock.MagicMock(return_value=_FakeRequest([(None, {"id": "abc"})]))
+        service = mock.MagicMock()
+        service.videos.return_value.insert = insert
+        caption = "Dog steals the cake\n\nvia Streamex\n#Shorts #dog #funny"
+        with mock.patch.object(youtube, "_client_secrets_path",
+                               return_value=tmp / "client_secret.json"), \
+                mock.patch.object(youtube, "_service", return_value=service), \
+                mock.patch.dict("sys.modules", {"googleapiclient.http": mock.MagicMock()}):
+            res = youtube.post(str(video), caption,
+                               opts={"description": "He carried it to the sofa."})
+        self.assertTrue(res.startswith("ok("))
+        body = insert.call_args.kwargs["body"]
+        self.assertEqual(body["snippet"]["title"], "Dog steals the cake")
+        self.assertEqual(body["snippet"]["tags"], ["shorts", "dog", "funny"])
+        self.assertIn("He carried it to the sofa.", body["snippet"]["description"])
+        self.assertIn("via Streamex", body["snippet"]["description"])
+        self.assertIn("#dog", body["snippet"]["description"])
+
     def test_a_response_without_an_id_is_reported_as_a_failure(self):
         self.assertIn("no video id", self._post([(None, {})]))
 

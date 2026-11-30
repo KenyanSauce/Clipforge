@@ -3,18 +3,20 @@
   "sources": {
     "whitelist": [
       {
-        "url": "https://archive.org/details/CarnivalofSouls",
-        "genre": "movie",
-        "content_type": "promo",
-        "source_name": "Public domain (archive.org)",
-        "every": 24.0
-      },
-      {
         "url": "https://archive.org/details/Dragnet1951",
         "series": "Dragnet",
         "source_name": "Public domain (archive.org)",
         "pick": "random",
         "every": 24.0
+      },
+      {
+        "url": "https://archive.org/details/pdcartooncollection"
+      },
+      {
+        "url": "ytsearch5:gta 6 reaction",
+        "genre": "celebrity",
+        "every": 24,
+        "_comment": "A trend source: YouTube search, not a licence filter. Reaction uploads are usually standard-licence, so this only belongs in the list if you have the right to that footage — discover.py's Creative Commons check does not apply to whitelist entries. Remove it in the Sources table if you are not sure."
       }
     ],
     "_comment_whitelist": "Any source you have the right to use: a channel that invites clipping, a studio/library playlist, or a single movie/episode. Per source you can set content_type (clip = best moments, promo = 'coming this Monday' teaser with trailer voice + card, recap = montage of the best beats, full = the whole upload, episode = one series episode), genre (movie, series, action, ted, sitcom…), series (label used for routing), source_name (the library you license from — used for caption credit) and every (poll interval in hours).",
@@ -31,7 +33,10 @@
       "per_run": 2,
       "per_genre": 1,
       "require_cc": true,
-      "_comment": "Self-sourcing: with this on, each run searches YouTube for the genres below and adds footage it may actually reuse. Only videos whose own metadata says Creative Commons or public domain are accepted, and the uploader is credited in the caption; anything with an unreadable licence is skipped. Discoveries are per-run (config.json is never rewritten), so they do not quietly become permanent sources. Leave require_cc on. The paste-a-URL box and the whitelist above still work exactly as before.",
+      "use_trends": true,
+      "trend_topics": 2,
+      "trend_max_age_h": 12,
+      "_comment": "Self-sourcing: with this on, each run searches YouTube for the genres below and adds footage it may actually reuse. Only videos whose own metadata says Creative Commons or public domain are accepted, and the uploader is credited in the caption; anything with an unreadable licence is skipped. Discoveries are per-run (config.json is never rewritten), so they do not quietly become permanent sources. Leave require_cc on. use_trends adds the queries from the latest `main.py trends` / dashboard scan (only while it is younger than trend_max_age_h hours, top trend_topics ideas) so discovery follows what is trending — the licence check still runs on everything it finds. The paste-a-URL box and the whitelist above still work exactly as before.",
       "queries": {
         "movie": [
           "public domain full movie"
@@ -92,11 +97,17 @@
   "_comment_clip_len": "Clip length in seconds (62-95 by default). TikTok's Creator Rewards Program only pays for videos of at least 1 minute, so the window starts just above it. Lower it (e.g. 30 and 60) if short-form reach matters more to you than TikTok payout — python main.py doctor flags the trade-off.",
   "ai": {
     "enabled": true,
-    "base_url": "https://api.groq.com/openai/v1",
-    "model": "openai/gpt-oss-120b",
+    "base_url": "http://127.0.0.1:11434/v1",
+    "model": "phi4-mini:latest",
+    "auto_model": true,
+    "copy_enabled": true,
+    "copy_variants": 1,
+    "translate_to": "",
+    "timeout": 420,
     "key_env": "AI_API_KEY",
     "weight": 1.5,
-    "_comment": "Optional: an LLM re-ranks the candidate moments the heuristics already found (it never invents new ones, and any failure leaves the heuristic order untouched). Any OpenAI-compatible endpoint works — OpenAI, Groq, OpenRouter, Gemini, Together, or a local model such as Ollama at http://127.0.0.1:11434/v1 (a local host needs no API key at all)'s OpenAI shim: set base_url and model. The key lives in the credential store (AI_API_KEY, set in the dashboard under AI, so the web and desktop builds share it). weight is how many points a score of 10 can add on top of the heuristic score."
+    "_comment": "Optional: an LLM re-ranks the candidate moments the heuristics already found (it never invents new ones, and any failure leaves the heuristic order untouched). Any OpenAI-compatible endpoint works — OpenAI, Groq, OpenRouter, Gemini, Together, or a local model such as Ollama at http://127.0.0.1:11434/v1 (a local host needs no API key at all)'s OpenAI shim: set base_url and model. The key lives in the credential store (AI_API_KEY, set in the dashboard under AI, so the web and desktop builds share it). weight is how many points a score of 10 can add on top of the heuristic score.",
+    "_comment_model": "auto_model: true makes a local endpoint choose the best installed model for each task (ranking skips 'thinking' models, which often answer without scores). Turn it off to use \"model\" exactly as written. A pin in \"tasks\" always wins, e.g. {\"rank\": \"llama3.2:1b\"}; \"tasks\": {\"rank\": \"auto\"} auto-picks even when the global toggle is off. copy_enabled adds one AI call per highlight clip (and per short clip when captions are on) for a title/description/hashtags. copy_variants: 2 generates an A/B alternative and assigns variants per platform; translate_to localizes generated copy into that language (e.g. Spanish). timeout is per model call; local ranking on a long source can need up to 7 minutes on a CPU."
   },
   "hook": {
     "enabled": true,
@@ -184,6 +195,10 @@
     "vertical": true,
     "punch_zoom": true,
     "grade": "",
+    "ai_edit": {
+      "enabled": true,
+      "_comment": "Optional local-AI edit pass: one call per clip writes a clearer caption and hook and drops filler sentences (the chosen window never changes). Any invalid answer leaves the deterministic edit untouched. Turn it on in the dashboard AI card; uses ai.base_url/model and the 'edit' task pin."
+    },
     "_comment_grade": "Color grade preset applied to the edit: '', 'warm', 'cool', 'pop', 'mono', 'cinema'. Manual re-cuts in the dashboard can pick their own per clip.",
     "watermark": "@YourPage",
     "subtitles": {
@@ -314,6 +329,11 @@
   "alerts": {
     "webhook_url": "https://ntfy.sh/clipforge-ks-itutzw",
     "_comment": "Paste any JSON webhook that accepts {\"text\": ...} (Discord, Slack, Google Chat, ntfy, Zapier) and failed posts will notify you there — at most once per platform per 6 hours. Empty = no alerts."
+  },
+  "reddit": {
+    "client_id": "",
+    "client_secret": "",
+    "_comment": "Optional, for `main.py trends`: Reddit blocks its anonymous JSON feed from many hosts (HTTP 403). Create a free 'web app' at reddit.com/prefs/apps, paste the id and secret here, and the trend scan reads the same hot list through the authenticated API instead. Empty = the scan reports Reddit as blocked and uses the other signals."
   },
   "data_dir": "data"
 }

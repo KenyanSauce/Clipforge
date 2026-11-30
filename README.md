@@ -22,6 +22,7 @@ clipforge/
   caption.py         per-platform captions: length, hashtags and CTA per network
   quality.py         pre-publish gate: silence, black renders, duplicates, blocklist
   learn.py           hook performance loop (learns which openers earn views)
+  trends.py          what is trending now (free signals) + local-model clip ideas
   locking.py         cross-process posting lock (no double posts)
   fetch.py           yt-dlp whitelist + Pexels/Pixabay stock
   highlight.py       one long video → its best 62–95 s moments (heuristics; optional LLM re-rank)
@@ -206,6 +207,36 @@ Because of that, `results` also prints views **per page**:
 The dashboard's **What's working** card shows the same table, which is how you
 check whether routing a genre to a page was actually the right call.
 
+**Followers / subscribers.** The same collection also reads each account's
+audience size — YouTube `channels().list(statistics)` with that channel's token,
+TikTok `user/info/?fields=follower_count` with that page's token — and keeps a
+small sample series in `state.json` (`_followers`). `results` prints the current
+count and the change over the last 7 days; the first reading is a baseline, so
+it shows `—` rather than a fake `+0`. Instagram/Facebook have no free follower
+endpoint, exactly like their missing view metrics.
+
+For the decision view, `python main.py growth` ranks each platform by
+**views/day** (not raw views, which favour old clips), then breaks every platform
+into **one row per account, with the page name you set in the dashboard** — so
+`DailySync` and `Speed clips` are never averaged into a single "YouTube" number.
+Accounts with no posts yet still appear (a zero is information), a platform row
+is only the sum of its pages, and each page carries its own follower count and
+growth. Each account line also carries that page's own best opener and source
+(pooled hook advice can mix audiences), a page on a switched-off platform is
+marked `[off]` instead of looking live, and the report ends with what to cut
+next:
+
+```bash
+python main.py growth            # read-only, no network
+python main.py growth --refresh  # collect views + followers first
+python main.py growth --days 30 --json
+```
+
+Recommendations only repeat what the numbers support: a hook needs 2+ measured
+posts, a "best posting hour" needs 8+ measured posts across 3+ distinct hours,
+and each claim prints its sample size. The dashboard's **Growth** card shows the
+same table and recommendations live.
+
 The dashboard then ranks clips by views (⭐ top performer) and any viewed clip gets a ⏭
 **winners-loop** button that cuts *more highlights from that winning source*. Metrics also
 refresh automatically after every `once` run (and after every post). Clips whose files were
@@ -266,9 +297,77 @@ reuse:
 }
 ```
 
+**Discovery follows the trends too.** With `discover.use_trends` on (default), a run
+adds the queries from the latest scan — top `trend_topics` ideas, only while the
+report is younger than `trend_max_age_h` hours (12 by default). No model call happens
+inside a pipeline run: it reuses the file the scan already wrote, and the Creative
+Commons check runs on every result, so a trending topic can add searches but never
+bypass the licence gate.
+
+```json
+"discover": {"enabled": true, "use_trends": true, "trend_topics": 2,
+             "trend_max_age_h": 12}
+```
+
 `require_cc: false` is refused by `doctor` as a compliance risk, and the dashboard has no
 way to set it. **Pasting a specific video still works** and is unaffected: dashboard
 *Paste a URL* or `python main.py pull <url>` cuts that one video on demand.
+
+## What is trending (`main.py trends`)
+
+A local model cannot know what is trending today — it only knows its training
+data. So this command fetches signals that are current, then lets the model judge
+only those:
+
+```bash
+python main.py trends               # Google Trends + Reddit + YouTube's chart
+python main.py trends --geo GB --limit 8
+python main.py trends --search      # ...and how much reusable footage each idea has
+python main.py trends --add 2       # ...and save idea 2 as a repeating ytsearch source
+```
+
+- **Google Trends** daily RSS needs no key. **Reddit**'s anonymous JSON feed is
+  refused (HTTP 403) from most datacenter hosts; add a free *web app* from
+  reddit.com/prefs/apps as `reddit.client_id` / `reddit.client_secret` and the scan
+  uses the authenticated API instead — the same hot list, not blocked that way.
+- **YouTube's most-popular chart** uses the OAuth you already post with, and is
+  skipped with a message when no channel is connected.
+
+The headlines go to the model under the `trends` task (so it auto-picks and can be
+pinned like ranking), which returns `{topic, genre, queries, why}`. If it cannot
+answer — stopped Ollama, thinking-only reply, junk JSON — the top signals are shown
+as the ideas and the reason is printed; a topic is never invented. Answers are
+cached, so the same headlines and model cost one call.
+
+**The angle reaches the copy.** When discovery searches a trend idea, the video it
+finds carries that idea's `why` as its `trend_angle`, and the AI copy step opens on
+it (clipped videos keep it in state, so *Regenerate copy* in the dashboard uses it
+too). The angle only shapes the framing — if the transcript does not support it, the
+prompt says to drop it and describe what actually happens.
+
+**A trend is not a licence.** `--search` runs one Creative-Commons-filtered search
+per idea and prints how many candidates exist — often `none` for a blockbuster
+topic, because its popular uploads are standard-licence. Those counts are cached
+for six hours, so rescanning the same headlines does not repeat the searches. Turning an idea into clips
+uses the existing routes: paste a URL you have rights to (dashboard, or
+`python main.py pull "<url>" --genre celebrity`), or add a `ytsearch5:<query>`
+source. `--add N` writes that source for you (idea N, `every: 24`), the same entry
+the card's **+ source** button creates — config comments are kept, and an existing
+source is not added twice. Only `sources.discover` re-reads each licence; a
+whitelist entry is your own permission claim, so a `ytsearch` source is not
+licence-checked.
+
+**It is a card too.** *Trending now* in the dashboard shows the same scan with one
+click: **Scan now** runs it in the background (the jobs card can stop it), each idea
+carries its genre and how much reusable footage exists, and **+ source** adds that
+idea's query as a `ytsearch5:` source with `every: 24` (a row already in your
+sources says **source** instead). Ideas that were not in the previous scan carry a
+**new** badge, so a second look shows what changed. The card also says whether the
+ideas came from the model (and which one) or are raw signals because it could not
+answer. Single-word Google spikes
+("white", "mirror") are dropped before the model, and the model is told which
+genres this pipeline actually posts so it suggests ideas you can use instead of
+generic news.
 
 ## Poll pacing
 
@@ -394,10 +493,188 @@ and a configured model that is not in the list is shown as “(not listed)” ra
 than silently kept. A **test** button sends two throwaway lines to the selected
 model and reports how long it took (or the exact reason it failed — timeout, 404,
 rejected key), so a new pick is proven before a run depends on it.
-`python main.py doctor` live-checks the endpoint, warns when the configured local
-model is not installed (listing what is, and which of those think), warns when the
-configured model is itself a thinking model, and flags auto-pilot armed while the
+`python main.py doctor` live-checks the endpoint, warns when the model a task will
+actually use is not installed (listing what is, and which of those think), warns
+when that model is itself a thinking model, and flags auto-pilot armed while the
 master switch is off.
+
+### One local model per task, chosen for you (`auto_model`)
+
+No single model is best at everything, and the name you saved yesterday can be
+gone today (`ollama rm`) — the run then silently falls back to the heuristics.
+For a local endpoint the AI card has an **auto-pick for each task** toggle:
+
+```json
+"ai": {
+  "enabled": true,
+  "base_url": "http://127.0.0.1:11434/v1",
+  "auto_model": true,
+  "model": "phi4-mini:latest",
+  "tasks": {"rank": "llama3.2:1b"}
+}
+```
+
+`model` is used when auto is off, for a cloud endpoint, or when nothing installed
+fits; `tasks` is optional and pins one task without turning auto off. Clip
+durations in the results are measured after the cut, not copied from the pre-cut
+window.
+
+The task decides what “best” means. **Moment ranking** needs strict JSON from a
+short answer, so auto-pick skips thinking models (they often answer with hidden
+reasoning and no scores), requires a completion model with room for the actual
+prompt (24 moments is ~15k characters, so a 4k window is too tight), and among
+those prefers the most capable one. That is how the pipeline picks `phi4-mini` on
+a machine where `qwen3:8b` was never installed instead of failing silently.
+**Translation** prefers a known multilingual family (Qwen, Gemma, Mistral, Aya…)
+over a slightly larger English-centric model when nothing has been measured.
+
+Measured choices beat guesses. After `models --compare` the winner for that task
+is saved in `data/model_compare.json`, and each task's auto-pick prefers it for the
+next 30 days — so a model that actually produced good scores, valid copy or a
+usable topic list is chosen over the merely largest one. This is what makes the
+per-task picks genuinely differ rather than every task landing on the same model.
+
+- **Auto on** — each task gets its own pick, shown per task in the AI card and by
+  `python main.py models` (`>` marks the auto pick, `*` the configured model, `+` a
+  pin). The **test** button proves the auto pick, not a stale name.
+- **Auto off** — the model you select (or `ai.model`) is used, exactly as before.
+- **A pin always wins** — `tasks.rank` beats the toggle, so one task can be fixed
+  while the rest stay automatic. `tasks.rank: "auto"` auto-picks that task even
+  with the global toggle off.
+- **Cloud endpoints are never auto-switched** — picking from their catalogue could
+  choose an expensive model, so the model you picked is kept.
+- If nothing installed fits (for example every local model thinks), the configured
+  model is still used, the dashboard shows the reason, and `doctor` warns instead
+  of pretending the ranking is working. Picks are cached for a minute, so a run
+  with several sources asks Ollama once.
+
+The automatic choice is also written into `impact.jsonl` (`ai.auto`) with the model
+that actually scored the moments, so a run log tells you which local model made the
+cut rather than only what was configured.
+
+**Pins in the dashboard.** Under the auto toggle, each task has a small selector.
+Leave it on the first option to inherit the configured/auto choice, pick **best
+installed fit** to auto-pick just that task, or pick a model to pin it. A pin beats
+the global toggle and is saved to `ai.tasks`, so ranking can stay automatic while
+editing uses a smaller, faster model (or the reverse).
+
+### Which local model is actually good at this?
+
+```bash
+python main.py models --compare
+```
+
+This sends the same six moments to every installed completion model that does not
+think, and compares speed, score spread and whether the intended standout moment
+came out on top. A model that gives everything the same score (or no valid JSON) is
+marked **flat/unreliable** — it may chat well and still be wrong for ranking.
+`--task copy`, `--task edit`, `--task trends` and `--task translate` run the same
+idea against those tasks instead. Verdicts are saved to `data/model_compare.json`
+and feed auto-pick; a failed or flat model is never chosen from them. Translation
+must actually change the fixed copy, and the comparison caps each model at three
+minutes so one hung model cannot stall the run. The comparison always uses the
+local endpoint and never spends cloud credits.
+
+Use `--task copy` to compare actual post-copy JSON, or `--task edit` to compare
+legal edit plans. The dashboard AI card has the same **cmp rank / cmp copy / cmp
+edit** buttons.
+
+### Optional AI edit pass (`edit.ai_edit`)
+
+Ranking decides *which* moments; the edit pass decides *how the chosen clip reads*.
+Turn on **AI edit pass (caption/hook + trim filler)** in the dashboard AI card
+(local endpoints only):
+
+```json
+"edit": {
+  "ai_edit": {"enabled": true}
+}
+```
+
+For each chosen clip the model gets that clip's numbered transcript and returns
+strict JSON: a clearer on-screen caption, a context-aware hook (voiced with the
+normal TTS path), and which sentences to keep. Dropped filler becomes a jump cut
+through the existing kinetic path; the clip window itself never moves. The edit
+uses the same endpoint and the `edit` task, so it can auto-pick or be pinned to a
+different model than ranking.
+
+It is one extra call per clip, so it is slower. Robustness matches ranking: a
+stopped model, a thinking-only answer, a missing opening sentence or a plan that
+drops more than half the clip is rejected, and that clip is rendered exactly as it
+would have been. `impact.jsonl` records `ai_edit` (clips and model), and each clip's
+result carries its plan.
+
+Short clips use the same plan when captions are enabled: the SRT gives timed
+lines, the plan can rewrite the caption/hook and drop filler through the kinetic
+jump-cut path, and the normal edit is used if the plan fails.
+
+### AI post copy (`ai.copy_enabled`)
+
+The caption builder is deterministic but only knows the source title, genre and
+series. Turn on **AI post copy (title/description/hashtags)** in the AI card and
+each highlight clip also gets one call with its own transcript. Short clips use
+their caption transcript when captions are enabled; with captions off there is no
+transcript to read, so those keep the deterministic caption:
+
+```json
+"ai": {"copy_enabled": true}
+```
+
+The model returns strict JSON — a title (max 80), a short description (max 240)
+and 3–8 hashtags. The title replaces the heuristic one at posting; hashtags are
+preferred over generic filler. YouTube now receives a real description (the AI
+description plus the hashtags, with the tags also sent as video tags) instead of
+a truncated copy of its title; TikTok/Instagram/Facebook fold the description
+into their captions. A second A/B variant with the same title is dropped — two
+identical titles are not an A/B test. Invalid answers keep the existing
+caption, and it uses the `copy` task so it can auto-pick or be pinned separately
+from ranking/editing. It is cached: the same clip transcript, model and prompt
+are not paid for twice.
+
+### Review, A/B and localize copy
+
+The **📝** button on any clip opens the copy editor: title, description and
+hashtags, the exact caption each enabled platform would receive, and
+**Regenerate** for that clip only. Regeneration bypasses the cache and needs the
+transcript stored with the clip. Pick a **platform override** to give one network
+a different title/description without changing the shared variant; **Use variant**
+removes that override.
+
+A/B starts as a stable per-platform hash, so both titles get exposure. Once one
+title has at least 3 posts on that platform and leads the other by 25% in
+views/day, the publisher uses the proven title there instead of splitting reach.
+Each posted title is recorded with the variant, so regenerating copy starts a
+fresh test rather than crediting old views to new text; the dashboard's A/B table
+shows the title each row measured.
+
+Set **A/B copy** to 2 to generate a second variant. Each platform gets a stable
+variant, so retries do not flip titles; after **Collect results**, the **What's
+working** card and `python main.py results` show views/day per variant and
+platform. This is evidence, not an automatic winner-takes-all switch.
+
+Set **translate copy to** (for example `Spanish`) to localize generated titles and
+descriptions at posting. Hashtags stay as written. On-screen captions remain in
+the source language.
+
+### Ranking with your own results
+
+Hook selection already learns from views. Ranking can now use a short,
+evidence-only brief too: top sources, genres and hooks by views/day, but only
+after at least three measured posts and only for groups with two or more posts.
+It is appended to the ranking prompt as context (“use only to break close
+calls”), not used as a hard score override, so a lucky clip cannot permanently
+bias the heuristics. The brief is built from `state.json` and costs no network
+call.
+
+### Cached AI answers
+
+Ranking, editing and post copy cache successful answers in
+`data/ai_cache.json`, keyed by task, endpoint, model, prompt version and every
+input (including the performance brief). Re-running a source or re-clipping a
+winner reuses the answer; changing the model, endpoint or prompt misses cleanly.
+Invalid or failed answers are never cached. The AI card shows how many answers
+are cached and has a **clear** button when you want fresh copy for the same
+inputs.
 
 ### What ranking and caching did — the Highlight picking card
 
@@ -708,8 +985,25 @@ python main.py healthcheck --no-alert  # report only
 A beat older than five minutes counts as down, and it sends one alert
 (`dashboard-down`, at most once per 6 h) when `alerts.webhook_url` is set — so
 a dashboard that stays down is one phone message, not silence. `service install`
-on Linux also installs `clipforge-health.timer` to run this every five minutes;
-on macOS/Windows put the same command in cron or Task Scheduler.
+on Linux also installs `clipforge-health.timer` to run this every five minutes.
+The dashboard's **System health** card shows the same thing: the live beat plus
+the last few checks (✓ alive, ⚠ down — and whether an alert went out), so a
+dashboard that died and restarted twice overnight is visible without the
+journal.
+
+On macOS and Windows `service install` keeps the dashboard alive but does not
+schedule the check (there is no per-user timer to reuse), so add one line:
+
+```bash
+# macOS — every 5 minutes; -/dev/null keeps a failed check from mailing you
+*/5 * * * * cd /path/to/clipforge && .venv/bin/python main.py healthcheck >/dev/null 2>&1
+
+# Windows (Task Scheduler, every 5 minutes, from the project folder)
+schtasks /create /tn ClipForgeHealth /sc minute /mo 5 /tr "C:\path\to\clipforge\.venv\Scripts\python.exe main.py healthcheck"
+```
+
+Both use the same alert key, so cron, the Linux timer and a manual run never
+send duplicate messages for one outage.
 Run logs auto-rotate past ~400KB. Nothing posts from the UI without tokens —
 it runs exactly what the CLI runs.
 

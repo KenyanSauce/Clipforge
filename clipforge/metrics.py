@@ -145,6 +145,138 @@ def tiktok_stats(cfg: dict) -> dict[str, dict]:
     return out
 
 
+def yt_followers(cfg: dict) -> dict[str | None, int]:
+    """{account_id: subscriber_count} for every YouTube channel with a token.
+
+    `channels.list(mine=True)` returns the channel the token owns, so each
+    account is read with its own credentials. A channel that hides its
+    subscriber count simply has no `subscriberCount` — skipped, not zero.
+    """
+    from . import accounts as A
+
+    out: dict[str | None, int] = {}
+    try:
+        from clipforge.posters.youtube import _service
+    except ImportError:
+        return out
+    for acct in A.accounts("youtube"):
+        if not acct.get("enabled", True):
+            continue
+        aid = acct.get("id") or A.DEFAULT_ID
+        token_file = Path(A.token_file_for(aid))
+        if not token_file.exists():
+            continue
+        try:
+            svc = _service(str(token_file))
+            items = svc.channels().list(part="statistics", mine=True).execute().get("items", [])
+            raw = ((items[0].get("statistics") or {}).get("subscriberCount")
+                   if items else None)
+            if raw is not None:
+                out[aid] = int(raw)
+        except Exception as e:
+            print(f"[results] youtube/{aid}: subscribers unreadable: {e}")
+    return out
+
+
+def tiktok_followers(cfg: dict) -> dict[str | None, int]:
+    """{account_id: follower_count} per TikTok account, using its own token."""
+    import requests
+
+    from . import accounts as A
+
+    out: dict[str | None, int] = {}
+    for acct in A.accounts("tiktok"):
+        if not acct.get("enabled", True):
+            continue
+        aid = acct.get("id") or A.DEFAULT_ID
+        tok = A.resolved("tiktok", acct).get("TIKTOK_ACCESS_TOKEN")
+        if not tok:
+            continue
+        try:
+            r = requests.get("https://open.tiktokapis.com/v2/user/info/?fields=follower_count",
+                             headers={"Authorization": f"Bearer {tok}"}, timeout=30)
+            r.raise_for_status()
+            raw = (((r.json().get("data") or {}).get("user") or {}).get("follower_count"))
+            if raw is not None:
+                out[aid] = int(raw)
+        except Exception as e:
+            print(f"[results] tiktok/{aid}: followers unreadable: {e}")
+    return out
+
+
+def _note_follower(st, platform: str, account: str, count: int) -> None:
+    """One sample per change (or per 6h), capped so state stays small."""
+    book = st.d.setdefault("_followers", {})
+    plat = book.setdefault(platform, {})
+    old = plat.get(account) or {}
+    samples = [s for s in (old.get("samples") or [])
+               if isinstance(s, list) and len(s) == 2]
+    now = time.time()
+    if not samples or samples[-1][1] != count or now - float(samples[-1][0] or 0) > 6 * 3600:
+        samples.append([round(now), int(count)])
+    plat[account] = {"count": int(count), "at": round(now), "samples": samples[-60:]}
+
+
+def collect_followers(cfg: dict, st) -> list[dict]:
+    """Refresh subscriber/follower counts and return the current rows.
+
+    Free endpoints only: YouTube Data API (per channel token) and TikTok's
+    user info. Instagram/Facebook have no free follower endpoint like their
+    missing view metrics, so they keep whatever was stored before.
+    """
+    fresh: dict[str, dict[str | None, int]] = {}
+    try:
+        fresh["youtube"] = yt_followers(cfg)
+    except Exception as e:
+        print(f"[results] youtube followers skipped: {e}")
+    try:
+        fresh["tiktok"] = tiktok_followers(cfg)
+    except Exception as e:
+        print(f"[results] tiktok followers skipped: {e}")
+    updated = 0
+    for platform, rows in fresh.items():
+        for acct, count in rows.items():
+            _note_follower(st, platform, acct or "default", count)
+            updated += 1
+    if updated:
+        st._save()
+    return follower_rows(st)
+
+
+def follower_rows(st, days: float = 7) -> list[dict]:
+    """Per account: current count and change over the last `days`.
+
+    A single sample means the gain is unknown (None), not zero: the first
+    collection is a baseline, not growth.
+    """
+    from . import accounts as A
+
+    now = time.time()
+    out = []
+    for platform, by_acct in (st.d.get("_followers") or {}).items():
+        if not isinstance(by_acct, dict):
+            continue
+        for acct, rec in by_acct.items():
+            if not isinstance(rec, dict):
+                continue
+            samples = sorted((s for s in (rec.get("samples") or [])
+                              if isinstance(s, list) and len(s) == 2))
+            window = [s for s in samples if float(s[0]) >= now - days * 86400]
+            count = int(rec.get("count") or 0)
+            label = next((a.get("label") for a in A.accounts(platform)
+                          if (a.get("id") or A.DEFAULT_ID) == acct), acct)
+            out.append({
+                "platform": platform, "account": acct, "label": label,
+                "count": count,
+                # two samples inside the window: the first is the baseline;
+                # one sample means growth is unknown, not zero
+                "gain": (count - int(window[0][1])) if len(window) >= 2 else None,
+                "days": days, "at": rec.get("at"), "samples": len(samples),
+            })
+    out.sort(key=lambda r: (r["platform"], r["account"]))
+    return out
+
+
 def collect(cfg: dict, st) -> list[dict]:
     """Pull fresh stats for everything already posted and write them to state.
     Returns report rows sorted by performance score (views/day)."""
@@ -190,6 +322,12 @@ def collect(cfg: dict, st) -> list[dict]:
     for r in rows[:10]:
         print(f"  {r['key']:<28} views={r['views']:>8}  {r['views']}/day={r['per_day']:>8}  "
               f"likes={r['likes']:>6}  [{r['platforms']}]")
+    followed = collect_followers(cfg, st)
+    if followed:
+        print("  followers (subscribers per page):")
+        for f in followed:
+            gain = "—" if f["gain"] is None else f"{f['gain']:+d}/{f['days']:g}d"
+            print(f"    {f['platform'] + '/' + str(f['label']):<26} {f['count']:>9,}  {gain:>12}")
     pages = page_summary(st)
     if pages:
         print("  per page (which account earns the views):")

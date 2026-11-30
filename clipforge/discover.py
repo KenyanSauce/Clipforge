@@ -28,6 +28,12 @@ DEFAULTS = {
     "per_run": 2,          # discovered sources to add to one run
     "per_genre": 1,
     "require_cc": True,    # never turn this off; the config check nags if you do
+    # Reuse the last `main.py trends` scan as extra searches. This only adds
+    # queries — the licence check below still runs on every result, so a
+    # trending topic can never bypass the reuse gate.
+    "use_trends": True,
+    "trend_topics": 2,
+    "trend_max_age_h": 12.0,
     "queries": {
         "movie": ["public domain full movie"],
         "series": ["public domain tv series episode"],
@@ -135,6 +141,34 @@ def find(cfg: dict, limit: int | None = None, state=None,
     else:
         pairs = [(q, str(genre)) for genre, qs in queries.items()
                  for q in (qs if isinstance(qs, list) else [qs]) if q]
+    # search query -> why that topic is hot, so copy can lead with the angle
+    angle_by_query: dict[str, str] = {}
+    if s.get("use_trends", True):
+        # No model call here: the pipeline reuses the report an earlier scan
+        # wrote (dashboard card or `main.py trends`), so a run stays fast and
+        # works offline. A stale report is ignored by discover_queries().
+        try:
+            from .trends import angles, discover_queries
+            max_age = float(s.get("trend_max_age_h") or 12)
+            wanted = int(s.get("trend_topics") or 2)
+            extra = discover_queries(cfg, max_age_h=max_age, topics=wanted)
+            angle_by_query = angles(cfg, max_age_h=max_age, topics=wanted)
+        except Exception as e:  # noqa: BLE001 - trends must never sink a run
+            print(f"[discover] trend queries skipped: {e}")
+            extra = []
+        fresh = [pair for pair in extra if pair not in pairs]
+        if fresh:
+            # Interleave instead of appending: a run with per_run=2 would
+            # otherwise always spend every slot on the first genre and never
+            # reach the trend queries (or the other way round when appended).
+            ordered: list[tuple[str, str]] = []
+            for i, pair in enumerate(pairs):
+                ordered.append(pair)
+                if i < len(fresh):
+                    ordered.append(fresh[i])
+            pairs = ordered + fresh[len(pairs):]
+            print(f"[discover] +{len(fresh)} search(es) from the latest trend scan")
+
     require_cc = bool(s.get("require_cc", True))
     per_genre = max(1, int(s.get("per_genre", 1) or 1))
 
@@ -175,6 +209,9 @@ def find(cfg: dict, limit: int | None = None, state=None,
                 "every": 0,
                 "discovered": True,
                 "license": str(info.get("license") or "")[:80],
+                # only trend-driven searches carry one; the copy step uses it
+                "angle": angle_by_query.get(
+                    " ".join(str(query or "").lower().split()), ""),
             })
             if state is not None:
                 state.d.setdefault("_discover", {}).setdefault(vid, {})["at"] = time.time()

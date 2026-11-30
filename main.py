@@ -18,12 +18,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from clipforge.config import load_config, ensure_dirs
+from clipforge.config import ai_settings, ensure_dirs, load_config
 from clipforge.state import State
 from clipforge import (accounts, alerts, discover, housekeeping, learn, publishing,
                        quality, stops, tokens, watchdog, fetch as F, edit as E,
                        subtitles as S)
 from clipforge.caption import caption_for
+from clipforge import copytools
 from clipforge.posters import POSTERS
 
 
@@ -92,7 +93,10 @@ def cmd_pull(cfg: dict, url: str, max_clips: int | None = None, genre: str = "au
                            scene_cfg=cfg.get("edit", {}).get("scene_snap"),
                            motion_cfg=cfg.get("edit", {}).get("motion"),
                            whisper_cfg=cfg.get("edit", {}).get("whisper"),
-                           ai_cfg=cfg.get("ai"),
+                           ai_cfg=ai_settings(cfg),
+                           ai_edit_cfg=cfg.get("edit", {}).get("ai_edit"),
+                           ai_brief=learn.performance_brief(st),
+                           ai_cache_path=str(Path(cfg["_paths"]["data"]) / "ai_cache.json"),
                            recent_hooks=recent, hook_weights=learn.hook_weights(st))
     if not outs:
         print("[pull] highlight extraction found nothing cuttable")
@@ -104,7 +108,9 @@ def cmd_pull(cfg: dict, url: str, max_clips: int | None = None, genre: str = "au
         st.d[key]["title"] = title
         st.set_meta(key, source_url=url, score=r.get("score"), pasted=True,
                     hook=r.get("hook"), hook_template=r.get("hook_template"),
-                    hook_voice=r.get("voice"), genre=genre,
+                    hook_voice=r.get("voice"), ai_copy=r.get("ai_copy"),
+                    ai_copy_variants=r.get("ai_copy_variants"),
+                    ai_copy_context=r.get("ai_copy_context"), genre=genre,
                     content_type="clip", series=series, source_name=source_name)
         st.mark_edited(key, r["clip"])
         thumb = E.make_thumb(r["clip"])
@@ -249,6 +255,7 @@ def cmd_healthcheck(cfg: dict, alert: bool = True) -> int:
     from clipforge import heartbeat
     info = heartbeat.status(cfg)
     if info["alive"]:
+        heartbeat.note_check(cfg, info)
         print(f"dashboard is running (pid {info['pid'] or '?'}, "
               f"last beat {info['age_s']}s ago)")
         return 0
@@ -257,9 +264,11 @@ def cmd_healthcheck(cfg: dict, alert: bool = True) -> int:
     print(f"dashboard is NOT running ({seen}) — auto-pilot, the watchdog "
           "and review approvals are paused")
     if not alert:
+        heartbeat.note_check(cfg, info)
         return 1
     url = ((cfg.get("alerts") or {}).get("webhook_url") or "").strip()
     if not url:
+        heartbeat.note_check(cfg, info)
         print("no alerts.webhook_url set — this check only prints")
         return 1
     st = State(cfg["_paths"]["state"])
@@ -267,6 +276,7 @@ def cmd_healthcheck(cfg: dict, alert: bool = True) -> int:
         cfg, st, "dashboard-down", "ClipForge: dashboard is down",
         f"No dashboard heartbeat ({seen}). Auto-pilot and the watchdog are "
         "paused. Start it with `python main.py service install` (or `serve`).")
+    heartbeat.note_check(cfg, info, alerted=sent)
     print("alert sent — check your phone" if sent else
           "alert suppressed (already sent in the last 6h, or the endpoint refused it)")
     return 1
@@ -317,10 +327,13 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
             continue
         dur = E.probe_duration(dl)
         genre = c.get("genre", "auto")
+        # why this footage is timely (discovery from a trend scan only)
+        angle = str(c.get("angle") or "")
         ctype = c.get("content_type") or ("full" if c.get("full_episode") else "clip")
         # everything that decides how a clip is treated and where it can post
         meta = {"content_type": ctype, "genre": genre,
                 "series": c.get("series", "") or "",
+                "trend_angle": angle,
                 "source_name": c.get("source_name", "") or ""}
         # full movie / whole episode: post the upload as-is, with watermark
         if ctype in ("full", "episode"):
@@ -398,8 +411,12 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
                            scene_cfg=cfg.get("edit", {}).get("scene_snap"),
                            motion_cfg=cfg.get("edit", {}).get("motion"),
                            whisper_cfg=cfg.get("edit", {}).get("whisper"),
-                           ai_cfg=cfg.get("ai"),
-                recent_hooks=recent, hook_weights=learn.hook_weights(st))
+                           ai_cfg=ai_settings(cfg),
+                           ai_edit_cfg=cfg.get("edit", {}).get("ai_edit"),
+                           ai_brief=learn.performance_brief(st),
+                           ai_cache_path=str(Path(cfg["_paths"]["data"]) / "ai_cache.json"),
+                recent_hooks=recent, hook_weights=learn.hook_weights(st),
+                trend_angle=angle)
             _remember_hooks(st, [r.get("hook") for r in outs],
                             (outs[-1].get("voice") if outs else None))
             st.mark_fetched(c["id"], dl)  # remember source as processed
@@ -411,7 +428,9 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
                 st.d[key]["title"] = c.get("title", "")
                 st.set_meta(key, source_url=c.get("url", ""), score=r.get("score"),
                             hook=r.get("hook"), hook_template=r.get("hook_template"),
-                            hook_voice=r.get("voice"), **meta)
+                            hook_voice=r.get("voice"), ai_copy=r.get("ai_copy"),
+                            ai_copy_variants=r.get("ai_copy_variants"),
+                            ai_copy_context=r.get("ai_copy_context"), **meta)
                 st.mark_edited(key, r["clip"])
                 thumb = E.make_thumb(r["clip"])
                 if thumb:
@@ -426,6 +445,19 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
         st.mark_fetched(c["id"], dl)
         st.set_meta(c["id"], source_url=c.get("url", ""), **meta)
         srt = S.transcribe_to_srt(dl) if cfg["edit"]["subtitles"]["enabled"] else None
+        ai_cfg = ai_settings(cfg)
+        ai_edit_cfg = cfg.get("edit", {}).get("ai_edit") or {}
+        edit_sents = S.read_srt_segments(srt) if srt else []
+        ai_plan = None
+        if ai_edit_cfg.get("enabled") and edit_sents:
+            from clipforge import director
+            ai_plan = director.plan(
+                ai_cfg, [s["text"] for s in edit_sents],
+                title=c.get("title", ""), genre=genre,
+                cache_path=str(Path(cfg["_paths"]["data"]) / "ai_cache.json"))
+        caption_text = ((ai_plan or {}).get("caption") or
+                        (edit_sents[0]["text"] if edit_sents else c.get("title", "")))
+        copy_sents = edit_sents
         hook_text, vo_path = None, None
         picked: dict = {}
         hook_voice = None
@@ -433,9 +465,13 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
         if hkc.get("enabled"):
             from clipforge import hook as H
             recent, last_voice = _hook_history(st)
-            hook_text = H.make_hook(H.templates_for(hkc, genre), title=c.get("title", ""),
-                                    recent=recent, genre=genre,
-                                    weights=learn.hook_weights(st), record=picked)
+            if ai_plan and ai_plan.get("hook"):
+                hook_text = ai_plan["hook"]
+                picked = {"template": "ai", "text": hook_text}
+            else:
+                hook_text = H.make_hook(H.templates_for(hkc, genre), title=c.get("title", ""),
+                                        recent=recent, genre=genre,
+                                        weights=learn.hook_weights(st), record=picked)
             voice = H.pick_voice(H.voices_for(hkc), last_voice)
             hook_voice = voice
             vo_file = Path(dl).with_suffix(".hookvo.mp3")
@@ -444,17 +480,59 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
                 vo_file.unlink(missing_ok=True)
             _remember_hooks(st, [hook_text], voice)
         out_name = Path(dl).stem + "_edited.mp4"
-        out = E.edit_video(cfg, dl, out_name, srt=srt, hook_text=hook_text,
-                           vo_path=vo_path, retention=hkc.get("retention_text"))
+        out = None
+        if ai_plan and edit_sents:
+            from clipforge.highlight import ai_keep_sentences, cut_clip
+            copy_sents = ai_keep_sentences(
+                edit_sents, ai_plan.get("keep") or [],
+                min_span=min(10.0, max(5.0, dur * 0.9)))
+            ok, err = cut_clip(
+                dl, 0.0, dur, caption_text,
+                str(Path(cfg["_paths"]["out"]) / out_name),
+                hook_text=hook_text, vo_path=vo_path,
+                retention=hkc.get("retention_text"),
+                music=cfg.get("edit", {}).get("music"),
+                kinetic={"speech": [(s["start"], s["end"]) for s in copy_sents],
+                         "offset": 0.0},
+                effects={"grade": cfg.get("edit", {}).get("grade", ""),
+                         "zoom": bool(cfg.get("edit", {}).get("punch_zoom", True))})
+            if ok:
+                out = str(Path(cfg["_paths"]["out"]) / out_name)
+            else:
+                print(f"[{ts()}] short AI edit failed: {err}; using the normal edit")
+                ai_plan = None
+                copy_sents = edit_sents
+        if out is None:
+            out = E.edit_video(cfg, dl, out_name, srt=srt, hook_text=hook_text,
+                               vo_path=vo_path, retention=hkc.get("retention_text"))
         try:
             Path(dl).with_suffix(".hookvo.mp3").unlink(missing_ok=True)
         except OSError:
             pass
         if out:
+            # Reuse the caption transcript for copy; no second Whisper pass.
+            transcript = (" ".join(s["text"] for s in copy_sents)
+                          if copy_sents else (S.read_srt_text(srt) if srt else ""))[:1600]
+            ai_copy_variants = []
+            if ai_cfg.get("copy_enabled") and transcript:
+                from clipforge import copywriter
+                ai_copy_variants = copywriter.write_variants(
+                    ai_cfg, transcript, title=c.get("title", ""), genre=genre,
+                    cache_path=str(Path(cfg["_paths"]["data"]) / "ai_cache.json"),
+                    count=int(ai_cfg.get("copy_variants") or 1), angle=angle)
+            ai_copy = ai_copy_variants[0] if ai_copy_variants else None
             st.mark_edited(c["id"], out)
+            extra: dict = {}
+            if ai_copy:
+                extra.update(ai_copy=ai_copy, ai_copy_variants=ai_copy_variants,
+                             ai_copy_context=transcript)
+            if ai_plan:
+                extra["ai_edit"] = ai_plan
             if hook_text:
-                st.set_meta(c["id"], hook=hook_text,
-                            hook_template=picked.get("template"), hook_voice=hook_voice)
+                extra.update(hook=hook_text, hook_template=picked.get("template"),
+                             hook_voice=hook_voice)
+            if extra:
+                st.set_meta(c["id"], **extra)
             thumb = E.make_thumb(out)
             if thumb:
                 st.set_thumb(c["id"], thumb)
@@ -555,7 +633,8 @@ def publish_opts(cfg: dict, platform: str) -> dict:
     return {"privacy": privacy}
 
 
-def _post_one(platform: str, path: str, caption: str, acct: dict, cfg: dict) -> str:
+def _post_one(platform: str, path: str, caption: str, acct: dict, cfg: dict,
+              description: str = "") -> str:
     """Call a poster, passing `opts` only to the ones that accept it."""
     poster = POSTERS[platform]
     try:
@@ -563,8 +642,34 @@ def _post_one(platform: str, path: str, caption: str, acct: dict, cfg: dict) -> 
     except (TypeError, ValueError):
         params = {}
     if "opts" in params:
-        return poster.post(path, caption, acct, opts=publish_opts(cfg, platform))
+        opts = publish_opts(cfg, platform)
+        if description:            # YouTube uses the real description, not the caption
+            opts["description"] = description
+        return poster.post(path, caption, acct, opts=opts)
     return poster.post(path, caption, acct)
+
+
+def _gate_titles(item: dict) -> str:
+    """Every title this clip can publish: source, AI variants, localized, overrides.
+
+    The gate used to see only `item["title"]`, so an AI-generated title with a
+    blocklisted word could ship unchecked. Joining them lets one blocklist scan
+    cover whichever variant a platform ends up choosing.
+    """
+    out = [str(item.get("title") or "")]
+    for row in copytools.variants(item):
+        if not isinstance(row, dict):
+            continue
+        out.append(str(row.get("title") or ""))
+        loc = row.get("localized")
+        if isinstance(loc, dict):
+            out.append(str(loc.get("title") or ""))
+    overrides = item.get("ai_copy_platform") or {}
+    if isinstance(overrides, dict):
+        for row in overrides.values():
+            if isinstance(row, dict):
+                out.append(str(row.get("title") or ""))
+    return "\n".join(t for t in out if t)[:2000]
 
 
 def _credit(cfg: dict, item: dict) -> str:
@@ -658,6 +763,8 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
     acct_rows = {p: accounts.accounts(p) for p in targets}
     usable = {p: accounts.usable(p, acct_rows[p]) for p in targets}
     used = _posted_today_by_account(st)
+    # measured A/B winners per platform, so a proven title stops splitting reach
+    copy_perf = learn.copy_variant_report(st)
     # quality gate: hashes of what already went public, so a re-render of an old
     # upload is caught as a duplicate before it is posted a second time
     gate_on = bool(quality.settings(cfg).get("enabled", True))
@@ -671,16 +778,19 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
     for key, item in pending:
         if gate_on and key not in gated:
             cached = item.get("gate") or {}
-            # the cached verdict is only valid while the file AND the set of
-            # already-published clips are unchanged (a new upload can make this
-            # clip a duplicate, so the check has to run again)
+            gate_title = _gate_titles(item)
+            # the cached verdict is only valid while the file, the titles and
+            # the set of already-published clips are unchanged (a new upload can
+            # make this clip a duplicate, a regenerated AI title can change it)
             fresh = (cached.get("stamp") == quality.stamp(item["edited"])
-                     and cached.get("published") == len(published))
+                     and cached.get("published") == len(published)
+                     and cached.get("title") == gate_title)
             verdict = cached if fresh else None
             if verdict is None:
-                verdict = quality.check(item["edited"], item.get("title", ""),
+                verdict = quality.check(item["edited"], gate_title,
                                         cfg, published, key)
                 verdict["published"] = len(published)
+                verdict["title"] = gate_title
                 st.set_meta(key, gate=verdict)
                 item = st.d[key]
             gated[key] = (bool(verdict.get("ok")) or bool(item.get("gate_override")),
@@ -690,7 +800,6 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
             print(f"[{ts()}] quality gate blocked {key}: {', '.join(reasons) or 'failed checks'}"
                   f" — use “Post anyway” in the dashboard to publish it regardless")
             continue
-        base = _publish_title(item, key)
         for platform in targets:
             if st.d[key].get("posted", {}).get(platform):
                 continue
@@ -712,12 +821,18 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
                 tag = "token refreshed" if fresh else "token refresh failed"
                 print(f"[{ts()}] {platform} {tag} for {acct.get('label') or acct['id']}: {msg}")
             # every network gets its own length/tags/CTA instead of one shared line
+            ai_copy, variant = copytools.chosen_copy(item, key, platform,
+                                                    perf=copy_perf)
+            base = str(ai_copy.get("title") or _publish_title(item, key))
             caption = caption_for(platform, base, cfg, key=key, credit=_credit(cfg, item),
                                   genre=str(item.get("genre") or ""),
-                                  series=str(item.get("series") or ""))
+                                  series=str(item.get("series") or ""),
+                                  extra_tags=ai_copy.get("hashtags"),
+                                  description=ai_copy.get("description") or "")
             try:
                 res = _post_one(platform, item["edited"], caption,
-                                accounts.resolved(platform, acct), cfg)
+                                accounts.resolved(platform, acct), cfg,
+                                description=str(ai_copy.get("description") or ""))
             except Exception as e:
                 res = f"fail({e})"
             ok = res.startswith("ok(")
@@ -732,6 +847,14 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
             if ok:
                 per = used.setdefault(platform, {})
                 per[acct["id"]] = per.get(acct["id"], 0) + 1
+                if len(copytools.variants(item)) > 1 and variant >= 0:
+                    # remember the exact title, not only its index: a later
+                    # regeneration must not inherit this run's performance
+                    st.set_meta(key, copy_variant={
+                        **(st.d[key].get("copy_variant") or {}), platform: variant},
+                        copy_variant_title={
+                            **(st.d[key].get("copy_variant_title") or {}),
+                            platform: str(ai_copy.get("title") or "")})
                 h = (st.d[key].get("gate") or {}).get("hash")
                 if h:  # later clips in this same pass compare against it
                     published[key] = h
@@ -818,6 +941,105 @@ def cmd_results(cfg: dict) -> int:
             print(f"  {h['per_day']:>10,.1f} views/day  {h['measured']}/{h['posts']} posts  “{h['sample']}”")
         if not ins["learning"]:
             print("  (needs at least two hooks with data before picks are re-weighted)")
+    variants = learn.copy_variant_report(st)
+    if variants:
+        print("copy A/B (views/day, same clip can use a different variant per platform):")
+        for v in variants:
+            print(f"  variant {v['variant'] + 1} · {v['platform']:<10} "
+                  f"{v['per_day']:>10,.1f} views/day  {v['posts']} post(s)")
+    return 0
+
+
+def cmd_growth(cfg: dict, as_json: bool = False, days: float = 7,
+               refresh: bool = False) -> int:
+    """Rank what earned views, show follower growth, say what to cut next."""
+    ensure_dirs(cfg)
+    st = State(cfg["_paths"]["state"])
+    if refresh:
+        from clipforge import metrics as M
+        M.collect(cfg, st)   # views first, then followers, same as a post run
+    from clipforge import growth
+    rep = growth.report(cfg, st, days=days)
+    if as_json:
+        import json
+        print(json.dumps(rep, indent=2))
+        return 0
+    print(growth.render(rep))
+    return 0
+
+
+def cmd_trends(cfg: dict, geo: str = "US", limit: int = 5, per_source: int = 20,
+               as_json: bool = False, search: bool = False,
+               add: int = 0) -> int:
+    """What is trending now (free signals), turned into clip ideas by the model.
+
+    The signals are fetched, not generated: a local model has no idea what
+    happened this week, so it only judges the headlines we hand it. When it
+    cannot answer, the top signals are shown as the ideas and the reason is
+    printed — the command never invents a topic.
+    """
+    ensure_dirs(cfg)
+    from clipforge import trends
+    import json
+    rep = trends.collect(geo=geo, per_source=per_source, cfg=cfg)
+    genres = trends.channel_genres(cfg)
+    why: dict = {}
+    got = trends.suggest(ai_settings(cfg), rep["signals"], limit=limit,
+                         cache_path=str(Path(cfg["_paths"]["data"]) / "ai_cache.json"),
+                         why=why, genres=genres)
+    rep["genres"] = genres
+    rep["model"] = why.get("model") or ""
+    rep["auto"] = bool(why.get("auto"))
+    rep["cached"] = bool(why.get("cached"))
+    rep["topics"] = got or trends.fallback(rep["signals"], limit=limit)
+    # "new" is relative to the last saved scan, so read it before overwriting.
+    rep["topics"] = trends.mark_new(rep["topics"], trends.load(cfg))
+    if not got:
+        rep["note"] = why.get("error") or "no model answer — showing the raw signals"
+    rep["searched"] = bool(search and rep["topics"])
+    if rep["searched"]:
+        # every idea, because the dashboard shows a reuse cell for every row;
+        # the short TTL cache keeps a rescan from repeating the same searches
+        rep["reuse"] = trends.check_reuse(
+            rep["topics"], cache_path=trends.reuse_cache_path(cfg))
+    # One-click "+ source" from the terminal: idea N becomes a repeating
+    # ytsearch source, the same entry the dashboard card writes.
+    added = None
+    if add and rep["topics"]:
+        if 1 <= add <= len(rep["topics"]):
+            idea = rep["topics"][add - 1]
+            query = (idea.get("queries") or [idea.get("topic") or ""])[0]
+            added = trends.add_source(cfg, query, idea.get("genre") or "auto")
+        else:
+            added = {"added": False,
+                     "error": f"no idea {add} — this scan has {len(rep['topics'])}"}
+        rep["added"] = added
+    # Persist so the dashboard shows it and discovery can search these topics
+    # for the next few hours. A failed scan is never saved.
+    rep["saved"] = trends.save(cfg, rep) if rep["signals"] else False
+    if rep["signals"] and not rep["saved"]:
+        # A scan the dashboard cannot read is a silent dead end: say so.
+        print("[trends] could not save this scan to the data folder — the "
+              "dashboard will not show it and discovery will not reuse it",
+              file=sys.stderr)
+    print(json.dumps(rep, indent=2) if as_json else trends.render(rep))
+    if rep["saved"] and not as_json:
+        # --json is for scripts: one document, nothing after it.
+        print(f"\nDiscovery will also search these topics for the next "
+              f"{trends.REPORT_TTL_H:g}h (sources.discover.use_trends).")
+    if added and not as_json:
+        if added.get("added"):
+            print(f"Added {added['url']} as a source (every {added['every']}h) "
+                  "— the next run will search it.")
+        elif added.get("reason"):
+            print(f"Already a source: {added.get('url')}")
+        else:
+            print(f"[trends] could not add the source: {added.get('error')}",
+                  file=sys.stderr)
+    if not rep["signals"]:
+        return 1
+    if added and not added.get("added") and not added.get("reason"):
+        return 1
     return 0
 
 
@@ -865,7 +1087,10 @@ def cmd_reclip(cfg: dict, key: str) -> int:
                            scene_cfg=cfg.get("edit", {}).get("scene_snap"),
                            motion_cfg=cfg.get("edit", {}).get("motion"),
                            whisper_cfg=cfg.get("edit", {}).get("whisper"),
-                           ai_cfg=cfg.get("ai"),
+                           ai_cfg=ai_settings(cfg),
+                           ai_edit_cfg=cfg.get("edit", {}).get("ai_edit"),
+                           ai_brief=learn.performance_brief(st),
+                           ai_cache_path=str(Path(cfg["_paths"]["data"]) / "ai_cache.json"),
         recent_hooks=recent, hook_weights=learn.hook_weights(st))
     _remember_hooks(st, [r.get("hook") for r in outs], (outs[-1].get("voice") if outs else None))
     for i, r in enumerate(outs, 1):
@@ -873,7 +1098,9 @@ def cmd_reclip(cfg: dict, key: str) -> int:
         st.d.setdefault(k2, {})
         st.set_meta(k2, source_url=url, title=item.get("title", ""), score=r.get("score"),
                     reclip=True, hook=r.get("hook"), hook_template=r.get("hook_template"),
-                    hook_voice=r.get("voice"))
+                    hook_voice=r.get("voice"), ai_copy=r.get("ai_copy"),
+                    ai_copy_variants=r.get("ai_copy_variants"),
+                    ai_copy_context=r.get("ai_copy_context"))
         st.mark_fetched(k2, dl)
         st.mark_edited(k2, r["clip"])
         thumb = E.make_thumb(r["clip"])
@@ -1012,6 +1239,27 @@ def main() -> int:
     p = ap.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("results", help="collect engagement metrics for posted clips, show winners")
+    gr = sub.add_parser("growth", help="what earned views, follower growth, and what to cut next")
+    gr.add_argument("--json", action="store_true", help="machine-readable report")
+    gr.add_argument("--days", type=float, default=7.0,
+                    help="follower-growth window in days (default 7)")
+    gr.add_argument("--refresh", action="store_true",
+                    help="collect metrics + follower counts first (network)")
+    gr.add_argument("--config", default=None)
+    td = sub.add_parser("trends", help="what is trending now, and what to clip from it")
+    td.add_argument("--geo", default="US",
+                    help="region for Google Trends / YouTube's chart (default US)")
+    td.add_argument("--limit", type=int, default=5, help="how many clip ideas (default 5)")
+    td.add_argument("--signals", type=int, default=20,
+                    help="headlines to read per source (default 20)")
+    td.add_argument("--json", action="store_true", help="machine-readable report")
+    td.add_argument("--search", action="store_true",
+                    help="also check how much Creative-Commons footage each idea has "
+                         "(one YouTube search per idea)")
+    td.add_argument("--add", type=int, default=0, metavar="N",
+                    help="also save idea N as a repeating ytsearch source "
+                         "(the dashboard's + source, from the terminal)")
+    td.add_argument("--config", default=None)
     sp = sub.add_parser("stop", help="stop a running job from this terminal (dashboard or CLI)")
     sp.add_argument("name", nargs="?", default="",
                     help="job name, e.g. once — omit to list what is running")
@@ -1084,6 +1332,11 @@ def main() -> int:
     stp.add_argument("--json", action="store_true", help="machine-readable output for scripts and cron")
     stp.add_argument("--config", default=None)
     md = sub.add_parser("models", help="list the AI models this endpoint serves, and what they can do")
+    md.add_argument("--compare", action="store_true",
+                    help="run one fixed task with each local model and compare accuracy/speed")
+    md.add_argument("--task", choices=["rank", "copy", "edit", "trends", "translate"],
+                    default="rank",
+                    help="which task to compare (default: ranking)")
     md.add_argument("--config", default=None)
     ts = sub.add_parser("transcribe", help="re-transcribe one downloaded source with a chosen model")
     ts.add_argument("source", help="downloaded file name (or a local path) to re-hear")
@@ -1178,6 +1431,11 @@ def main() -> int:
                            config_path=args.config)
     if args.cmd == "results":
         return cmd_results(cfg)
+    if args.cmd == "growth":
+        return cmd_growth(cfg, args.json, args.days, args.refresh)
+    if args.cmd == "trends":
+        return cmd_trends(cfg, args.geo, args.limit, args.signals, args.json,
+                          args.search, args.add)
     if args.cmd == "post":
         return cmd_post(cfg)
     if args.cmd == "reclip":
@@ -1217,7 +1475,7 @@ def main() -> int:
         return 0
     if args.cmd == "models":
         from clipforge import scoring
-        ai = cfg.get("ai") or {}
+        ai = ai_settings(cfg)
         host = str(ai.get("base_url") or scoring.DEFAULT_BASE)
         cur = str(ai.get("model") or scoring.DEFAULT_MODEL)
         res = scoring.list_models(ai, detail=True)
@@ -1227,6 +1485,53 @@ def main() -> int:
         if not rows:
             print(f"[models] none found — {res.get('error') or 'no answer'}")
             return 1
+        local = scoring.is_local(ai)
+        auto = bool(ai.get("auto_model"))
+        if getattr(args, "compare", False):
+            task = getattr(args, "task", "rank")
+            report = scoring.compare_models(ai, task=task)
+            if report.get("error"):
+                print(f"[models] compare: {report['error']}")
+                return 1
+            print(f"[models] comparing local models on {task}"
+                  + (f" (moment #{report['expected']} is the intended standout)"
+                     if task == "rank" else ""))
+            for row in report.get("models") or []:
+                if not row.get("ok"):
+                    print(f"  {row['model']:<28} {row['seconds']:>5.1f}s  FAILED — {row.get('error')}")
+                    continue
+                if task == "rank":
+                    verdict = "good" if row.get("ok") else "flat/unreliable"
+                    top = "  picked the standout" if row.get("expected_top") else ""
+                    print(f"  {row['model']:<28} {row['seconds']:>5.1f}s  "
+                          f"spread {row['spread']:>3.1f}  top #{row['top']}{top}  {verdict}")
+                    print(f"      scores: {', '.join(f'{s:g}' for s in row['scores'])}")
+                elif task == "copy":
+                    print(f"  {row['model']:<28} {row['seconds']:>5.1f}s  "
+                          f"\u201c{row.get('title') or '—'}\u201d  "
+                          f"{' '.join(row.get('hashtags') or [])}")
+                elif task == "trends":
+                    print(f"  {row['model']:<28} {row['seconds']:>5.1f}s  "
+                          f"{', '.join(row.get('topics') or []) or '—'}")
+                elif task == "translate":
+                    print(f"  {row['model']:<28} {row['seconds']:>5.1f}s  "
+                          f"“{row.get('title') or '—'}”")
+                else:
+                    print(f"  {row['model']:<28} {row['seconds']:>5.1f}s  "
+                          f"keep {row.get('keep') or []} · “{row.get('caption') or '—'}”")
+            for row in report.get("skipped") or []:
+                print(f"  {row['model']:<28} skipped — {row['why']}")
+            if not report.get("models"):
+                print("  no completion, non-thinking local model to compare")
+            if report.get("saved"):
+                print(f"[models] saved — auto-pick for {task} now prefers the "
+                      "winner for 30 days")
+            return 0
+        picks = scoring.auto_picks(ai, listing=res) if auto and local else {}
+        auto_ids = {p.get("model") for p in picks.values() if p.get("model")}
+        pinned = {task: str((ai.get("tasks") or {}).get(task) or "").strip()
+                  for task in scoring.TASKS}
+        pinned = {t: m for t, m in pinned.items() if m and m.lower() not in ("auto", "default")}
         for m in rows:
             bits = []
             if m.get("size"):
@@ -1235,12 +1540,37 @@ def main() -> int:
                 bits.append(f"{m['ctx'] // 1024}k context")
             if m.get("thinking"):
                 bits.append("thinking — poor for ranking")
-            mark = "*" if m["id"] in (cur, cur + ":latest") else " "
+            if m["id"] in auto_ids:
+                mark = ">"
+            elif m["id"] in (cur, cur + ":latest"):
+                mark = "*"
+            elif m["id"] in pinned.values():
+                mark = "+"
+            else:
+                mark = " "
             print(f"  {mark} {m['id']}" + (f"  ({'; '.join(bits)})" if bits else ""))
         if res.get("note"):
             print(f"[models] note: {res['note']}")
-        print("[models] * = configured. Pick one in the dashboard (AI card) "
-              "or set ai.model in config.json")
+        if auto and not local:
+            print("[models] auto is ON, but automatic picking applies to a local "
+                  "endpoint only — using the configured model")
+        for task, p in picks.items():
+            label = (scoring.TASKS.get(task) or {}).get("label") or task
+            if p.get("model"):
+                print(f"[models] auto: {label} -> {p['model']} ({p.get('reason')})")
+            else:
+                print(f"[models] auto: {label} -> none — {p.get('error')}")
+        for task, model in pinned.items():
+            label = (scoring.TASKS.get(task) or {}).get("label") or task
+            print(f"[models] pinned: {label} -> {model} (ai.tasks.{task})")
+        if auto and local:
+            missing = [t for t in scoring.TASKS if not scoring._measured(ai, t)]
+            if missing:
+                print(f"[models] tip: auto-pick has no measured winner yet for "
+                      f"{', '.join(missing)} — `models --compare --task TASK` "
+                      "measures one task and saves the verdict for 30 days")
+        print("[models] * = configured · > = auto pick · + = task pin. "
+              "Pick one in the dashboard (AI card) or set ai.model in config.json")
         return 0
     if args.cmd == "transcribe":
         from clipforge import bench
@@ -1288,9 +1618,12 @@ def main() -> int:
                                karaoke_cfg=cfg.get("edit", {}).get("karaoke"),
                                sfx_cfg=cfg.get("edit", {}).get("sfx"),
                                scene_cfg=cfg.get("edit", {}).get("scene_snap"),
-                           motion_cfg=cfg.get("edit", {}).get("motion"),
-                           whisper_cfg=cfg.get("edit", {}).get("whisper"),
-                           ai_cfg=cfg.get("ai"),)
+                               motion_cfg=cfg.get("edit", {}).get("motion"),
+                               whisper_cfg=cfg.get("edit", {}).get("whisper"),
+                               ai_cfg=ai_settings(cfg),
+                               ai_edit_cfg=cfg.get("edit", {}).get("ai_edit"),
+                               ai_brief=learn.performance_brief(State(cfg["_paths"]["state"])),
+                               ai_cache_path=str(Path(cfg["_paths"]["data"]) / "ai_cache.json"))
         print_summary(rows)
         return 0
     if args.cmd == "serve":

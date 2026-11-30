@@ -17,10 +17,15 @@ from pathlib import Path
 
 STALE_S = 300.0   # three missed beats plus slack
 EVERY_S = 30.0
+KEEP_CHECKS = 24  # two hours of five-minute timer runs
 
 
 def file(cfg: dict) -> Path:
     return Path(cfg["_paths"]["data"]) / "heartbeat.json"
+
+
+def checks_file(cfg: dict) -> Path:
+    return Path(cfg["_paths"]["data"]) / "health-checks.json"
 
 
 def stamp(cfg: dict, port: int | None = None, pid: int | None = None) -> None:
@@ -74,6 +79,39 @@ def status(cfg: dict, now: float | None = None, stale_s: float = STALE_S) -> dic
             "age_s": None if a is None else int(a),
             "pid": pid or None,
             "stale_s": int(stale_s)}
+
+
+def history(cfg: dict, limit: int = 8) -> list[dict]:
+    """The last finished checks, oldest first, for the dashboard."""
+    try:
+        data = json.loads(checks_file(cfg).read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [r for r in data if isinstance(r, dict)][-limit:]
+
+
+def note_check(cfg: dict, info: dict, alerted: bool = False) -> None:
+    """Record one `healthcheck` run so the dashboard can show its history.
+
+    The timer and a human running the command write the same record; keeping
+    the last two hours makes a flapping dashboard (up, down, restarted, down)
+    visible without reading the journal.
+    """
+    recs = history(cfg, limit=KEEP_CHECKS)
+    recs.append({"at": time.time(),
+                 "alive": bool(info.get("alive")),
+                 "age_s": info.get("age_s"),
+                 "alerted": bool(alerted)})
+    p = checks_file(cfg)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(recs[-KEEP_CHECKS:], sort_keys=True))
+        os.replace(tmp, p)
+    except OSError:
+        pass
 
 
 def beat(cfg: dict, port: int | None = None, every: float = EVERY_S):

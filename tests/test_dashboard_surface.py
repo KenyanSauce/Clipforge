@@ -248,6 +248,39 @@ class DashboardSurfaceTests(unittest.TestCase):
         finally:
             webui._SCHED.update(saved)
 
+    def test_a_task_pin_is_saved_and_can_be_cleared(self):
+        tmp = Path(tempfile.mkdtemp())
+        path = tmp / "config.json"
+        path.write_text(json.dumps({"ai": {"model": "m"}, "data_dir": "data"}))
+        res = webui._save_config_updates(path, {"ai_tasks": {"rank": "llama3.2:1b"}})
+        self.assertTrue(res.get("saved", True))
+        self.assertEqual(json.loads(path.read_text())["ai"]["tasks"]["rank"],
+                         "llama3.2:1b")
+        webui._save_config_updates(path, {"ai_tasks": {"rank": ""}})
+        self.assertNotIn("tasks", json.loads(path.read_text())["ai"])
+
+    def test_an_unknown_task_pin_is_rejected(self):
+        tmp = Path(tempfile.mkdtemp())
+        path = tmp / "config.json"
+        path.write_text(json.dumps({"ai": {"model": "m"}}))
+        res = webui._save_config_updates(path, {"ai_tasks": {"make_coffee": "m"}})
+        self.assertFalse(res.get("saved"))
+        self.assertIn("unknown AI task", res["error"])
+
+    def test_the_ai_copy_toggle_is_saved_to_the_config(self):
+        tmp = Path(tempfile.mkdtemp())
+        path = tmp / "config.json"
+        path.write_text(json.dumps({"ai": {"model": "m"}}))
+        webui._save_config_updates(path, {"ai_copy_enabled": True})
+        self.assertTrue(json.loads(path.read_text())["ai"]["copy_enabled"])
+
+    def test_the_ai_edit_toggle_is_saved_to_the_config(self):
+        tmp = Path(tempfile.mkdtemp())
+        path = tmp / "config.json"
+        path.write_text(json.dumps({"edit": {"vertical": True}}))
+        webui._save_config_updates(path, {"ai_edit_enabled": True})
+        self.assertTrue(json.loads(path.read_text())["edit"]["ai_edit"]["enabled"])
+
     def test_pausing_is_saved_to_the_config(self):
         tmp = Path(tempfile.mkdtemp())
         path = tmp / "config.json"

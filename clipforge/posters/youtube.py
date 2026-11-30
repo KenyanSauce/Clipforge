@@ -7,6 +7,7 @@ Quota: 1 upload = 1600 units of the free 10,000/day, so ~6 uploads/day free
 (per channel — quota belongs to the Google Cloud project, so accounts share it).
 """
 import os
+import re
 from pathlib import Path
 
 from .. import creds
@@ -87,9 +88,42 @@ def post(video_path: str, caption: str = "", account: dict | None = None,
     if privacy not in PRIVACY:
         privacy = "public"
     token_file = (account or {}).get("YOUTUBE_TOKEN_FILE") or TOKEN_FILE
+    # The caption is a full post (title line, then a tag block). YouTube wants
+    # those as three separate fields: the old code reused the whole caption as
+    # the title and its first 180 chars as the description, so the AI-written
+    # description never reached the video at all.
+    raw = str(caption or "clip").strip()
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    title = (lines[0] if lines else "clip")[:100] or "clip"
+    found: list[str] = []
+    for ln in lines[1:]:
+        for tag in re.findall(r"#[A-Za-z0-9_]{2,24}", ln):
+            name = tag[1:]
+            if name.lower() not in {t.lower() for t in found}:
+                found.append(name)
+    tags = ["shorts"] + [t for t in found if t.lower() != "shorts"]
+    # YouTube caps the tag field at 500 characters; keep order, stay well under.
+    kept, size = [], len("shorts")
+    for t in tags:
+        if t in kept:
+            continue
+        if size + len(t) + 1 > 480 or len(kept) >= 15:
+            break
+        kept.append(t)
+        size += len(t) + 1
+    given = str((opts or {}).get("description") or "").strip()
+    if given:
+        # Keep non-tag caption lines (the attribution/credit line) below the
+        # title too: licensed footage must not lose its credit in the split.
+        extras = " ".join(ln for ln in lines[1:]
+                          if not ln.lstrip().startswith("#"))[:200]
+        tag_line = " ".join("#" + t for t in kept)
+        description = "\n\n".join(x for x in (given[:4700], extras, tag_line) if x)
+    else:
+        description = raw[:180]
     body = {
-        "snippet": {"title": (caption or "clip")[:90], "description": caption[:180],
-                    "tags": ["shorts"], "categoryId": "22"},
+        "snippet": {"title": title, "description": description[:5000],
+                    "tags": kept or ["shorts"], "categoryId": "22"},
         "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False},
     }
     media = MediaFileUpload(video_path, chunksize=8 * 1024 * 1024, resumable=True, mimetype="video/mp4")

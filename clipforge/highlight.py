@@ -537,6 +537,22 @@ def _span_expr(keep: list[tuple[float, float]], offset: float) -> str:
     return "+".join(f"between(t,{a - offset:.3f},{b - offset:.3f})" for a, b in keep)
 
 
+def ai_keep_sentences(sents: list[dict], keep: list[int],
+                      min_span: float = 0.0) -> list[dict]:
+    """The AI's kept lines, unless that would cut the clip below its minimum.
+
+    The model may drop filler, but a 60s+ clip must not turn into a 17s one:
+    when the kept lines span less than `min_span` (usually 90% of the
+    configured minimum), the deterministic window is kept intact instead.
+    """
+    chosen = [sents[i] for i in keep if 0 <= i < len(sents)]
+    if len(chosen) < 2:
+        return sents
+    if min_span and chosen[-1]["end"] - chosen[0]["start"] < min_span:
+        return sents
+    return chosen
+
+
 def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
              hook_text: str | None = None, vo_path: str | None = None,
              retention: str | None = None, music: dict | None = None,
@@ -909,18 +925,24 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
                     sfx_cfg: dict | None = None,
                     scene_cfg: dict | None = None,
                     ai_cfg: dict | None = None,
+                    ai_edit_cfg: dict | None = None,
+                    ai_brief: str | None = None,
+                    ai_cache_path=None,
                     motion_cfg: dict | None = None,
                     whisper_cfg: dict | None = None,
                     cache_dir: str | None = None,
                     min_seconds: float = MIN_CLIP_SECONDS,
                     max_seconds: float = MAX_CLIP_SECONDS,
                     recent_hooks: list[str] | None = None,
-                    hook_weights: dict[str, float] | None = None) -> list[dict]:
+                    hook_weights: dict[str, float] | None = None,
+                    trend_angle: str = "") -> list[dict]:
     """Full highlight pass on one local file. Returns summary rows.
 
     `recent_hooks` is the channel's recently used hook history so the clips
     from one batch (and one run) do not repeat the same line; `hook_weights`
-    biases the picks toward openers that have earned views before."""
+    biases the picks toward openers that have earned views before.
+    `trend_angle` is the trend scan's reason this footage is timely; it only
+    steers the wording of the copy."""
     try:
         from faster_whisper import WhisperModel
     except ImportError:
@@ -996,8 +1018,10 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
     if ai.get("enabled") and scored:
         from . import scoring
         top = scored[:scoring.MAX_ITEMS]
+        why: dict = {}
         got = scoring.rank([" ".join(s["text"] for s in it["sents"]) for it in top],
-                           ai, title=source_title, genre=genre)
+                           ai, title=source_title, genre=genre, why=why,
+                           brief=ai_brief or "", cache_path=ai_cache_path)
         if got:
             before = list(scored)      # identity order, so we can say what moved
             for it, pts, raw in zip(top, scoring.bonus(got, ai.get("weight", 1.5)), got):
@@ -1007,15 +1031,18 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
             moved = sum(1 for a, b in zip(before, scored) if a is not b)
             was = before.index(scored[0]) + 1
             tail = "" if was == 1 else f", new best was heuristic #{was}"
-            print(f"[ai] {ai.get('model') or 'model'} scored {len(got)} moments: "
+            model = why.get("model") or ai.get("model") or "model"
+            print(f"[ai] {model} scored {len(got)} moments: "
                   f"{moved} of {len(scored)} changed place{tail}")
-            impact_ai = {"model": str(ai.get("model") or "model"),
+            impact_ai = {"model": str(model),
                          "scored": len(got), "moved": moved,
-                         "new_best": was}
+                         "new_best": was, "auto": bool(why.get("auto"))}
 
     results = []
     taken: list[tuple[float, float]] = []
     taken_text: list[str] = []
+    edited_by_ai: list[dict] = []
+    copied_by_ai: list[dict] = []
     n = 0
     recent = [h for h in (recent_hooks or []) if h]
     last_voice = None
@@ -1047,6 +1074,33 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
         # keep the laughs even though nobody talks over them
         protect = [(l["start"], l["end"] + 0.25) for l in (laughs or [])
                    if l["end"] > start and l["start"] < clip_end] or None
+        # Optional AI edit direction: only tightens within the chosen window, and
+        # any unusable answer leaves the deterministic cut exactly as it was.
+        ai_plan = None
+        edit_sents = sents
+        caption_text = sents[0]["text"]
+        if (ai_edit_cfg or {}).get("enabled") and sents:
+            from . import director
+            ai_plan = director.plan(ai_cfg or {}, [s["text"] for s in sents],
+                                    title=source_title, genre=genre,
+                                    cache_path=ai_cache_path)
+            if ai_plan:
+                caption_text = ai_plan.get("caption") or caption_text
+                keep = [i for i in (ai_plan.get("keep") or []) if 0 <= i < len(sents)]
+                edit_sents = ai_keep_sentences(sents, keep, min_span=min_seconds * 0.9)
+                edited_by_ai.append(ai_plan)
+        ai_copy = None
+        ai_copy_variants: list[dict] = []
+        copy_context = ""
+        if (ai_cfg or {}).get("copy_enabled") and (sents or edit_sents):
+            from . import copywriter
+            copy_context = " ".join(s["text"] for s in edit_sents)[:1600]
+            ai_copy_variants = copywriter.write_variants(
+                ai_cfg or {}, copy_context, title=source_title, genre=genre,
+                cache_path=ai_cache_path, angle=trend_angle,
+                count=int((ai_cfg or {}).get("copy_variants") or 1))
+            ai_copy = ai_copy_variants[0] if ai_copy_variants else None
+            copied_by_ai.extend(ai_copy_variants)
         n += 1
         out = str(Path(out_dir) / f"clip_{n:02d}.mp4")
         hook_text = vo = hook_ret = None
@@ -1054,20 +1108,24 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
         if hook_cfg and hook_cfg.get("enabled"):
             from . import hook as H
             hook_ret = hook_cfg.get("retention_text")
-            hook_text = H.make_hook(H.templates_for(hook_cfg, genre), title=source_title,
-                                    first_text=sents[0]["text"], recent=recent,
-                                    genre=genre, weights=hook_weights, record=picked)
+            if ai_plan and ai_plan.get("hook"):
+                hook_text = ai_plan["hook"]
+                picked = {"template": "ai", "text": hook_text}
+            else:
+                hook_text = H.make_hook(H.templates_for(hook_cfg, genre), title=source_title,
+                                        first_text=sents[0]["text"], recent=recent,
+                                        genre=genre, weights=hook_weights, record=picked)
             recent.append(hook_text)
             last_voice = H.pick_voice(H.voices_for(hook_cfg), last_voice)
             vo = H.synth(hook_text, str(Path(out).with_suffix(".vo.mp3")),
                          last_voice)
-        ok, err = cut_clip(src, start, dur, sents[0]["text"], out,
+        ok, err = cut_clip(src, start, dur, caption_text, out,
                            hook_text=hook_text, vo_path=vo, retention=hook_ret,
                            music=music,
-                           kinetic={"speech": [(s["start"], s["end"]) for s in sents],
+                           kinetic={"speech": [(s["start"], s["end"]) for s in edit_sents],
                                     "offset": start},
                            sfx=sfx_cfg, protect=protect,
-                           ass_karaoke=({"sents": sents, "offset": start,
+                           ass_karaoke=({"sents": edit_sents, "offset": start,
                                          "style": karaoke_cfg} if want_karaoke else None))
         try:
             if vo:
@@ -1078,18 +1136,28 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
             print(f"clip_{n:02d}: FAILED ({err})")
             n -= 1
             continue
+        from .edit import probe_duration
+        actual = probe_duration(out)   # jump cuts/AI trim can shorten the window
         results.append({
             "clip": out, "score": item["score"], "llm": item.get("llm"),
-            "start": round(start, 1), "duration": round(dur, 1),
-            "text": sents[0]["text"][:70],
+            "start": round(start, 1), "duration": round(actual or dur, 1),
+            "text": caption_text[:70],
             "hook": hook_text, "hook_template": picked.get("template"),
-            "voice": last_voice,
+            "voice": last_voice, "ai_edit": ai_plan, "ai_copy": ai_copy,
+            "ai_copy_variants": ai_copy_variants,
+            "ai_copy_context": copy_context if ai_copy_variants else "",
         })
     _record_impact(Path(out_dir).parent / "impact.jsonl", {
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "source": Path(src).name, "genre": genre,
         "asr": {"model": size, "cached": cached, "lines": n_sents},
         "ai": impact_ai, "clips": len(results),
+        "ai_edit": ({"clips": len(edited_by_ai),
+                     "models": sorted({p.get("model") for p in edited_by_ai if p.get("model")})}
+                    if edited_by_ai else None),
+        "ai_copy": ({"clips": len(copied_by_ai),
+                     "models": sorted({p.get("model") for p in copied_by_ai if p.get("model")})}
+                    if copied_by_ai else None),
     })
     return results
 

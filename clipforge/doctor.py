@@ -6,6 +6,7 @@ from shutil import which
 import requests
 
 from . import bench as _bench
+from . import config as _config
 
 
 _ASR_RANK = {m: i for i, m in enumerate(("tiny", "base", "small", "medium", "large-v3"))}
@@ -274,14 +275,20 @@ def run_doctor(measure: bool = False, config_path: str | None = None) -> int:
                   f"up to {mot.get('weight', 3):g} points per window)")
         else:
             print("  motion picks:  off (windows ranked on words only)")
-        ai = cfg.get("ai") or {}
+        ai = _config.ai_settings(cfg)
         if not ai.get("enabled"):
             print("  ai ranking:    off (heuristics only)")
         else:
             from . import scoring
+            for key in (ai.get("tasks") or {}):
+                if key not in scoring.TASKS:
+                    print(f"  ai tasks:      unknown task '{key}' in ai.tasks "
+                          f"(valid: {', '.join(scoring.TASKS)})")
+                    warn += 1
             host = str(ai.get("base_url") or scoring.DEFAULT_BASE)
-            model = str(ai.get("model") or scoring.DEFAULT_MODEL)
             local = scoring.is_local(ai)
+            chosen = scoring.resolve_model(ai, "rank")
+            model = str(chosen.get("model") or scoring.DEFAULT_MODEL)
             if not scoring.key_for(ai) and not local:
                 print(f"  ai ranking:    ON but NO KEY — {model} at {host} "
                       f"will be skipped (dashboard → AI moment ranking → "
@@ -289,7 +296,18 @@ def run_doctor(measure: bool = False, config_path: str | None = None) -> int:
                 warn += 1
             else:
                 how = "local, no key needed" if local else "key set"
+                if chosen.get("auto"):
+                    how += ", auto"
                 print(f"  ai ranking:    OK ({model} at {host}, {how})")
+                if chosen.get("auto"):
+                    print(f"  ai choice:     auto → {model} for {chosen.get('label')} "
+                          f"({chosen.get('reason')})")
+                elif chosen.get("source") == "task":
+                    print(f"  ai choice:     pinned for {chosen.get('label')}")
+                if chosen.get("error") and local:
+                    print(f"  ai choice:     {chosen['error']} — ranking will fall back "
+                          f"to the heuristics")
+                    warn += 1
                 if local:
                     got = scoring.list_models(ai, timeout=2, detail=True)
                     rows = got.get("models") or []
@@ -308,6 +326,38 @@ def run_doctor(measure: bool = False, config_path: str | None = None) -> int:
                               f"reasoning instead of scores; prefer one without (thinks) "
                               f"for ranking")
                         warn += 1
+                    active = [t for t, on in (
+                        ("edit", (edit.get("ai_edit") or {}).get("enabled")),
+                        ("copy", ai.get("copy_enabled")),
+                        ("translate", ai.get("translate_to")),
+                        ("trends", True)) if on]
+                    for t in active:
+                        p = scoring.resolve_model(ai, t)
+                        label_t = (scoring.TASKS.get(t) or {}).get("label", t)
+                        mt = str(p.get("model") or "")
+                        why_bad = (
+                            p.get("error") or "no suitable model" if not mt
+                            else f"'{mt}' is not installed" if (
+                                names and mt not in names and mt + ":latest" not in names)
+                            else f"{mt} is a thinking model — {label_t} needs a direct "
+                                 "JSON answer" if (_thinks(mt, rows) or
+                                                    _thinks(mt + ":latest", rows)) else "")
+                        if why_bad:
+                            print(f"  ai {t:<10}   {why_bad} — this pass will use the fallback")
+                            warn += 1
+                    if ai.get("auto_model"):
+                        picks = scoring.auto_picks(ai, listing=got)
+                        others = [
+                            f"{(scoring.TASKS.get(t) or {}).get('label', t)} → {p['model']}"
+                            for t, p in picks.items()
+                            if t != "rank" and p.get("model") and p["model"] != model]
+                        if others:
+                            print(f"  ai tasks:      {' · '.join(others)}")
+                            if any(p.get("measured") for p in picks.values()):
+                                print("                 (chosen by the last models --compare run)")
+                ai_edit = bool((edit.get("ai_edit") or {}).get("enabled"))
+                print(f"  ai edit pass:  {'ON — caption/hook + filler trim per clip' if ai_edit else 'off'}")
+                print(f"  ai copy:       {'ON — title/description/hashtags per clip' if ai.get('copy_enabled') else 'off'}")
         music = (edit.get("music") or {}).get("path", "")
         if music and not Path(str(music)).expanduser().exists():
             print(f"  edit.music:    FILE NOT FOUND ({music} — music bed will be skipped)")

@@ -12,7 +12,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from clipforge.highlight import (  # noqa: E402
-    _karaoke_ass, _map_time, find_windows, keep_intervals, same_story, speech_runs,
+    _karaoke_ass, _map_time, ai_keep_sentences, find_windows, keep_intervals,
+    same_story, speech_runs,
 )
 
 
@@ -78,6 +79,21 @@ class JumpCutTests(unittest.TestCase):
         self.assertAlmostEqual(_map_time(21.0, keep), 3.0)
         # a time inside the dropped hole pins to the end of the previous line
         self.assertAlmostEqual(_map_time(15.0, keep), 2.0)
+
+
+class AiTrimTests(unittest.TestCase):
+    def test_kept_lines_are_used_when_they_still_fill_the_clip(self):
+        sents = [sent("one", 0, 20), sent("two", 20, 40), sent("three", 40, 60)]
+        self.assertEqual([s["text"] for s in ai_keep_sentences(sents, [0, 2], 50)],
+                         ["one", "three"])
+
+    def test_a_trim_that_is_too_short_is_ignored(self):
+        sents = [sent("one", 0, 20), sent("two", 20, 40), sent("three", 40, 60)]
+        self.assertIs(ai_keep_sentences(sents, [0, 1], 50), sents)
+
+    def test_a_single_kept_line_is_ignored(self):
+        sents = [sent("one", 0, 20), sent("two", 20, 40)]
+        self.assertIs(ai_keep_sentences(sents, [0], 0), sents)
 
 
 class CaptionChunkTests(unittest.TestCase):

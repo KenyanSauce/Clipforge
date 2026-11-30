@@ -1,5 +1,7 @@
 """Optional LLM ranking: it can only reorder, never break a batch."""
+import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -38,6 +40,40 @@ class ParseTests(unittest.TestCase):
         self.assertIsNone(scoring._parse(reply("no idea, sorry"), 2))
 
 
+class CacheTests(unittest.TestCase):
+    def test_a_cached_ranking_is_used_without_another_post(self):
+        import tempfile
+        cache = Path(tempfile.mkdtemp()) / "ai.json"
+        with mock.patch.object(scoring.creds, "get", return_value="k"), \
+             mock.patch.object(scoring, "_post",
+                               return_value=reply('{"scores":[{"i":1,"score":3}]}')) as post:
+            first = scoring.rank(["a"], CFG, cache_path=cache)
+            second = scoring.rank(["a"], CFG, cache_path=cache)
+        self.assertEqual(first, second)
+        post.assert_called_once()
+
+    def test_a_different_prompt_or_brief_misses_the_cache(self):
+        import tempfile
+        cache = Path(tempfile.mkdtemp()) / "ai.json"
+        with mock.patch.object(scoring.creds, "get", return_value="k"), \
+             mock.patch.object(scoring, "_post",
+                               return_value=reply('{"scores":[{"i":1,"score":3}]}')) as post:
+            scoring.rank(["a"], CFG, cache_path=cache)
+            scoring.rank(["a"], CFG, brief="new evidence", cache_path=cache)
+        self.assertEqual(post.call_count, 2)
+
+    def test_a_different_endpoint_misses_the_cache(self):
+        import tempfile
+        cache = Path(tempfile.mkdtemp()) / "ai.json"
+        other = {**CFG, "base_url": "https://y.test/v1"}
+        with mock.patch.object(scoring.creds, "get", return_value="k"), \
+             mock.patch.object(scoring, "_post",
+                               return_value=reply('{"scores":[{"i":1,"score":3}]}')) as post:
+            scoring.rank(["a"], CFG, cache_path=cache)
+            scoring.rank(["a"], other, cache_path=cache)
+        self.assertEqual(post.call_count, 2)
+
+
 class RankTests(unittest.TestCase):
     def test_no_key_means_no_call(self):
         with mock.patch.object(scoring.creds, "get", return_value=None), \
@@ -63,6 +99,14 @@ class RankTests(unittest.TestCase):
         with mock.patch.object(scoring.creds, "get", return_value="k"), \
              mock.patch.object(scoring, "_post", side_effect=OSError("down")):
             self.assertIsNone(scoring.rank(["a"], CFG))
+
+    def test_the_performance_brief_is_sent_with_the_candidates(self):
+        with mock.patch.object(scoring.creds, "get", return_value="k"), \
+             mock.patch.object(scoring, "_post",
+                               return_value=reply('{"scores":[{"i":1,"score":2}]}')) as post:
+            scoring.rank(["a"], CFG, brief="best sources: Library A")
+        sent = post.call_args[0][1]["messages"][1]["content"]
+        self.assertIn("Library A", sent)
 
     def test_a_good_answer_comes_back_in_order(self):
         with mock.patch.object(scoring.creds, "get", return_value="k"), \
@@ -267,6 +311,301 @@ class RankTests(unittest.TestCase):
         # 0-10 model score, weight 1.5 -> at most 6 points
         self.assertEqual(scoring.bonus([10.0], 1.5), [6.0])
         self.assertEqual(scoring.bonus([0.0], 1.5), [0.0])
+
+
+LOCAL = "http://127.0.0.1:11434/v1"
+LISTING = {"models": [
+    {"id": "thinker:8b", "size": 8_000_000_000, "ctx": 131072,
+     "thinking": True, "caps": ["completion", "thinking"]},
+    {"id": "tiny:1b", "size": 1_000_000_000, "ctx": 8192,
+     "thinking": False, "caps": ["completion"]},
+    {"id": "best:4b", "size": 3_000_000_000, "ctx": 32768,
+     "thinking": False, "caps": ["completion"]},
+    {"id": "embed:0.6b", "size": 600_000_000, "ctx": 512,
+     "thinking": False, "caps": ["embedding"]},
+]}
+
+
+class CompareTests(unittest.TestCase):
+    def _answers(self, url, payload, headers, timeout=30):
+        model = payload["model"]
+        scores = ([2, 9, 1, 7, 2, 8] if model == "best:4b"
+                  else [5, 5, 5, 5, 5, 5])
+        return reply(json.dumps({"scores": [{"i": i + 1, "score": s}
+                                             for i, s in enumerate(scores)]}))
+
+    def test_compare_uses_only_completion_non_thinking_models(self):
+        with mock.patch.object(scoring, "_installed", return_value=LISTING), \
+             mock.patch.object(scoring, "_post", side_effect=self._answers):
+            got = scoring.compare_models({"base_url": LOCAL})
+        self.assertEqual([r["model"] for r in got["models"]], ["tiny:1b", "best:4b"])
+        self.assertEqual({r["model"] for r in got["skipped"]},
+                         {"thinker:8b", "embed:0.6b"})
+        best = next(r for r in got["models"] if r["model"] == "best:4b")
+        self.assertTrue(best["ok"])
+        self.assertTrue(best["expected_top"])
+        self.assertEqual(best["top"], 2)
+        flat = next(r for r in got["models"] if r["model"] == "tiny:1b")
+        self.assertFalse(flat["ok"])
+
+    def test_compare_is_local_only(self):
+        got = scoring.compare_models({"base_url": "https://api.groq.com/openai/v1"})
+        self.assertIn("local endpoint only", got["error"])
+
+    def test_compare_saves_verdicts_for_auto_pick(self):
+        import tempfile
+        data = Path(tempfile.mkdtemp())
+        cfg = {"base_url": LOCAL, "_paths": {"data": str(data)}}
+        with mock.patch.object(scoring, "_installed", return_value=LISTING), \
+             mock.patch.object(scoring, "_post", side_effect=self._answers):
+            report = scoring.compare_models(cfg)
+        self.assertTrue(report["saved"])
+        saved = json.loads((data / scoring.COMPARE_NAME).read_text())
+        self.assertEqual({r["model"] for r in saved["tasks"]["rank"]["models"]},
+                         {"tiny:1b", "best:4b"})
+        got = scoring.auto_pick(cfg, listing=LISTING)
+        self.assertEqual(got["model"], "best:4b")
+        self.assertTrue(got.get("measured"))
+        self.assertIn("comparison", got["reason"])
+
+    def test_compare_can_measure_trend_picking(self):
+        with mock.patch.object(scoring, "_installed", return_value=LISTING), \
+             mock.patch("clipforge.trends.suggest",
+                        return_value=[{"topic": "storm", "queries": ["storm"]}]) as suggest:
+            got = scoring.compare_models({"base_url": LOCAL}, task="trends")
+        self.assertEqual([r["model"] for r in got["models"]], ["tiny:1b", "best:4b"])
+        self.assertTrue(all(r["ok"] for r in got["models"]))
+        self.assertTrue(all(r["topics"] == ["storm"] for r in got["models"]))
+        self.assertEqual(suggest.call_count, 2)
+
+    def test_compare_can_measure_translation(self):
+        translated = {"title": "El perro robó el pastel",
+                      "description": "Lo llevó al sofá y miró a la cámara."}
+        with mock.patch.object(scoring, "_installed", return_value=LISTING), \
+             mock.patch("clipforge.translator.localize",
+                        return_value=translated) as localize:
+            got = scoring.compare_models({"base_url": LOCAL}, task="translate")
+        self.assertEqual(len(got["models"]), 2)
+        self.assertTrue(all(r["ok"] and r["title"] for r in got["models"]))
+        self.assertEqual(localize.call_count, 2)
+
+    def test_translation_that_returns_the_source_text_fails(self):
+        with mock.patch.object(scoring, "_installed", return_value=LISTING), \
+             mock.patch("clipforge.translator.localize",
+                        return_value=dict(scoring.COMPARE_TRANSLATE)):
+            got = scoring.compare_models({"base_url": LOCAL}, task="translate")
+        self.assertTrue(all(not r["ok"] for r in got["models"]))
+        self.assertIn("unchanged", got["models"][0]["error"])
+
+    def test_a_failed_model_is_reported_not_raised(self):
+        with mock.patch.object(scoring, "_installed", return_value=LISTING), \
+             mock.patch.object(scoring, "_post", side_effect=OSError("down")):
+            got = scoring.compare_models({"base_url": LOCAL})
+        self.assertTrue(got["models"])
+        self.assertTrue(all(not r["ok"] for r in got["models"]))
+        self.assertTrue(all(r["error"] for r in got["models"]))
+
+
+class AutoModelTests(unittest.TestCase):
+    def test_auto_ranking_prefers_the_largest_non_thinking_completion_model(self):
+        got = scoring.auto_pick({"base_url": LOCAL}, listing=LISTING)
+        # thinker:8b is bigger but would spend the budget reasoning; embed only
+        # embeds; best:4b is the most capable model that can actually answer.
+        self.assertEqual(got["model"], "best:4b")
+        self.assertIn("non-thinking", got["reason"])
+
+    def test_a_model_that_cannot_hold_the_ranking_prompt_is_passed_over(self):
+        listing = {"models": [
+            {"id": "roomy:3b", "size": 2_000_000_000, "ctx": 8192,
+             "thinking": False, "caps": ["completion"]},
+            {"id": "tight:9b", "size": 9_000_000_000, "ctx": 4096,
+             "thinking": False, "caps": ["completion"]}]}
+        got = scoring.auto_pick({"base_url": LOCAL}, task="rank", listing=listing)
+        self.assertEqual(got["model"], "roomy:3b")
+        self.assertIn("fits moment ranking", got["reason"])
+
+    def test_translation_prefers_a_multilingual_family(self):
+        listing = {"models": [
+            {"id": "plain:4b", "size": 4_000_000_000, "ctx": 8192,
+             "thinking": False, "caps": ["completion"]},
+            {"id": "qwen3:1.7b", "size": 1_700_000_000, "ctx": 32768,
+             "thinking": False, "caps": ["completion"]}]}
+        got = scoring.auto_pick({"base_url": LOCAL}, task="translate", listing=listing)
+        self.assertEqual(got["model"], "qwen3:1.7b")
+        self.assertIn("multilingual family", got["reason"])
+
+    def test_a_saved_verdict_matches_the_latest_tag(self):
+        import tempfile
+        data = Path(tempfile.mkdtemp())
+        cfg = {"base_url": LOCAL, "_paths": {"data": str(data)}}
+        (data / scoring.COMPARE_NAME).write_text(json.dumps({"tasks": {"copy": {
+            "at": time.time(),
+            "models": [{"model": "proven", "ok": True, "seconds": 5}]}}}))
+        listing = {"models": [
+            {"id": "big:8b", "size": 8_000_000_000, "ctx": 32768,
+             "thinking": False, "caps": ["completion"]},
+            {"id": "proven:latest", "size": 1_000_000_000, "ctx": 8192,
+             "thinking": False, "caps": ["completion"]}]}
+        got = scoring.auto_pick(cfg, task="copy", listing=listing)
+        self.assertEqual(got["model"], "proven:latest")
+        self.assertTrue(got.get("measured"))
+
+    def test_a_measured_winner_beats_guessing_from_size(self):
+        import tempfile
+        data = Path(tempfile.mkdtemp())
+        cfg = {"base_url": LOCAL, "_paths": {"data": str(data)}}
+        (data / scoring.COMPARE_NAME).write_text(json.dumps({"tasks": {"rank": {
+            "at": time.time(),
+            "models": [
+                {"model": "big:8b", "ok": True, "expected_top": False,
+                 "spread": 1.0, "seconds": 40},
+                {"model": "proven:3b", "ok": True, "expected_top": False,
+                 "expected_score": 9.0, "spread": 5.0, "seconds": 20}]}}}))
+        listing = {"models": [
+            {"id": "big:8b", "size": 8_000_000_000, "ctx": 32768,
+             "thinking": False, "caps": ["completion"]},
+            {"id": "proven:3b", "size": 3_000_000_000, "ctx": 8192,
+             "thinking": False, "caps": ["completion"]}]}
+        got = scoring.auto_pick(cfg, task="rank", listing=listing)
+        self.assertEqual(got["model"], "proven:3b")
+        self.assertTrue(got.get("measured"))
+
+    def test_a_rank_model_that_rates_the_standout_poorly_does_not_displace_size(self):
+        import tempfile
+        data = Path(tempfile.mkdtemp())
+        cfg = {"base_url": LOCAL, "_paths": {"data": str(data)}}
+        (data / scoring.COMPARE_NAME).write_text(json.dumps({"tasks": {"rank": {
+            "at": time.time(),
+            "models": [{"model": "tiny:1b", "ok": True, "expected_top": False,
+                         "expected_score": 5.0, "spread": 6.0, "seconds": 5}]}}}))
+        got = scoring.auto_pick(cfg, task="rank", listing=LISTING)
+        self.assertEqual(got["model"], "best:4b")
+        self.assertFalse(got.get("measured"))
+
+    def test_a_stale_comparison_is_ignored(self):
+        import tempfile
+        data = Path(tempfile.mkdtemp())
+        cfg = {"base_url": LOCAL, "_paths": {"data": str(data)}}
+        (data / scoring.COMPARE_NAME).write_text(json.dumps({"tasks": {"rank": {
+            "at": time.time() - 40 * 86400,
+            "models": [{"model": "tiny:1b", "ok": True, "expected_top": True,
+                         "spread": 5.0, "seconds": 5}]}}}))
+        got = scoring.auto_pick(cfg, task="rank", listing=LISTING)
+        self.assertEqual(got["model"], "best:4b")
+        self.assertFalse(got.get("measured"))
+
+    def test_an_unknown_context_is_still_a_candidate(self):
+        listing = {"models": [{"id": "local:3b", "size": 2_000_000_000,
+                               "ctx": 0, "thinking": False}]}
+        got = scoring.auto_pick({"base_url": LOCAL}, listing=listing)
+        self.assertEqual(got["model"], "local:3b")
+
+    def test_auto_says_why_when_every_model_thinks(self):
+        listing = {"models": [{"id": "r1:1.5b", "size": 1_100_000_000,
+                               "ctx": 131072, "thinking": True}]}
+        got = scoring.auto_pick({"base_url": LOCAL}, listing=listing)
+        self.assertEqual(got["model"], "")
+        self.assertIn("thinking model", got["error"])
+
+    def test_auto_never_picks_an_embedding_model(self):
+        listing = {"models": [{"id": "embed:0.6b", "size": 600_000_000,
+                               "thinking": False, "caps": ["embedding"]}]}
+        got = scoring.auto_pick({"base_url": LOCAL}, listing=listing)
+        self.assertIn("completion", got["error"])
+
+    def test_auto_picks_one_model_per_task(self):
+        got = scoring.auto_picks({"base_url": LOCAL}, listing=LISTING)
+        self.assertEqual(got["rank"]["model"], "best:4b")
+        self.assertEqual(got["rank"]["label"], "moment ranking")
+        self.assertEqual(got["edit"]["model"], "best:4b")
+        self.assertEqual(got["edit"]["label"], "clip editing")
+
+    def test_auto_off_uses_the_configured_model(self):
+        got = scoring.resolve_model({"base_url": LOCAL, "model": "hand:2b"})
+        self.assertEqual(got["model"], "hand:2b")
+        self.assertFalse(got["auto"])
+        self.assertEqual(got["source"], "manual")
+
+    def test_auto_on_uses_the_best_installed_model(self):
+        cfg = {"base_url": LOCAL, "model": "hand:2b", "auto_model": True}
+        with mock.patch.object(scoring, "_installed", return_value=LISTING):
+            got = scoring.resolve_model(cfg)
+        self.assertEqual(got["model"], "best:4b")
+        self.assertTrue(got["auto"])
+        self.assertEqual(got["source"], "auto")
+
+    def test_a_task_pin_beats_auto(self):
+        cfg = {"base_url": LOCAL, "model": "hand:2b", "auto_model": True,
+               "tasks": {"rank": "pinned:2b"}}
+        with mock.patch.object(scoring, "_installed") as installed:
+            got = scoring.resolve_model(cfg)
+        self.assertEqual(got["model"], "pinned:2b")
+        self.assertEqual(got["source"], "task")
+        installed.assert_not_called()
+
+    def test_an_edit_pin_is_independent_of_the_rank_pin(self):
+        cfg = {"base_url": LOCAL, "model": "hand:2b",
+               "tasks": {"rank": "rank:2b", "edit": "edit:2b"}}
+        self.assertEqual(scoring.resolve_model(cfg, "rank")["model"], "rank:2b")
+        self.assertEqual(scoring.resolve_model(cfg, "edit")["model"], "edit:2b")
+
+    def test_a_task_set_to_auto_works_with_the_global_toggle_off(self):
+        cfg = {"base_url": LOCAL, "model": "hand:2b", "tasks": {"rank": "auto"}}
+        with mock.patch.object(scoring, "_installed", return_value=LISTING):
+            got = scoring.resolve_model(cfg)
+        self.assertEqual(got["model"], "best:4b")
+        self.assertTrue(got["auto"])
+
+    def test_auto_is_ignored_for_a_cloud_endpoint(self):
+        cfg = {"base_url": "https://api.groq.com/openai/v1", "model": "cloud:70b",
+               "auto_model": True}
+        with mock.patch.object(scoring, "_installed") as installed:
+            got = scoring.resolve_model(cfg)
+        self.assertEqual(got["model"], "cloud:70b")
+        self.assertIn("local endpoint only", got["error"])
+        installed.assert_not_called()
+
+    def test_auto_falls_back_to_the_manual_model_and_says_why(self):
+        cfg = {"base_url": LOCAL, "model": "hand:2b", "auto_model": True}
+        with mock.patch.object(scoring, "_installed",
+                               return_value={"models": [], "error": "refused"}):
+            got = scoring.resolve_model(cfg)
+        self.assertEqual(got["model"], "hand:2b")
+        self.assertFalse(got["auto"])
+        self.assertIn("refused", got["error"])
+
+    def test_ranking_sends_the_auto_picked_model_and_records_it(self):
+        cfg = {"enabled": True, "base_url": LOCAL, "model": "hand:2b",
+               "auto_model": True}
+        why: dict = {}
+        with mock.patch.object(scoring, "_installed", return_value=LISTING), \
+             mock.patch.object(scoring.creds, "get", return_value=None), \
+             mock.patch.object(scoring, "_post", return_value=reply("[6, 4]")) as post:
+            self.assertEqual(scoring.rank(["a", "b"], cfg, why=why), [6.0, 4.0])
+        self.assertEqual(post.call_args[0][1]["model"], "best:4b")
+        self.assertEqual(why["model"], "best:4b")
+        self.assertTrue(why["auto"])
+
+    def test_a_probe_tests_the_auto_pick_not_the_stale_manual_name(self):
+        cfg = {"enabled": True, "base_url": LOCAL, "model": "missing:8b",
+               "auto_model": True}
+        with mock.patch.object(scoring, "_installed", return_value=LISTING), \
+             mock.patch.object(scoring.creds, "get", return_value=None), \
+             mock.patch.object(scoring, "_post", return_value=reply("[9, 1]")):
+            got = scoring.probe(cfg)
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["model"], "best:4b")
+        self.assertTrue(got["auto"])
+
+
+class PathPlumbingTests(unittest.TestCase):
+    def test_ai_settings_carries_the_data_dir_without_mutating_config(self):
+        from clipforge.config import ai_settings
+        cfg = {"ai": {"model": "m"}, "_paths": {"data": Path("/tmp/x")}}
+        got = ai_settings(cfg)
+        self.assertEqual(got["model"], "m")
+        self.assertEqual(got["_paths"]["data"], Path("/tmp/x"))
+        self.assertNotIn("_paths", cfg["ai"])
 
 
 if __name__ == "__main__":

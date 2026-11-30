@@ -1,5 +1,6 @@
 """Optional auto-subtitles: transcribe with faster-whisper, write an .srt."""
 import os
+import re
 from pathlib import Path
 
 
@@ -32,6 +33,48 @@ def transcribe_to_srt(src: str, title_hint: str = "clip") -> str | None:
 
     srt_path.parent.mkdir(parents=True, exist_ok=True)
     return str(srt_path)
+
+
+def read_srt_segments(path: str | Path) -> list[dict]:
+    """Timed spoken lines from an .srt, for AI edit without another ASR run."""
+    try:
+        raw = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    out: list[dict] = []
+    for block in re.split(r"\r?\n\s*\r?\n", raw):
+        rows = [r.strip() for r in block.splitlines() if r.strip()]
+        if rows and rows[0].isdigit():
+            rows = rows[1:]
+        if not rows or "-->" not in rows[0]:
+            continue
+        times = re.findall(r"(\d+):(\d+):(\d+)[,.](\d+)", rows[0])
+        if len(times) != 2:
+            continue
+        def sec(parts):
+            h, m, s, ms = (int(x) for x in parts)
+            return h * 3600 + m * 60 + s + ms / 1000.0
+        text = " ".join(rows[1:]).strip()
+        if text:
+            out.append({"start": sec(times[0]), "end": sec(times[1]), "text": text})
+    return out
+
+
+def read_srt_text(path: str | Path, limit: int = 1600) -> str:
+    """Plain spoken text from an .srt, for AI copy without another ASR run."""
+    try:
+        raw = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines: list[str] = []
+    for block in re.split(r"\r?\n\s*\r?\n", raw):
+        rows = [r.strip() for r in block.splitlines() if r.strip()]
+        if rows and rows[0].isdigit():   # cue number, not spoken text
+            rows = rows[1:]
+        rows = [r for r in rows if "-->" not in r]
+        if rows:
+            lines.append(" ".join(rows))
+    return " ".join(lines)[:max(0, int(limit))].strip()
 
 
 def _merge(segments, total, max_gap: float = 0.6, max_len: int = 6):

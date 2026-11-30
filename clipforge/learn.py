@@ -85,6 +85,96 @@ def hook_weights(st, min_posts: int = 2) -> dict[str, float]:
     return {r["template"]: max(0.4, min(3.0, r["per_day"] / median)) for r in measured}
 
 
+def performance_brief(st, min_measured: int = 3, top: int = 2) -> str | None:
+    """A short, evidence-only note on what is earning views.
+
+    Fed to the ranking prompt as context, never as a hard override. Returns
+    None until there are enough measured posts; a couple of lucky clips must
+    not turn into a permanent thumb on the scale.
+    """
+    measured = [v for k, v in getattr(st, "d", {}).items()
+                if not k.startswith("_") and clip_score(v) is not None]
+    if len(measured) < max(1, int(min_measured)):
+        return None
+
+    def best(getter, label: str) -> str | None:
+        groups: dict[str, list[float]] = {}
+        for item in measured:
+            name = str(getter(item) or "").strip()
+            if not name:
+                continue
+            groups.setdefault(name, []).append(float(clip_score(item) or 0))
+        rows = [(name, len(vals), sum(vals) / len(vals))
+                for name, vals in groups.items() if len(vals) >= 2]
+        if not rows:
+            return None
+        rows.sort(key=lambda r: (-r[2], -r[1], r[0]))
+        return f"{label}: " + "; ".join(
+            f"{name} ({n} posts, {per_day:.0f}/day)" for name, n, per_day in rows[:top])
+
+    bits = [
+        best(lambda v: v.get("source_name") or v.get("series"), "best sources"),
+        best(lambda v: v.get("genre"), "best genres"),
+        best(lambda v: v.get("hook_template") or v.get("hook"), "best hooks"),
+    ]
+    bits = [b for b in bits if b]
+    if not bits:
+        return None
+    return ("Measured performance on this channel (views/day, use only to break "
+            "close calls): " + " | ".join(bits))[:600]
+
+
+def _norm_title(text) -> str:
+    return " ".join(str(text or "").split()).lower()[:200]
+
+
+def copy_variant_report(st, min_posts: int = 1) -> list[dict]:
+    """A/B copy results, joined to the platform each variant was posted on.
+
+    Rows are grouped by the title too, not only by variant index: regenerating
+    the copy must start a fresh experiment instead of crediting old views to new
+    text. Records from before titles were stored group under an empty title and
+    are ignored by the learned picker.
+    """
+    groups: dict[tuple[int, str, str], dict] = {}
+    for key, item in getattr(st, "d", {}).items():
+        if key.startswith("_"):
+            continue
+        used = item.get("copy_variant") or {}
+        titles = item.get("copy_variant_title") or {}
+        for platform, raw_idx in used.items():
+            try:
+                idx = int(raw_idx)
+            except (TypeError, ValueError):
+                continue
+            metric = (item.get("metrics") or {}).get(platform) or {}
+            if not metric:
+                continue
+            views = int(metric.get("views") or metric.get("plays") or 0)
+            likes = int(metric.get("likes") or 0)
+            raw_title = str(titles.get(platform) if isinstance(titles, dict) else "")[:80]
+            title = _norm_title(raw_title)
+            g = groups.setdefault((idx, platform, title), {
+                "variant": idx, "platform": platform, "title": title,
+                "sample": raw_title, "posts": 0,
+                "views": 0, "likes": 0, "_scores": [],
+            })
+            g["posts"] += 1
+            g["views"] += views
+            g["likes"] += likes
+            g["_scores"].append((views + 10 * likes) / age_days(item))
+    rows = []
+    for g in groups.values():
+        scores = g.pop("_scores")
+        if g["posts"] < min_posts:
+            continue
+        g["measured"] = g["posts"]
+        g["per_day"] = round(statistics.mean(scores), 1) if scores else 0.0
+        rows.append(g)
+    rows.sort(key=lambda r: (-r["per_day"], -r["posts"], r["variant"], r["platform"]))
+    return rows
+
+
 def summary(st, top: int = 4) -> dict:
     """Compact dashboard view: top hooks + how much evidence there is."""
     rows = hook_report(st)
@@ -96,4 +186,5 @@ def summary(st, top: int = 4) -> dict:
         "samples": sum(r["measured"] for r in rows),
         "templates": len(rows),
         "learning": bool(measured) and len(measured) >= 2,
+        "copy_variants": copy_variant_report(st)[:4],
     }

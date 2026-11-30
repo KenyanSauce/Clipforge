@@ -98,6 +98,84 @@ class HeartbeatTests(unittest.TestCase):
         self.assertFalse(heartbeat.alive(self.cfg))
 
 
+class HealthHistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = _cfg(Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_checks_are_kept_in_order_for_the_dashboard(self):
+        heartbeat.note_check(self.cfg, {"alive": True, "age_s": 3})
+        heartbeat.note_check(self.cfg, {"alive": False, "age_s": 600}, alerted=True)
+        got = heartbeat.history(self.cfg)
+        self.assertEqual([r["alive"] for r in got], [True, False])
+        self.assertTrue(got[-1]["alerted"])
+
+    def test_only_the_last_two_hours_are_kept(self):
+        for _ in range(heartbeat.KEEP_CHECKS + 6):
+            heartbeat.note_check(self.cfg, {"alive": True, "age_s": 1})
+        self.assertEqual(len(heartbeat.history(self.cfg, limit=100)), heartbeat.KEEP_CHECKS)
+
+    def test_a_corrupt_history_is_empty_not_a_crash(self):
+        heartbeat.checks_file(self.cfg).write_text("[]garbage")
+        self.assertEqual(heartbeat.history(self.cfg), [])
+        heartbeat.note_check(self.cfg, {"alive": True, "age_s": 1})  # rewrites cleanly
+        self.assertEqual(len(heartbeat.history(self.cfg)), 1)
+
+
+class DashboardRestartTests(unittest.TestCase):
+    """A restarted dashboard must replace the old beat, not look dead."""
+
+    SCRIPT = ("import sys\n"
+              "from clipforge import webui\n"
+              "cfg = {'_paths': {'data': sys.argv[1]}, 'schedule': {},\n"
+              "       'post': {}, 'system': {}}\n"
+              "webui.serve(cfg, port=0)\n")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = _cfg(Path(self.tmp.name))
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        self.tmp.cleanup()
+
+    def _start(self):
+        p = subprocess.Popen([sys.executable, "-c", self.SCRIPT, str(self.cfg["_paths"]["data"])],
+                             cwd=str(ROOT), stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        self.procs.append(p)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if heartbeat.read(self.cfg).get("pid") == p.pid:
+                return p
+            if p.poll() is not None:
+                break
+            time.sleep(0.1)
+        self.fail(f"dashboard did not write a beat (exit {p.poll()})")
+
+    def test_a_restarted_dashboard_beats_again_under_its_new_pid(self):
+        first = self._start()
+        self.assertTrue(heartbeat.alive(self.cfg))
+        first.terminate()
+        first.wait(timeout=10)
+        second = self._start()
+        self.assertNotEqual(first.pid, second.pid)
+        info = heartbeat.status(self.cfg)
+        self.assertTrue(info["alive"], "a restart must look alive, not stale")
+        self.assertEqual(info["pid"], second.pid)
+        self.assertLessEqual(info["age_s"], 5)
+
+
 class HealthcheckTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -20,6 +20,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import config as _config
 from . import heartbeat, publishing, runlock, stops
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -146,7 +147,21 @@ def _probe_ai(cfg: dict) -> tuple[dict, int]:
         return {"ok": False,
                 "error": "a model test is already running — wait for it to answer"}, 409
     try:
-        return scoring.probe(cfg.get("ai") or {}), 200
+        return scoring.probe(_config.ai_settings(cfg)), 200
+    finally:
+        _AI_TESTING.release()
+
+
+def _ai_compare(cfg: dict, task: str) -> tuple[dict, int]:
+    """Compare installed models on one task; one comparison at a time."""
+    from . import scoring
+    task = str(task or "rank")
+    if task not in ("rank", "copy", "edit", "trends", "translate"):
+        return {"error": "compare task must be rank, copy, edit, trends or translate"}, 400
+    if not _AI_TESTING.acquire(blocking=False):
+        return {"error": "a model test/comparison is already running"}, 409
+    try:
+        return scoring.compare_models(_config.ai_settings(cfg), task=task), 200
     finally:
         _AI_TESTING.release()
 
@@ -201,7 +216,7 @@ _STOPPED: dict[str, dict] = stops.MEM
 # Every job the dashboard can spawn. A stop request is limited to these names
 # so an endpoint call can never signal an arbitrary process.
 STOPPABLE = ("once", "post", "doctor", "results", "pull", "reclip", "recut",
-             "transcribe", "connect", "ytauth")
+             "transcribe", "connect", "ytauth", "trends")
 
 
 def _track(name: str, proc) -> None:
@@ -394,7 +409,7 @@ def _run_guard_loop() -> None:
 
 def _spawn(name: str, cfg: dict) -> dict:
     """Start a background CLI run (once/doctor/post/results) with a viewable log."""
-    if name not in ("once", "doctor", "post", "results"):
+    if name not in ("once", "doctor", "post", "results", "trends"):
         return {"started": False, "error": "unknown command"}
     p = Handler.procs.get(name)
     if p is not None and p.poll() is None:
@@ -404,8 +419,13 @@ def _spawn(name: str, cfg: dict) -> dict:
     logf = _open_log(logdir / f"{name}.log")
     logf.write(f"\n===== run started {time.strftime('%F %T')} =====\n")
     logf.flush()
+    cmd = [sys.executable, str(PROJECT / "main.py"), name]
+    if name == "trends":
+        # The reuse check is the point of the card: one CC-filtered search per
+        # idea, a few seconds on top of the model call.
+        cmd.append("--search")
     proc = subprocess.Popen(
-        [sys.executable, str(PROJECT / "main.py"), name],
+        cmd,
         stdout=logf, stderr=subprocess.STDOUT,
         start_new_session=True, cwd=str(PROJECT), env=_job_env(),
     )
@@ -788,6 +808,16 @@ _GLANG = """<!doctype html>
     </div>
 
     <div class="card">
+      <h2>Growth <span id="growth-sum" style="float:right;text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
+      <div id="growth"></div>
+    </div>
+
+    <div class="card">
+      <h2>Trending now <span id="trends-sum" style="float:right;text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
+      <div id="trends"></div>
+    </div>
+
+    <div class="card">
       <h2>Clips</h2>
       <div id="queue"></div>
     </div>
@@ -816,6 +846,26 @@ _GLANG = """<!doctype html>
         <button class="primary" id="b-cut" onclick="saveRecut()">Save re-cut</button>
         <button class="icon" onclick="document.getElementById('cut').close()">Cancel</button>
         <span class="msg" id="cutmsg" style="flex:1"></span>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="copydlg">
+    <h3 style="margin-bottom:12px;font-size:14px">Post copy — <span id="copy-key" class="mono"></span></h3>
+    <div style="display:grid;gap:9px;min-width:min(680px,90vw)">
+      <label class="empty">Variant <select id="copy-variant" onchange="selectCopyVariant(this.value)"></select></label>
+      <label class="empty">Platform override <select id="copy-platform" onchange="selectCopyPlatform()"><option value="">use the selected variant</option></select></label>
+      <label class="empty">Title <input id="copy-title" maxlength="90" style="width:100%"></label>
+      <label class="empty">Description <textarea id="copy-desc" maxlength="240" rows="3" style="width:100%"></textarea></label>
+      <label class="empty">Hashtags <input id="copy-tags" placeholder="#one #two" style="width:100%"></label>
+      <div class="empty" id="copy-note"></div>
+      <div id="copy-previews" style="display:grid;gap:8px"></div>
+      <div class="row" style="margin-top:6px">
+        <button class="primary" id="b-copy" onclick="saveCopy()">Save copy</button>
+        <button class="icon" id="b-regen" onclick="regenCopy()">↻ Regenerate</button>
+        <button class="icon" id="b-clear-override" onclick="clearCopyOverride()" style="display:none">Use variant</button>
+        <button class="icon" onclick="document.getElementById('copydlg').close()">Cancel</button>
+        <span class="msg" id="copymsg" style="flex:1"></span>
       </div>
     </div>
   </dialog>
@@ -902,7 +952,7 @@ async function refresh(){
           ? `<img src="/api/thumb/${encodeURIComponent(r.key)}" loading="lazy" style="width:64px;height:38px;object-fit:cover;border-radius:6px;cursor:pointer" onclick="preview('${r.key}')" title="Preview">`
           : (r.expired?'—':`<button class="icon" onclick="preview('${r.key}')" title="Preview">▶</button>`)}</td>
         <td class="mono">${st.winners&&st.winners[0]===r.key?'⭐ ':''}${r.key.replace(/^yt:/,'')}</td>
-        <td>${esc(r.title||'—')}${r.expired?' <span class="chip dim">expired</span>':''}</td>
+        <td>${esc(((r.ai_copy||{}).title)||r.title||'—')}${r.ai_copy?` <span class="chip return" title="AI title, description and hashtags are used at posting">AI copy</span>`:''}${r.expired?' <span class="chip dim">expired</span>':''}</td>
         <td>${r.views ? `<b>${r.views.toLocaleString()}</b> views${r.likes?` · ${r.likes} ♥`:''}`
                      : (fmtChips(r.posted).match(/✓/)?'awaiting collect':'—')}</td>
         <td>${fmtChips(r.posted, r.links)}${approveMode && !r.done ? `<span class="chip ${r.approved?'return':'warn'}">${r.approved?'approved':'needs ✓'}</span>` : ''}${r.review_in>0 ? `<span class="chip warn" title="Inside its review window — ✅ posts it now, 🗑 skips it">posts in ${r.review_in}m</span>` : ''}${r.gate_ok===false ? `<span class="chip ${r.gate_override?'dim':'warn'}" title="${esc((r.gate_reasons||[]).join(' · '))}">${r.gate_override?'gate overridden':'gate blocked'}</span>` : ''}</td>
@@ -911,6 +961,7 @@ async function refresh(){
            ${r.gate_ok===false && !r.gate_override ? `<button class="icon" onclick="gateOverride('${r.key}',true)" title="Quality gate blocked this clip — post it anyway">⚠</button>` : ''}
            ${r.views&&!r.expired ? `<button class="icon" onclick="reclip('${r.key}')" title="Winner! Cut more from this source">⏭</button>` : ''}
            ${!r.expired ? `<a class="icon" href="/api/clip/${encodeURIComponent(r.key)}?download=1" title="Download this clip so it survives the ${s.keep_hours}h cleanup">⬇</a>` : ''}
+           <button class="icon" onclick="editCopy('${r.key}')" title="Edit AI copy and preview the exact platform captions">📝</button>
            ${!r.expired ? `<button class="icon" onclick="editClip('${r.key}')" title="Manual edit: trim + effects">✂</button>` : ''}
            <button class="icon danger" onclick="askDel('${r.key}')" title="Delete clip">🗑</button></td>
       </tr>`).join('')}</table>
@@ -945,17 +996,30 @@ async function refresh(){
     // system health: is it still posting, is it about to run out of disk, is
     // anything expiring — the three things that matter on a months-long run
     const h = s.health || {};
-    const ago = (h.last_post_h === null || h.last_post_h === undefined) ? 'never'
+    const lastPost = (h.last_post_h === null || h.last_post_h === undefined) ? 'never'
               : (h.last_post_h < 1 ? 'under an hour ago' : `${h.last_post_h}h ago`);
+    // liveness: the dashboard owns the scheduler and watchdog, so a dead one
+    // is a paused system. Show the heartbeat plus the timer's recent checks.
+    const lv = s.liveness || {};
+    const lvs = lv.status || {};
+    const hm = t => new Date(t * 1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+    const checks = (lv.checks || []).slice(-6).map(k=>
+      `<span class="chip ${k.alive?'dim':'warn'}" title="health check ${k.alive?'— dashboard alive':'— dashboard down'}${k.alerted?' (alert sent)':''}">${k.alive?'✓':'⚠'} ${hm(k.at)}</span>`).join(' ');
     dataPaths = s.paths || {};
     document.getElementById('health').innerHTML = `
       <div class="stats">
-        <div class="stat"><b>${ago}</b><span>since last successful post</span></div>
+        <div class="stat"><b>${lastPost}</b><span>since last successful post</span></div>
         <div class="stat"><b>${h.disk_free_gb ?? '—'} GB</b><span>disk free (${h.disk_free_pct ?? 0}%)</span></div>
         <div class="stat"><b>${h.pending ?? 0}</b><span>waiting to post</span></div>
         <div class="stat"><b>${Object.keys(h.failed||{}).length}</b><span>failed posts</span></div>
         <div class="stat"><b>${h.state_mb ?? 0} MB</b><span>state · ${h.raw_mb ?? 0} MB raw sources</span></div>
       </div>
+      <div class="empty" style="margin-top:8px">dashboard ${lvs.alive
+        ? `<b class="ok">running</b> · last beat ${ago(lvs.age_s || 0)}`
+        : `<b class="err">NOT running</b> · ${lvs.age_s === null || lvs.age_s === undefined
+            ? 'never seen' : `last beat ${ago(lvs.age_s)}`} — auto-pilot and the watchdog are paused`}
+        <span class="chip dim" title="main.py healthcheck, run every 5 min by the install timer">checked every 5 min</span>
+        ${checks}</div>
       ${(s.paths && s.paths.state) ? `<div class="empty" style="margin-top:10px">queue <span class="mono">${esc(s.paths.state)}</span> · media <span class="mono">${esc(s.paths.out||'')}</span> · data <span class="mono">${esc(s.paths.data||'')}</span>
         <button class="icon" id="copy-data-paths" onclick="copyDataPaths()" title="copy these file paths">${esc(dataCopyMsg||'📋 copy')}</button>
         <button class="icon" onclick="openFolder('data')" title="open the data folder in your file manager">📂 open</button></div>` : ''}
@@ -990,6 +1054,12 @@ async function refresh(){
            <td>${h.measured ? h.per_day.toLocaleString() : '—'}</td></tr>`).join('')}</table>
          <div class="empty">Proven hooks are picked more often — but never to zero chance, so new lines keep getting tested.</div>`
       : `<div class="empty">Hook data builds up as clips post: each clip records the opener it used. After <b>Collect results</b> brings views back, the winners get weighted up automatically.</div>`;
+    if(ins.copy_variants && ins.copy_variants.length){
+      document.getElementById('insights').innerHTML +=
+        `<table style="margin-top:10px"><tr><th>Copy A/B</th><th>Title</th><th>Platform</th><th>Posts</th><th>Views/day</th></tr>
+         ${ins.copy_variants.map(v=>`<tr><td>variant ${v.variant+1}</td><td>${esc(v.sample || '—')}</td><td>${esc(v.platform)}</td><td>${v.posts}</td><td>${Math.round(v.per_day).toLocaleString()}</td></tr>`).join('')}</table>
+         <div class="empty">Each title is measured separately, so regenerating copy starts a fresh test; once one title clearly wins on a platform, it is used there.</div>`;
+    }
     // which page is actually earning views — the routing question, answered
     const pages = s.pages || [];
     if(pages.length){
@@ -999,6 +1069,30 @@ async function refresh(){
            <td>${p.views.toLocaleString()}</td><td>${p.avg.toLocaleString()}</td></tr>`).join('')}</table>
          <div class="empty">Views per page, counted from the account that actually published each clip.</div>`;
     }
+    // growth: views/day per platform, follower counts + growth, next cuts
+    const g = s.growth || {};
+    const gp = (g.platforms || []).filter(p=>p.enabled || p.posts);
+    document.getElementById('growth-sum').textContent = g.measured_posts
+      ? `${g.measured_posts} measured clip${g.measured_posts===1?'':'s'}` : 'no metrics yet';
+    document.getElementById('growth').innerHTML = gp.length ? `
+      <table><tr><th>Platform</th><th>Clips</th><th>Views/day</th><th>Views</th><th>Followers</th><th>Gain</th></tr>
+      ${gp.map(p=>`<tr><th style="text-align:left">${esc(p.platform)}${p.enabled?'':' <span class="chip dim">off</span>'}</th>
+        <th style="text-align:right">${p.posts}${p.posts_7d?` <span class="chip dim">${p.posts_7d} wk</span>`:''}</th>
+        <th style="text-align:right">${Math.round(p.per_day).toLocaleString()}</th><th style="text-align:right">${p.views.toLocaleString()}</th>
+        <th style="text-align:right">${p.followers === null || p.followers === undefined ? '—' : p.followers.toLocaleString()}</th>
+        <th style="text-align:right">${p.gain === null || p.gain === undefined ? '—' : (p.gain>0?'+':'') + p.gain.toLocaleString()}</th></tr>
+        ${(p.accounts||[]).map(a=>`<tr><td style="padding-left:18px">↳ ${esc(a.label)}${a.label!==a.account?` <span class="chip dim mono">${esc(a.account)}</span>`:''}${a.enabled?'':' <span class="chip dim">off</span>'}${a.hooks&&a.hooks[0]?`<div class="empty" style="margin:2px 0 0">“${esc(a.hooks[0].sample)}” · ${Math.round(a.hooks[0].per_day).toLocaleString()}/day${a.series&&a.series[0]?` · ${esc(a.series[0].series)}`:''}</div>`:''}</td>
+          <td style="text-align:right">${a.posts}${a.posts_7d?` <span class="chip dim">${a.posts_7d} wk</span>`:''}</td>
+          <td style="text-align:right">${Math.round(a.per_day).toLocaleString()}</td><td style="text-align:right">${a.views.toLocaleString()}</td>
+          <td style="text-align:right">${a.followers === null || a.followers === undefined ? '—' : a.followers.toLocaleString()}</td>
+          <td style="text-align:right">${a.gain === null || a.gain === undefined ? '—' : (a.gain>0?'+':'') + a.gain.toLocaleString()}</td></tr>`).join('')}`).join('')}</table>
+      ${gp.filter(p=>p.top[0]).map(p=>{const acct=(p.accounts||[]).find(a=>a.account===p.top[0].account);
+        return `<div class="empty">${esc(p.platform)} best${acct?` · <b>${esc(acct.label)}</b>`:''}: <b class="mono">${esc(p.top[0].key)}</b>
+        — ${p.top[0].views.toLocaleString()} views · ${Math.round(p.top[0].per_day).toLocaleString()}/day${p.top[0].hook?` · “${esc(p.top[0].hook)}”`:''}</div>`;}).join('')}
+      ${(g.recommend||[]).length ? `<div class="empty" style="margin-top:8px">what to cut next:</div>` +
+        (g.recommend||[]).map(r=>`<div class="row"><span class="chip return">→</span><span class="empty" style="flex:1">${esc(r)}</span></div>`).join('') : ''}`
+      : `<div class="empty">Nothing measured yet — post a few clips, then <b>Collect results</b>. Followers are read from YouTube/TikTok on the same run.</div>`;
+    renderTrends(s);
     renderMaster(s);
     renderSetup(s, c);
     lastState = s;
@@ -1122,6 +1216,102 @@ async function stopJob(name, pid){
   }catch(e){ m.innerHTML = '<span class="err">' + esc(String(e)) + '</span>'; }
   refresh();
 }
+function renderTrends(s){
+  const el = document.getElementById('trends');
+  const sum = document.getElementById('trends-sum');
+  if(!el) return;
+  const t = s.trends || null;
+  const scanning = !!(s.jobs && s.jobs.trends);
+  sum.innerHTML = scanning ? '<span class="ok">scanning…</span>'
+    : t ? `${esc((t.at_iso||'').replace('T',' '))}${t.stale?' <span class="chip dim">stale</span>':''}`
+    : 'no scan yet';
+  const head = `<div class="row" style="margin-bottom:6px;flex-wrap:wrap">
+    <button class="icon" onclick="scanTrends()" ${scanning?'disabled':''}
+      title="Fetch Google Trends, Reddit and YouTube's most-popular chart, then ask the local model which headlines this channel could clip. Nothing is downloaded.">${scanning?'scanning…':'Scan now'}</button>
+    ${scanning ? '<a href="/logs/trends.log" target="_blank">watch log</a>' : ''}
+    <span id="trendsmsg" class="empty" style="flex:1"></span></div>`;
+  if(!t){
+    el.innerHTML = head + `<div class="empty">No scan yet. <b>Scan now</b> reads what is trending right now (no keys needed beyond the YouTube token you already post with), drops single-word noise, and has the local model pick topics that fit the genres this pipeline posts. Nothing is downloaded or posted.</div>`;
+    return;
+  }
+  const ideas = t.topics || [];
+  // Rows that are already sources should not offer "+ source" again.
+  const srcUrls = new Set(((lastState && lastState.config && lastState.config.whitelist) || [])
+    .map(w=> typeof w==='string' ? w : ((w && w.url) || '')));
+  const reuse = {};
+  (t.reuse||[]).forEach(r=>{ reuse[r.topic] = r; });
+  // Say where the ideas came from: a model answer reads differently from the
+  // raw signals shown when it could not answer (the card must not imply a
+  // judgement that never happened).
+  const prov = t.note
+    ? `<span class="warn">raw signals — ${esc(t.note)}</span>`
+    : t.model ? `ideas from ${esc(t.model)}${t.cached?' (cached)':''}${t.auto?' (auto-picked)':''}`
+    : 'ideas (no model answer)';
+  // Which signals actually answered: a blocked Reddit or an expired YouTube
+  // token explains why the scan looks thin, and the fix lives in config.
+  const src = t.sources || {};
+  const bits = ['google','reddit','youtube'].filter(n=>src[n]).map(n=>{
+    const r = src[n] || {};
+    return r.error ? `<span class="err" title="${esc(r.error)}">${n} ✕</span>`
+                   : `${n} ${r.count||0}`;
+  });
+  if(t.dropped) bits.push(`${t.dropped} noise/duplicate dropped`);
+  let html = head + `<div class="empty" style="margin:0 0 6px">${prov}</div>`;
+  if(bits.length) html += `<div class="empty" style="margin:0 0 6px">sources: ${bits.join(' · ')}</div>`;
+  html += ideas.length ? `<table><tr><th>Idea</th><th>Genre</th><th>Reusable footage</th><th></th></tr>` +
+    ideas.map((i,idx)=>{
+      const r = reuse[i.topic];
+      const srcUrl = 'ytsearch5:' + (((i.queries || [])[0] || i.topic || '').trim());
+      const isSrc = srcUrls.has(srcUrl);
+      const cc = !r ? '<span class="empty" title="this scan did not run the licence check — use Scan now">—</span>'
+        : r.error ? `<span class="err" title="${esc(r.error)}">?</span>`
+        : r.candidates ? `${r.candidates} CC candidate(s)`
+        : '<span class="warn" title="the trend is popular, the footage is not licenced for reuse">none — not reusable</span>';
+      return `<tr><td>${esc(i.topic)}${i.why?`<div class="empty" style="margin:2px 0 0">${esc(i.why)}</div>`:''}</td>
+        <td><span class="chip dim">${esc(i.genre||'auto')}</span>${i.new ? ' <span class="chip return">new</span>' : ''}</td><td class="empty">${cc}</td>
+        <td>${isSrc ? '<span class="chip dim" title="already one of your sources">source</span>'
+          : `<button class="icon" onclick="addTrendSource(${idx})"
+          title="add ytsearch5:${esc((i.queries||[i.topic])[0]||i.topic)} as a source — a search is not a licence, you are responsible for the rights">+ source</button>`}</td></tr>`;
+    }).join('') + '</table>'
+    : '<div class="empty">The scan found nothing usable — every source was blocked or the model returned no topics.</div>';
+  const signals = (t.signals||[]).slice(0,4);
+  if(signals.length) html += `<div class="empty" style="margin-top:8px">signals: ${signals.map(x=>esc(x.topic)).join(' · ')}</div>`;
+  html += `<div class="empty" style="margin-top:6px">Fresh ideas also feed self-source discovery for ${t.ttl_h||12}h — discovery still checks every licence.</div>`;
+  el.innerHTML = html;
+}
+async function scanTrends(){
+  const m = document.getElementById('trendsmsg');
+  if(m) m.textContent = 'starting…';
+  try{
+    const r = await (await fetch('/api/run/trends', {method:'POST'})).json();
+    if(m) m.innerHTML = r.started
+      ? `<span class="ok">✔ scan started</span> — <a href="/logs/trends.log" target="_blank">watch log</a>`
+      : `<span class="err">${esc(r.error||'failed to start')}</span>`;
+  }catch(e){ if(m) m.innerHTML = `<span class="err">${esc(String(e))}</span>`; }
+  setTimeout(refresh, 2000);
+}
+async function addTrendSource(idx){
+  const m = document.getElementById('trendsmsg');
+  const t = (lastState && lastState.trends) || {};
+  const idea = (t.topics||[])[idx];
+  if(!idea) return;
+  const query = ((idea.queries||[])[0] || idea.topic || '').trim();
+  if(!query){ if(m) m.innerHTML = '<span class="err">that idea has no search query</span>'; return; }
+  const url = 'ytsearch5:' + query;
+  const rows = ((lastState.config && lastState.config.whitelist) || []).map(normEntry);
+  if(rows.some(r=>r.url === url)){
+    if(m) m.innerHTML = `<span class="ok">already a source: ${esc(url)}</span>`;
+    return;
+  }
+  rows.push({url, genre: idea.genre||'auto', content_type:'clip', series:'',
+             source_name:'', pick:'latest', full_episode:false, every:24});
+  if(m) m.textContent = 'adding…';
+  const r = await saveConfig({whitelist: rows});
+  if(m) m.innerHTML = r.saved
+    ? `<span class="ok">✔ added ${esc(url)} (every 24h)</span> — run the pipeline to cut it`
+    : `<span class="err">${esc(r.error||'save failed')}</span>`;
+  refresh();
+}
 async function showPlan(){
   const out = document.getElementById('planout');
   out.style.display = '';
@@ -1171,6 +1361,95 @@ async function saveRecut(){
     }
   }catch(e){ m.innerHTML = '<span class="err">'+esc(String(e))+'</span>'; }
   b.disabled = false;
+}
+let copyKey = null, copyData = null, copyVariantIdx = 0;
+async function editCopy(key){
+  copyKey = key;
+  const d = document.getElementById('copydlg');
+  document.getElementById('copy-key').textContent = key;
+  document.getElementById('copymsg').textContent = 'loading…';
+  document.getElementById('copy-previews').innerHTML = '';
+  d.showModal();
+  try{
+    const r = await (await fetch('/api/clip/' + encodeURIComponent(key) + '/copy')).json();
+    if(r.error){ document.getElementById('copymsg').innerHTML = '<span class="err">'+esc(r.error)+'</span>'; return; }
+    copyData = r;
+    const sel = document.getElementById('copy-variant');
+    sel.innerHTML = (r.variants||[]).map((v,i)=>`<option value="${i}">variant ${i+1}${v.localized?' · localized':''}</option>`).join('') || '<option value="0">variant 1</option>';
+    const ps = document.getElementById('copy-platform');
+    ps.innerHTML = '<option value="">use the selected variant</option>' +
+      (r.platforms||[]).map(p=>`<option value="${p}">override ${p}</option>`).join('');
+    selectCopyVariant(0);
+    document.getElementById('copymsg').textContent = r.has_context ? '' : 'No transcript stored — editing works, but regenerate needs a re-render with captions.';
+  }catch(e){ document.getElementById('copymsg').innerHTML = '<span class="err">'+esc(String(e))+'</span>'; }
+}
+function selectCopyVariant(i){
+  copyVariantIdx = Math.max(0, Number(i)||0);
+  const sel = document.getElementById('copy-variant');
+  if(sel) sel.value = String(copyVariantIdx);
+  loadCopyFields();
+}
+function selectCopyPlatform(){
+  loadCopyFields();
+}
+function loadCopyFields(){
+  if(!copyData) return;
+  const rows = copyData.variants || [];
+  const platform = document.getElementById('copy-platform').value;
+  const override = platform ? (copyData.overrides||{})[platform] : null;
+  const v = override || rows[copyVariantIdx] || {};
+  document.getElementById('copy-title').value = v.title || '';
+  document.getElementById('copy-desc').value = v.description || '';
+  document.getElementById('copy-tags').value = (v.hashtags||[]).join(' ');
+  document.getElementById('copy-note').textContent = override
+    ? `Saving updates only the ${platform} override; other platforms keep their variant.`
+    : (v.localized
+      ? `At posting this variant is localized to ${copyData.target || 'the configured language'}.`
+      : (copyData.target ? `Generated variants are localized to ${copyData.target} at posting.` : ''));
+  document.getElementById('b-clear-override').style.display = override ? '' : 'none';
+  document.getElementById('copy-previews').innerHTML = Object.entries(copyData.previews||{}).map(([p,c])=>`
+    <div><b style="font-size:12px">${esc(p)}</b><pre style="white-space:pre-wrap;margin:3px 0 0;font:inherit;color:var(--muted)">${esc(c)}</pre></div>`).join('');
+}
+async function saveCopy(){
+  if(!copyKey) return;
+  const tags = document.getElementById('copy-tags').value.split(/[\\s,]+/).filter(Boolean);
+  const body = {variant: Number(document.getElementById('copy-variant').value)||0,
+                platform: document.getElementById('copy-platform').value,
+                copy: {title: document.getElementById('copy-title').value,
+                       description: document.getElementById('copy-desc').value,
+                       hashtags: tags}};
+  const m = document.getElementById('copymsg');
+  m.textContent = 'saving…';
+  try{
+    const r = await (await fetch('/api/clip/' + encodeURIComponent(copyKey) + '/copy', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)})).json();
+    if(r.error){ m.innerHTML = '<span class="err">'+esc(r.error)+'</span>'; return; }
+    copyData = r; loadCopyFields(); m.innerHTML = '<span class="ok">saved ✓</span>'; refresh();
+  }catch(e){ m.innerHTML = '<span class="err">'+esc(String(e))+'</span>'; }
+}
+async function regenCopy(){
+  if(!copyKey) return;
+  const b = document.getElementById('b-regen'), m = document.getElementById('copymsg');
+  b.disabled = true; m.textContent = 'asking the model…';
+  try{
+    const r = await (await fetch('/api/clip/' + encodeURIComponent(copyKey) + '/copy/regenerate', {method:'POST'})).json();
+    if(r.error){ m.innerHTML = '<span class="err">'+esc(r.error)+'</span>'; return; }
+    copyData = r; selectCopyVariant(0); m.innerHTML = '<span class="ok">regenerated ✓</span>'; refresh();
+  }catch(e){ m.innerHTML = '<span class="err">'+esc(String(e))+'</span>'; }
+  finally{ b.disabled = false; }
+}
+async function clearCopyOverride(){
+  if(!copyKey) return;
+  const platform = document.getElementById('copy-platform').value;
+  if(!platform) return;
+  const m = document.getElementById('copymsg');
+  try{
+    const r = await (await fetch('/api/clip/' + encodeURIComponent(copyKey) + '/copy', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({platform, clear:true})})).json();
+    if(r.error){ m.innerHTML = '<span class="err">'+esc(r.error)+'</span>'; return; }
+    copyData = r; loadCopyFields(); m.innerHTML = '<span class="ok">override removed ✓</span>'; refresh();
+  }catch(e){ m.innerHTML = '<span class="err">'+esc(String(e))+'</span>'; }
 }
 // ==================== Setup & accounts (GUI linking) ====================
 const HOWTO = {
@@ -1228,7 +1507,7 @@ const PLLBL = {tiktok:'TikTok',youtube:'YouTube Shorts',instagram:'Instagram Ree
 let lastState = null;
 let secretPaths = {}, secretCopyMsg = '', dataPaths = {}, dataCopyMsg = '';
 const drafts = {}, platOn = {}, checkDraft = {};
-let credsSig = '', settingsSig = '', srcRows = null, srcServerJson = null, srcDirty = false;
+let credsSig = '', aiSig = '', settingsSig = '', srcRows = null, srcServerJson = null, srcDirty = false;
 
 const dv = n => drafts[n] === undefined ? '' : drafts[n];
 const post = async (u, b) => (await fetch(u, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(b||{})})).json();
@@ -1463,6 +1742,18 @@ function aiModelPick(c){
   const cur = (c.ai_model || '').trim();
   const again = `<button class="icon" onclick="loadAIModels()" title="ask again which models are installed">↻</button>`;
   if(!AIM) return `<span class="empty">asking which models are installed… ${again}</span>`;
+  if(c.ai_auto){
+    // One line per task, because "best" depends on what the model is asked
+    // to do: ranking needs JSON, not a thinking model's hidden monologue.
+    const picks = Object.values(AIM.auto || {});
+    if(!picks.length){
+      return `<span class="empty" title="${esc(AIM.auto_note||'this endpoint cannot auto-pick')}">auto-pick: ${esc(AIM.auto_note||'no local models to choose from')} ${again}</span>`;
+    }
+    return picks.map(p=>p.model
+      ? `<span class="chip return" title="${esc(p.reason||'')}">${esc(p.label||p.task)} → ${esc(p.model)}</span>`
+      : `<span class="chip warn" title="${esc(p.error||'')}">${esc(p.label||p.task)}: ${esc(p.error||'no suitable model')}</span>`).join(' ')
+      + ` ${again} <span class="empty">auto-pick is on — turn it off to choose a model by hand</span>`;
+  }
   const rows = AIM.models || [];
   if(!rows.length){
     return `<input style="width:190px" value="${esc(cur)}" placeholder="type the model name"
@@ -1482,6 +1773,25 @@ function aiModelPick(c){
     ${AIM.note ? `<span class="empty" title="${esc(AIM.note)}">installed on this PC</span>` : ''}
     ${rows.some(m=>m.thinking) ? `<span class="empty" title="Thinking models (qwen3, deepseek-r1, lfm3…) spend the answer budget on hidden reasoning and often return no scores. Fine for chat; for ranking pick one without the label.">‘thinks’ models rarely rank well</span>` : ''}`;
 }
+function aiTaskPins(c){
+  // A pin is a deliberate per-task choice: it beats the global auto toggle, so
+  // one task can be fixed while everything else keeps choosing for itself.
+  const tasks = AIM.tasks || [];
+  if(!tasks.length) return '';
+  const rows = AIM.models || [];
+  return `<span class="empty" style="margin-right:4px">pin per task</span>` + tasks.map(t=>{
+    const cur = String((c.ai_tasks||{})[t.id] || '');
+    const known = rows.some(m=>m.id===cur);
+    const opts = rows.map(m=>`<option value="${esc(m.id)}" ${m.id===cur?'selected':''}>${esc(m.id)}${m.thinking?' · thinks':''}</option>`).join('');
+    return `<label class="empty" title="Pin this task to one model. A pin always wins over the auto toggle; leave it on the first option to inherit the configured/auto choice.">${esc(t.label)}
+      <select onchange="chgTask('${esc(t.id)}',this.value)">
+        <option value="" ${!cur?'selected':''}>${c.ai_auto?'auto (global)':'configured model'}</option>
+        ${c.ai_local?`<option value="auto" ${cur==='auto'?'selected':''}>best installed fit</option>`:''}
+        ${cur && cur!=='auto' && !known?`<option value="${esc(cur)}" selected>${esc(cur)} (not listed)</option>`:''}
+        ${opts}
+      </select></label>`;
+  }).join(' ');
+}
 function aiBlock(s){
   const c = s.config;
   const local = !!c.ai_local;
@@ -1495,26 +1805,48 @@ function aiBlock(s){
       <label class="empty" title="Pick from what the endpoint actually serves — a local Ollama lists the models installed on this machine (even when its server is stopped), a cloud provider lists what your key can reach.">model
         ${aiModelPick(c)}
         <button class="icon" id="aitest" onclick="testModel()" title="send two throwaway lines to this model and time the answer — proves it works before a run depends on it">test</button>
+        <button class="icon" onclick="compareModels('rank')" title="run a fixed ranking prompt on every installed model">cmp rank</button>
+        <button class="icon" onclick="compareModels('copy')" title="write one fixed clip's copy with every installed model">cmp copy</button>
+        <button class="icon" onclick="compareModels('edit')" title="make one fixed edit plan with every installed model">cmp edit</button>
+        <button class="icon" onclick="compareModels('trends')" title="pick topics from one fixed headline set with every installed model">cmp trends</button>
+        <button class="icon" onclick="compareModels('translate')" title="translate one fixed piece of copy into Spanish with every installed model">cmp translate</button>
         <span class="msg" id="aimsg"></span></label>
       <label class="empty" title="Only needed for a custom endpoint; the preset providers fill this in.">endpoint
         <input style="width:230px" value="${esc(c.ai_base||'')}" placeholder="https://…/v1"
                onchange="chg('ai_base',this.value)"></label>
     </div>
-    ${local ? '<div class="empty" style="margin-top:6px">Local model: no key needed. Install <b>Ollama</b>, then <code>ollama pull qwen3:8b</code> — it serves http://127.0.0.1:11434/v1 by itself.</div>'
+    ${local ? '<div class="empty" style="margin-top:6px">Local model: no key needed. Install <b>Ollama</b> and pull any model (<code>ollama pull phi4-mini</code> ranks well); it serves http://127.0.0.1:11434/v1 by itself. auto-pick uses whichever models are installed.</div>'
             : AIF.map(f=>credField(s, f[0], f[1], f[2])).join('')}
     <div class="row" style="margin-top:10px">
       <label class="empty"><input type="checkbox" ${checkbox('ai_enabled', c.ai_enabled)} onchange="chg('ai_enabled',this.checked)"> let the model re-rank candidate moments</label>
+      ${local ? `<label class="empty" title="Pick the best installed model for each task automatically: ranking skips thinking models and prefers one with enough context. Turn this off to use the model you choose above. Cloud endpoints keep the model you picked."><input type="checkbox" ${checkbox('ai_auto', c.ai_auto)} onchange="chg('ai_auto',this.checked)"> auto-pick for each task</label>` : ''}
+      ${local ? `<label class="empty" title="After the moments are chosen, ask the local model to write a clearer caption and hook and drop filler sentences. Invalid answers leave the deterministic cut unchanged; it adds one model call per clip."><input type="checkbox" ${checkbox('ai_edit_enabled', c.ai_edit_enabled)} onchange="chg('ai_edit_enabled',this.checked)"> AI edit pass (caption/hook + trim filler)</label>` : ''}
+      ${local ? `<label class="empty" title="Ask the local model for a clip-specific title, short description and hashtags. Highlights always have a transcript; short clips use theirs when captions are on. Invalid answers keep the existing caption; it adds one call per clip and is cached."><input type="checkbox" ${checkbox('ai_copy_enabled', c.ai_copy_enabled)} onchange="chg('ai_copy_enabled',this.checked)"> AI post copy (title/description/hashtags)</label>` : ''}
+      ${local ? `<label class="empty" title="Two variants are generated and assigned per platform, so one clip can test both titles. Results appear under copy A/B after Collect results.">A/B copy <select onchange="chg('copy_variants',Number(this.value))">${[1,2].map(n=>`<option value="${n}" ${Number(c.ai_copy_variants||1)===n?'selected':''}>${n}</option>`).join('')}</select></label>` : ''}
+      <label class="empty" title="Optional: translate generated title/description into this language at posting. Hashtags stay as written. On-screen captions remain in the source language.">translate copy to <input style="width:110px" placeholder="e.g. Spanish" value="${esc(c.ai_translate_to||'')}" onchange="chg('translate_to',this.value)"></label>
       ${local ? '' : saveBtns('ai')}
     </div>
+    <div class="row" style="margin-top:6px">${aiTaskPins(c)}</div>
+    <div class="row" style="margin-top:6px">${aiCacheLine()}</div>
   </details>`;
+}
+function aiCacheLine(){
+  if(!AIM) return '<span class="empty">AI cache: checking…</span>';
+  const cc = AIM.cache || {};
+  const n = Number(cc.entries || 0);
+  if(!n) return '<span class="empty" title="Successful ranking, edit and copy answers are cached here; failed answers are not.">AI cache empty</span>';
+  const kb = Math.max(1, Math.round(Number(cc.bytes || 0) / 1024));
+  return `<span class="empty" title="Successful AI answers, keyed by task, endpoint, model and inputs. Clearing makes the next run ask the model again.">AI cache: ${n} answer${n===1?'':'s'} · ${kb} KB</span>
+    <button class="icon" onclick="clearAiCache()" title="Delete every cached AI answer">clear</button>`;
 }
  function checkbox(k, serverVal){ return ((k in checkDraft) ? checkDraft[k] : !!serverVal) ? 'checked':''; }
 // don't re-render the setup card while a field is being typed into, or the
 // half-typed value (and the open <details>) disappears under the user
 function setupBusy(){
   const el = document.activeElement;
-  const card = document.getElementById('plat-rows');
-  return !!(el && card && card.contains(el) && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'));
+  const busy = node => !!(el && node && node.contains(el) &&
+    ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+  return busy(document.getElementById('plat-rows')) || busy(document.getElementById('ai-block'));
 }
 function keepOpen(el){
   const state = Array.from(el.querySelectorAll('details')).map(d=>d.open);
@@ -1561,13 +1893,28 @@ async function testModel(){
   try{
     const r = await post('/api/ai/test', {});
     if(msg) msg.innerHTML = r.ok
-      ? `<span class="ok">✔ ${esc(r.model)} answered in ${r.seconds}s — scores ${r.scores.join(', ')}</span>`
+      ? `<span class="ok">✔ ${esc(r.model)}${r.auto?' (auto-picked)':''} answered in ${r.seconds}s — scores ${r.scores.join(', ')}</span>`
       : `<span class="err">${esc(r.error || 'no answer')}</span>`;
   }catch(e){
     if(msg) msg.innerHTML = `<span class="err">${esc(String(e))}</span>`;
   }finally{
     if(btn) btn.disabled = false;
   }
+}
+async function clearAiCache(){
+  if(!confirm('Delete every cached AI answer? The next run will ask the model again.')) return;
+  const r = await post('/api/ai/cache/clear', {});
+  if(r.error){ alert(r.error); return; }
+  await loadAIModels();
+}
+async function compareModels(task){
+  const msg = document.getElementById('aimsg');
+  if(msg) msg.textContent = `comparing models on ${task} — a local one can take minutes…`;
+  try{
+    const r = await post('/api/ai/compare', {task});
+    if(msg) msg.innerHTML = r.error ? `<span class="err">${esc(r.error)}</span>`
+      : (r.models||[]).map(m=>`<span class="chip ${m.ok?'return':'warn'}" title="${esc(m.error||'')}">${esc(m.model)} · ${m.seconds}s${task==='copy'&&m.title?' · '+esc(m.title):''}${task==='edit'&&m.keep?' · keep '+m.keep.length:''}${task==='trends'&&m.topics?' · '+esc(m.topics.join(', ')):''}${task==='translate'&&m.title?' · '+esc(m.title):''}</span>`).join(' ') || '<span class="err">no model answered</span>';
+  }catch(e){ if(msg) msg.innerHTML = `<span class="err">${esc(String(e))}</span>`; }
 }
 async function toggleSystem(){
   const btn = document.getElementById('master');
@@ -1603,10 +1950,25 @@ function renderSetup(s, c){
       ['tiktok','instagram','facebook'].map(k=>platBlock(s,k)).join('') + ytBlock(s);
     restore();
     document.getElementById('stock-block').innerHTML = stockBlock(s);
-    document.getElementById('ai-block').innerHTML = aiBlock(s);
+  }
+  // AIM loads after first paint, and clearing the cache changes only its stats.
+  // Give the AI card its own signature so those updates do not require a
+  // credential change, while keeping an open card and its focused field intact.
+  const aiNow = JSON.stringify([
+    c.ai_enabled, c.ai_model, c.ai_base, c.ai_provider, c.ai_local, c.ai_auto,
+    c.ai_edit_enabled, c.ai_copy_enabled, c.ai_tasks || {},
+    AIM ? [AIM.models, AIM.auto, AIM.error, AIM.note, AIM.auto_note, AIM.cache] : null
+  ]);
+  if(aiNow !== aiSig && !setupBusy()){
+    aiSig = aiNow;
+    const aiEl = document.getElementById('ai-block');
+    const restore = keepOpen(aiEl);
+    aiEl.innerHTML = aiBlock(s);
+    restore();
   }
   const sig2 = JSON.stringify([c.watermark, s.max_per_day, c.clips_per_run, c.mode, c.mode_fallback, c.review_minutes, c.youtube_privacy, c.discover, c.stock_enabled, c.subs_enabled, c.karaoke, c.hook.enabled, c.spacing_minutes, c.max_per_run, c.quality, c.alerts_webhook, c.motion_enabled, c.scene_enabled, c.whisper_model, c.whisper_by_genre, c.ai_enabled, c.ai_model, c.ai_base, c.ai_provider, c.ai_local,
-                         AIM ? ((AIM.models||[]).map(m=>m.id).join('|') + (AIM.error||'')) : '']);
+                         c.ai_auto, c.ai_edit_enabled, c.ai_copy_enabled, c.ai_copy_variants, c.ai_translate_to, JSON.stringify(c.ai_tasks||{}),
+                         AIM ? ((AIM.models||[]).map(m=>m.id).join('|') + (AIM.error||'') + JSON.stringify(AIM.auto||{})) : '']);
   if(sig2 !== settingsSig){
     settingsSig = sig2;
     document.getElementById('settings-row').innerHTML = `
@@ -1749,6 +2111,11 @@ async function chg(k, val){
     loadAIModels();
     return;
   }
+  refresh();
+}
+async function chgTask(task, val){
+  const r = await saveConfig({ai_tasks: {[task]: val}});
+  if(r.error) alert(r.error);
   refresh();
 }
 async function chgGenre(g, val){
@@ -2498,6 +2865,40 @@ def _save_config_updates(path: Path, body: dict) -> dict:
             raw.setdefault("sources", {}).setdefault("stock", {})["enabled"] = bool(body["stock_enabled"])
         if "ai_enabled" in body:
             raw.setdefault("ai", {})["enabled"] = bool(body["ai_enabled"])
+        if "ai_auto" in body:
+            raw.setdefault("ai", {})["auto_model"] = bool(body["ai_auto"])
+        if "ai_tasks" in body:
+            picks = body["ai_tasks"]
+            if not isinstance(picks, dict):
+                return {"saved": False, "error": "ai_tasks must be a {task: model} map"}
+            from . import scoring as _scoring
+            ai = raw.setdefault("ai", {})
+            tasks = ai.setdefault("tasks", {})
+            for task, model in picks.items():
+                task = str(task or "").strip()
+                if task not in _scoring.TASKS:
+                    return {"saved": False, "error": f"unknown AI task '{task}'"}
+                model = str(model or "").strip()
+                if model:
+                    tasks[task] = model
+                else:
+                    tasks.pop(task, None)
+            if not tasks:
+                ai.pop("tasks", None)
+        if "ai_edit_enabled" in body:
+            raw.setdefault("edit", {}).setdefault("ai_edit", {})["enabled"] = bool(body["ai_edit_enabled"])
+        if "ai_copy_enabled" in body:
+            raw.setdefault("ai", {})["copy_enabled"] = bool(body["ai_copy_enabled"])
+        if "ai_copy_variants" in body:
+            try:
+                n = int(body["ai_copy_variants"])
+            except (TypeError, ValueError):
+                return {"saved": False, "error": "copy variants must be 1 or 2"}
+            if n not in (1, 2):
+                return {"saved": False, "error": "copy variants must be 1 or 2"}
+            raw.setdefault("ai", {})["copy_variants"] = n
+        if "translate_to" in body:
+            raw.setdefault("ai", {})["translate_to"] = str(body["translate_to"] or "").strip()[:40]
         if "motion_enabled" in body:
             raw.setdefault("edit", {}).setdefault("motion", {})["enabled"] = bool(body["motion_enabled"])
         if "scene_enabled" in body:
@@ -2647,6 +3048,100 @@ def _apply_config(handler, body: dict) -> dict:
     return res
 
 
+def _copy_targets(cfg: dict) -> list[str]:
+    return [p for p, on in (cfg.get("post") or {}).items()
+            if isinstance(on, dict) and on.get("enabled")]
+
+
+def _copy_view(cfg: dict, key: str):
+    """Everything the copy editor needs, including exact platform captions."""
+    from .state import State
+    from . import copytools, learn
+    st = State(cfg["_paths"]["state"])
+    item = st.d.get(key)
+    if not item:
+        return {"error": "unknown clip"}, 404
+    targets = _copy_targets(cfg)
+    variants = copytools.variants(item)
+    return {
+        "key": key, "title": item.get("title", ""),
+        "variants": variants,
+        "previews": copytools.preview_captions(
+            cfg, item, key, targets, perf=learn.copy_variant_report(st)),
+        "targets": targets or list(copytools.PLATFORMS),
+        "platforms": list(copytools.PLATFORMS),
+        "overrides": item.get("ai_copy_platform") if isinstance(item.get("ai_copy_platform"), dict) else {},
+        "has_context": bool(item.get("ai_copy_context")),
+        "target": str((cfg.get("ai") or {}).get("translate_to") or ""),
+    }, 200
+
+
+def _copy_save(cfg: dict, key: str, body: dict):
+    from .state import State
+    from . import copytools, copywriter
+    st = State(cfg["_paths"]["state"])
+    item = st.d.get(key)
+    if not item:
+        return {"error": "unknown clip"}, 404
+    rows = list(copytools.variants(item))
+    try:
+        idx = int(body.get("variant") or 0)
+    except (TypeError, ValueError):
+        return {"error": "variant must be a number"}, 400
+    if not 0 <= idx < len(rows):
+        return {"error": "unknown copy variant"}, 400
+    platform = str(body.get("platform") or "").strip().lower()
+    raw = body.get("copy") if isinstance(body.get("copy"), dict) else body
+    if platform:
+        from . import copytools as _ct
+        if platform not in _ct.PLATFORMS:
+            return {"error": "unknown platform override"}, 400
+        overrides = dict(item.get("ai_copy_platform") or {})
+        if body.get("clear"):
+            overrides.pop(platform, None)
+        else:
+            got = copywriter.clean(raw)
+            if got is None:
+                return {"error": "title must be 4-90 characters; hashtags start with #"}, 400
+            got.update(model="manual", task="copy", platform=platform, edited=True)
+            overrides[platform] = got
+        st.set_meta(key, ai_copy_platform=overrides)
+        return _copy_view(cfg, key)
+    got = copywriter.clean(raw)
+    if got is None:
+        return {"error": "title must be 4-90 characters; hashtags start with #"}, 400
+    got.update(model="manual", task="copy", variant=idx, edited=True)
+    rows[idx] = got
+    st.set_meta(key, ai_copy=rows[0], ai_copy_variants=rows)
+    return _copy_view(cfg, key)
+
+
+def _copy_regen(cfg: dict, key: str):
+    from .state import State
+    from . import copytools, copywriter
+    st = State(cfg["_paths"]["state"])
+    item = st.d.get(key)
+    if not item:
+        return {"error": "unknown clip"}, 404
+    context = str(item.get("ai_copy_context") or "").strip()
+    if not context:
+        return {"error": "no transcript is stored for this clip — re-render it with captions/AI copy enabled"}, 409
+    rows = list(copytools.variants(item))
+    ai = _config.ai_settings(cfg)
+    count = max(len(rows), int(ai.get("copy_variants") or 1))
+    variants = copywriter.write_variants(
+        ai, context, title=item.get("title", ""),
+        genre=str(item.get("genre") or "auto"),
+        cache_path=str(Path(cfg["_paths"]["data"]) / "ai_cache.json"),
+        count=count, refresh=True,
+        angle=str(item.get("trend_angle") or ""))
+    if not variants:
+        return {"error": "the model did not return usable copy"}, 502
+    st.set_meta(key, ai_copy=variants[0], ai_copy_variants=variants,
+                ai_copy_context=context)
+    return _copy_view(cfg, key)
+
+
 def _state_payload(cfg: dict) -> dict:
     from .state import State
     st = State(cfg["_paths"]["state"])
@@ -2692,6 +3187,7 @@ def _state_payload(cfg: dict) -> dict:
             "gate_reasons": (v.get("gate") or {}).get("reasons") or [],
             "gate_override": bool(v.get("gate_override")),
             "errors": v.get("post_errors") or {},
+            "ai_copy": v.get("ai_copy") if isinstance(v.get("ai_copy"), dict) else None,
         })
     queue.sort(key=lambda r: -r["views"])
     ALLCLIPS = queue
@@ -2723,6 +3219,13 @@ def _state_payload(cfg: dict) -> dict:
         "stock_enabled": bool(cfg.get("sources", {}).get("stock", {}).get("enabled", False)),
         "ai_enabled": bool((cfg.get("ai") or {}).get("enabled")),
         "ai_model": str((cfg.get("ai") or {}).get("model") or ""),
+        "ai_auto": bool((cfg.get("ai") or {}).get("auto_model")),
+        "ai_tasks": {str(k): str(v) for k, v in
+                     ((cfg.get("ai") or {}).get("tasks") or {}).items()},
+        "ai_edit_enabled": bool((((cfg.get("edit") or {}).get("ai_edit") or {}).get("enabled"))),
+        "ai_copy_enabled": bool((cfg.get("ai") or {}).get("copy_enabled")),
+        "ai_copy_variants": int((cfg.get("ai") or {}).get("copy_variants") or 1),
+        "ai_translate_to": str((cfg.get("ai") or {}).get("translate_to") or ""),
         "ai_base": str((cfg.get("ai") or {}).get("base_url") or ""),
         "ai_local": _ai_is_local(cfg),
         "ai_provider": _ai_provider(cfg),
@@ -2777,6 +3280,13 @@ def _state_payload(cfg: dict) -> dict:
     payload["pages"] = _metrics.page_summary(st)  # which page earns the views
     from . import health
     payload["health"] = health.snapshot(cfg, st, targets)
+    from . import heartbeat as _heartbeat
+    payload["liveness"] = {"status": _heartbeat.status(cfg),
+                           "checks": _heartbeat.history(cfg)}
+    from . import growth
+    payload["growth"] = growth.report(cfg, st)  # views/day, followers, next cuts
+    from . import trends as _trends
+    payload["trends"] = _trends.load(cfg)  # last scan (None until one is run)
     return payload
 
 
@@ -2845,7 +3355,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"text": _plan_text(cfg)})
         if self.path == "/api/ai/models":
             from . import scoring
-            return self._json(scoring.list_models(cfg.get("ai"), detail=True))
+            ai = _config.ai_settings(cfg)
+            got = scoring.list_models(ai, detail=True)
+            local = scoring.is_local(ai)
+            got["auto_on"] = bool(ai.get("auto_model"))
+            got["local"] = local
+            got["tasks"] = [{"id": k, "label": str(v.get("label") or k)}
+                            for k, v in scoring.TASKS.items()]
+            from . import aicache
+            got["cache"] = aicache.stats(Path(cfg["_paths"]["data"]) / "ai_cache.json")
+            # Always compute the picks for a local endpoint (not only while the
+            # toggle is on), so flipping the toggle shows the choice without
+            # another round-trip to Ollama.
+            if local:
+                got["auto"] = scoring.auto_picks(ai, listing=got)
+            elif got["auto_on"]:
+                got["auto_note"] = "automatic picking applies to a local endpoint only"
+            return self._json(got)
         if self.path == "/api/state":
             try:
                 payload = _state_payload(cfg)
@@ -2870,6 +3396,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
         if self.path.startswith("/api/thumb/"):
             return self._stream_small("thumb", "image/jpeg")
+        if self.path.startswith("/api/clip/") and self.path.endswith("/copy"):
+            from urllib.parse import unquote
+            key = unquote(self.path[len("/api/clip/"):-len("/copy")])
+            payload, code = _copy_view(self.cfg, key)
+            return self._json(payload, code)
         if self.path.startswith("/api/clip/"):
             return self._stream_clip()
         if self.path.startswith("/logs/"):
@@ -2984,6 +3515,25 @@ class Handler(BaseHTTPRequestHandler):
         self._reload_config()
         if self.path == "/api/ai/test":
             payload, code = _probe_ai(self.cfg)
+            return self._json(payload, code)
+        if self.path == "/api/ai/cache/clear":
+            from . import aicache
+            path = Path(self.cfg["_paths"]["data"]) / "ai_cache.json"
+            return self._json({"cleared": aicache.clear(path),
+                               "cache": aicache.stats(path)})
+        if self.path == "/api/ai/compare":
+            task = str(self._read_json().get("task") or "rank")
+            payload, code = _ai_compare(self.cfg, task)
+            return self._json(payload, code)
+        if self.path.startswith("/api/clip/") and self.path.endswith("/copy/regenerate"):
+            from urllib.parse import unquote
+            key = unquote(self.path[len("/api/clip/"):-len("/copy/regenerate")])
+            payload, code = _copy_regen(self.cfg, key)
+            return self._json(payload, code)
+        if self.path.startswith("/api/clip/") and self.path.endswith("/copy"):
+            from urllib.parse import unquote
+            key = unquote(self.path[len("/api/clip/"):-len("/copy")])
+            payload, code = _copy_save(self.cfg, key, self._read_json())
             return self._json(payload, code)
         if self.path.startswith("/api/clip/") and self.path.endswith("/approve"):
             from urllib.parse import unquote

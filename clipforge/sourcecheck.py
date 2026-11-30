@@ -41,8 +41,10 @@ def entry_json(entry: dict) -> str:
 def check(cfg: dict, url: str, genre: str = "auto", content_type: str = "",
           series: str = "", source_name: str = "", pick: str = "", out=print) -> int:
     url = (url or "").strip()
-    if not url.startswith("http"):
-        out("check-source: paste an http(s) link (a channel, playlist, series or single video)")
+    search = url.startswith("ytsearch")
+    if not (url.startswith("http") or search):
+        out("check-source: paste an http(s) link or a ytsearchN:query "
+            "(a channel, playlist, series, single video or search)")
         return 1
     entry = _normalize_source({"url": url, "genre": genre, "content_type": content_type,
                                "series": series, "source_name": source_name,
@@ -55,6 +57,9 @@ def check(cfg: dict, url: str, genre: str = "auto", content_type: str = "",
         return 1
     opts = {"quiet": True, "no_warnings": True, "extract_flat": "download",
             "playlistend": 5, "noplaylist": True}
+    if search:
+        # one age-gated result must not hide the rest of the search
+        opts["ignoreerrors"] = True
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -70,7 +75,9 @@ def check(cfg: dict, url: str, genre: str = "auto", content_type: str = "",
             "the library gives you direct video links (any URL yt-dlp supports works).")
         return 1
 
-    entries = info.get("entries") or []
+    # ignoreerrors leaves a None where an entry failed (age-gated, private);
+    # those are not results, and indexing one would crash the whole check.
+    entries = [e for e in (info.get("entries") or []) if e]
     playlist = bool(entries)
     out("YES — the downloader can read it.")
     if tabs:

@@ -114,6 +114,15 @@ class CheckSourceOutputTests(unittest.TestCase):
     def test_rejects_a_non_url(self):
         self.assertEqual(sourcecheck.check({}, "/home/me/video.mp4", out=self.lines.append), 1)
 
+    def test_a_search_query_is_a_checkable_source(self):
+        self.assertEqual(self._check("ytsearch5:gta 6 reaction", genre="celebrity"), 0)
+        text = "\n".join(self.lines)
+        self.assertIn("YES — the downloader can read it", text)
+        entry = [ln for ln in self.lines if ln.strip().startswith("{")][0].strip()
+        self.assertEqual(json.loads(entry), {"url": "ytsearch5:gta 6 reaction",
+                                             "genre": "celebrity",
+                                             "content_type": "clip"})
+
 
 if __name__ == "__main__":
     unittest.main()

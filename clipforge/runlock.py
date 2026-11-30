@@ -21,7 +21,7 @@ from pathlib import Path
 # Commands that can outlive a person's attention. `serve` is deliberately not
 # here: the dashboard's own watchdog would then treat itself as a stuck job.
 WATCHED = ("once", "post", "results", "doctor", "pull", "reclip", "recut",
-           "transcribe", "bench")
+           "transcribe", "bench", "trends")
 
 
 def path(cfg: dict) -> Path:
