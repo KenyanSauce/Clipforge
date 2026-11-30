@@ -231,31 +231,31 @@ def _recommend(cfg: dict, platforms: list[dict], accounts: list[dict],
 
 
 def _copy_winners(rows: list[dict]) -> dict[str, dict]:
-    """The title clearly ahead on each platform, by the publisher's own rule.
+    """The variant clearly ahead on each platform, by the publisher's own rule.
 
-    A/B only abandons the stable per-clip hash when one title has enough posts
-    and a clear lead, so the report marks a winner under that same bar rather
-    than calling a single lucky post a winner.
+    Uses `copytools.variant_evidence`, the same aggregation the publisher uses,
+    so `growth` cannot report a winner the posting path disagrees with. Rows
+    from before titles were recorded cannot say which text won and are ignored,
+    exactly as the picker ignores them.
     """
-    from .copytools import AB_MARGIN, AB_MIN_POSTS
+    from .copytools import variant_evidence
 
     out: dict[str, dict] = {}
     for platform in PLATFORMS:
-        # Rows from before titles were recorded cannot say which text won, and
-        # the publisher ignores them too.
-        per = sorted((r for r in rows
-                      if r.get("platform") == platform and r.get("title")),
-                     key=lambda r: -float(r.get("per_day") or 0))
-        if len(per) < 2:
+        per = [r for r in rows if r.get("platform") == platform and r.get("title")]
+        if not per:
             continue
-        best, runner = per[0], per[1]
-        top = float(best.get("per_day") or 0)
-        nxt = float(runner.get("per_day") or 0)
-        if int(best.get("posts") or 0) < AB_MIN_POSTS or top <= 0:
+        try:
+            count = max(int(r.get("variant")) for r in per) + 1
+        except (TypeError, ValueError):
             continue
-        if nxt > 0 and top < nxt * (1 + AB_MARGIN):
+        ev = variant_evidence(per, platform, max(2, count))
+        win = ev.get("winner")
+        if win is None:
             continue
-        out[platform] = best
+        row = next((v for v in ev["variants"] if v["variant"] == win), None)
+        if row:
+            out[platform] = {**row, "margin_pct": ev.get("margin_pct")}
     return out
 
 
@@ -372,10 +372,12 @@ def render(rep: dict) -> str:
                 f"{LABELS.get(v['platform'], v['platform'])} · variant {v['variant'] + 1}  "
                 f"“{(v.get('sample') or v.get('title') or '')[:46]}”")
         for platform, win in (rep.get("copy_winners") or {}).items():
+            gap = (f", +{win['margin_pct']}% over the runner-up"
+                   if win.get("margin_pct") is not None else "")
             lines.append(
                 f"    → {LABELS.get(platform, platform)} winner: variant "
                 f"{win['variant'] + 1} “{(win.get('sample') or '')[:40]}” "
-                f"({win['per_day']:,.0f}/day, {win['posts']} posts)")
+                f"({win['per_day']:,.0f}/day, {win['posts']} posts{gap})")
     if rep["recommend"]:
         lines.append("  what to cut next:")
         lines.extend(f"    • {r}" for r in rep["recommend"])

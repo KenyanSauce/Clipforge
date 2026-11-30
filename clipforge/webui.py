@@ -859,6 +859,7 @@ _GLANG = """<!doctype html>
       <label class="empty">Description <textarea id="copy-desc" maxlength="240" rows="3" style="width:100%"></textarea></label>
       <label class="empty">Hashtags <input id="copy-tags" placeholder="#one #two" style="width:100%"></label>
       <div class="empty" id="copy-note"></div>
+      <div class="empty" id="copy-ab" style="display:grid;gap:4px"></div>
       <div id="copy-previews" style="display:grid;gap:8px"></div>
       <div class="row" style="margin-top:6px">
         <button class="primary" id="b-copy" onclick="saveCopy()">Save copy</button>
@@ -1092,8 +1093,8 @@ async function refresh(){
       ${(g.copy||[]).length ? `<div class="empty" style="margin-top:8px">copy A/B (views/day per title):</div>
         <table><tr><th>Title</th><th>Variant</th><th>Platform</th><th>Posts</th><th>Views/day</th></tr>
         ${(g.copy||[]).filter(v=>v.sample||v.title).slice(0,6).map(v=>{const w=(g.copy_winners||{})[v.platform];
-          const won=w&&w.variant===v.variant&&(w.sample||'')===(v.sample||'');
-          return `<tr><td>“${esc(v.sample||v.title||'')}”${won?' <span class="chip return">winner</span>':''}</td>
+          const won=w&&w.variant===v.variant;
+          return `<tr><td>“${esc(v.sample||v.title||'')}”${won?` <span class="chip return" title="${esc((w.margin_pct==null?'':'+'+w.margin_pct+'% over the runner-up, ')+w.posts+' posts')}">winner</span>`:''}</td>
             <td>${v.variant+1}</td><td>${esc(v.platform)}</td><td>${v.posts}</td>
             <td style="text-align:right">${Math.round(v.per_day).toLocaleString()}</td></tr>`;}).join('')}</table>` : ''}
       ${(g.recommend||[]).length ? `<div class="empty" style="margin-top:8px">what to cut next:</div>` +
@@ -1414,8 +1415,23 @@ function loadCopyFields(){
       ? `At posting this variant is localized to ${copyData.target || 'the configured language'}.`
       : (copyData.target ? `Generated variants are localized to ${copyData.target} at posting.` : ''));
   document.getElementById('b-clear-override').style.display = override ? '' : 'none';
+  renderCopyAB(platform);
   document.getElementById('copy-previews').innerHTML = Object.entries(copyData.previews||{}).map(([p,c])=>`
     <div><b style="font-size:12px">${esc(p)}</b><pre style="white-space:pre-wrap;margin:3px 0 0;font:inherit;color:var(--muted)">${esc(c)}</pre></div>`).join('');
+}
+function renderCopyAB(platform){
+  const el = document.getElementById('copy-ab');
+  if(!el || !copyData) return;
+  const rows = Object.entries(copyData.ab||{}).filter(([p])=>!platform || p===platform).map(([p,ev])=>{
+    const vs = (ev.variants||[]).filter(v=>v.posts>0)
+      .map(v=>`variant ${v.variant+1}: ${v.posts} post(s), ${Math.round(v.per_day).toLocaleString()}/day`).join(' · ');
+    const state = ev.override ? 'this page gets its own override, so the variant is not used'
+      : ev.winner!=null ? `variant ${ev.winner+1} leads${ev.margin_pct!=null?' by '+ev.margin_pct+'%':''} — the publisher uses it`
+      : ((ev.variants||[]).length<2 ? 'one variant — A/B needs two'
+         : `still splitting by hash until a variant has ${ev.min_posts}+ posts and a ${Math.round((ev.margin||0)*100)}% lead`);
+    return `<div><b>${esc(p)}</b>${vs?': '+esc(vs):''}<div class="empty">${esc(state)}${ev.chosen!=null&&!ev.override?` · this clip publishes variant ${ev.chosen+1} here`:''}</div></div>`;
+  });
+  el.innerHTML = rows.length ? '<b style="font-size:12px">A/B evidence</b>'+rows.join('') : '';
 }
 async function saveCopy(){
   if(!copyKey) return;
@@ -2370,7 +2386,7 @@ async function saveSettings(){
 const GENRES = ['auto','movie','series','ted','sitcom','action','comedy','sports','news','celebrity'];
 const CTYPES = ['clip','promo','recap','full','episode'];
 const PICKS = ['latest','random'];
-function srcKey(u){ return String(u||'').trim().toLowerCase().replace(/\s+/g,' '); }
+function srcKey(u){ return String(u||'').trim().toLowerCase().replace(/\\s+/g,' '); }
 function normEntry(w){
   return typeof w==='string'
     ? {url:w.trim(), genre:'auto', content_type:'clip', series:'', source_name:'', pick:'latest', full_episode:false, every:0}
@@ -3070,15 +3086,29 @@ def _copy_view(cfg: dict, key: str):
     if not item:
         return {"error": "unknown clip"}, 404
     targets = _copy_targets(cfg)
+    platforms = targets or list(copytools.PLATFORMS)
     variants = copytools.variants(item)
+    overrides = (item.get("ai_copy_platform")
+                 if isinstance(item.get("ai_copy_platform"), dict) else {})
+    perf = learn.copy_variant_report(st)
+    titles = copytools.variant_titles(variants)
+    # The editor shows the same evidence the publisher acts on, so "which
+    # variant is winning" is visible before the title has already changed.
+    ab = {}
+    for platform in platforms:
+        ev = copytools.variant_evidence(perf, platform, len(variants), titles=titles)
+        ev["chosen"] = copytools.variant_index(item, key, platform, perf=perf)
+        ev["override"] = isinstance(overrides.get(platform), dict)
+        ab[platform] = ev
     return {
         "key": key, "title": item.get("title", ""),
         "variants": variants,
         "previews": copytools.preview_captions(
-            cfg, item, key, targets, perf=learn.copy_variant_report(st)),
-        "targets": targets or list(copytools.PLATFORMS),
+            cfg, item, key, platforms, perf=perf),
+        "targets": platforms,
         "platforms": list(copytools.PLATFORMS),
-        "overrides": item.get("ai_copy_platform") if isinstance(item.get("ai_copy_platform"), dict) else {},
+        "overrides": overrides,
+        "ab": ab,
         "has_context": bool(item.get("ai_copy_context")),
         "target": str((cfg.get("ai") or {}).get("translate_to") or ""),
     }, 200

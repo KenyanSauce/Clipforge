@@ -337,14 +337,22 @@ python main.py trends --add 2       # ...and save idea 2 as a repeating ytsearch
   refused (HTTP 403) from most datacenter hosts; add a free *web app* from
   reddit.com/prefs/apps as `reddit.client_id` / `reddit.client_secret` and the scan
   uses the authenticated API instead — the same hot list, not blocked that way.
-- **YouTube's most-popular chart** uses the OAuth you already post with, and is
-  skipped with a message when no channel is connected.
+- **YouTube's most-popular chart** uses the OAuth you already post with. It asks
+each connected channel in turn, so a revoked primary token no longer hides the
+chart while another connected channel still works; with none connected it is
+skipped with a message (never by opening an OAuth window mid-scan).
 
 The headlines go to the model under the `trends` task (so it auto-picks and can be
 pinned like ranking), which returns `{topic, genre, queries, why}`. If it cannot
 answer — stopped Ollama, thinking-only reply, junk JSON — the top signals are shown
 as the ideas and the reason is printed; a topic is never invented. Answers are
 cached, so the same headlines and model cost one call.
+
+The model's `why` is checked, not trusted: an answer that only echoes the topic
+or falls back to filler ("a dramatic moment") is replaced with the headline's own
+concrete detail, and dropped when there is no detail to borrow. The angle can
+therefore never introduce a fact the headline did not contain — and cached
+answers written before that rule are repaired on read, without another call.
 
 **The angle reaches the copy.** When discovery searches a trend idea, the video it
 finds carries that idea's `why` as its `trend_angle`, and the AI copy step opens on
@@ -645,7 +653,10 @@ hashtags, the exact caption each enabled platform would receive, and
 **Regenerate** for that clip only. Regeneration bypasses the cache and needs the
 transcript stored with the clip. Pick a **platform override** to give one network
 a different title/description without changing the shared variant; **Use variant**
-removes that override.
+removes that override. The editor also shows the **A/B evidence** per platform —
+posts and views/day for each variant, the current leader and its lead margin, or
+why it is still splitting — from the same calculation the publisher uses, so the
+title cannot change without you seeing the reason first.
 
 A/B starts as a stable per-platform hash, so both titles get exposure. Once one
 title has at least 3 posts on that platform and leads the other by 25% in

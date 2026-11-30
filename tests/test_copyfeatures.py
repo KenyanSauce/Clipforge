@@ -1,8 +1,11 @@
 """Regression tests for editable copy, A/B variants, localization and previews."""
 import json
 import tempfile
+import threading
 import time
 import unittest
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -60,6 +63,16 @@ class CopyFeatureTests(unittest.TestCase):
                 LOCAL, {"title": "A real title", "description": "One sentence.",
                         "hashtags": ["#one"]}, "Spanish")
         self.assertEqual(got["title"], "Un titulo real")
+        self.assertEqual(got["hashtags"], ["#one"])
+
+    def test_translation_does_not_duplicate_hashtags_in_the_description(self):
+        body = reply(json.dumps({"title": "Un titulo real",
+                                 "description": "Una frase. #perro #comedia"}))
+        with mock.patch.object(scoring, "_post", return_value=body):
+            got = translator.localize(
+                LOCAL, {"title": "A real title", "description": "One sentence.",
+                        "hashtags": ["#one"]}, "Spanish")
+        self.assertEqual(got["description"], "Una frase.")
         self.assertEqual(got["hashtags"], ["#one"])
 
     def test_variant_choice_is_stable_and_platform_specific(self):
@@ -263,6 +276,131 @@ class CopyFeatureTests(unittest.TestCase):
             got = scoring.compare_models({"base_url": LOCAL}, task="edit")
         self.assertEqual(got["task"], "edit")
         self.assertEqual(got["models"][0]["keep"], [0, 1])
+
+
+class _StubModel(BaseHTTPRequestHandler):
+    """A tiny OpenAI-compatible endpoint, so the copy path is exercised over HTTP."""
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(n) or b"{}")
+        # write_variants varies temperature per variant, so answer differently.
+        title = ("Stub variant two" if float(body.get("temperature") or 0) > 0.5
+                 else "Stub variant one")
+        out = {"choices": [{"message": {"content": json.dumps({
+            "title": title, "description": "A stubbed description.",
+            "hashtags": ["#one", "#two", "#three"]})}}]}
+        data = json.dumps(out).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
+class _QuietHandler(webui.Handler):
+    def log_message(self, *a):
+        pass
+
+
+class CopyEditorHttpTests(unittest.TestCase):
+    """The copy editor over real HTTP: view, save, override, regenerate."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.model = ThreadingHTTPServer(("127.0.0.1", 0), _StubModel)
+        threading.Thread(target=self.model.serve_forever, daemon=True).start()
+        self.cfg_path = self.tmp / "config.json"
+        self.cfg_path.write_text(json.dumps({
+            "data_dir": str(self.tmp),
+            "sources": {"whitelist": []},
+            "post": {"youtube": {"enabled": True}},
+            "caption": {},
+            "ai": {"enabled": True, "auto_model": False, "model": "stub",
+                   "base_url": f"http://127.0.0.1:{self.model.server_port}/v1",
+                   "copy_enabled": True, "timeout": 10},
+        }))
+        from clipforge.config import load_config
+        self.cfg = load_config(str(self.cfg_path))
+
+        st = State(self.cfg["_paths"]["state"])
+        titles = ["First title", "Second title"]
+        st.set_meta("clip", title="Source", genre="comedy",
+                    ai_copy={"title": titles[0]},
+                    ai_copy_variants=[{"title": titles[0]}, {"title": titles[1]}],
+                    ai_copy_context="the dog stole the whole cake")
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        # variant 0: 3 posts at 100/day. variant 1: 5 posts at 300/day.
+        for i in range(3):
+            st.set_meta(f"a{i}", posted_at={"youtube": now},
+                        metrics={"youtube": {"views": 100, "likes": 0}},
+                        copy_variant={"youtube": 0},
+                        copy_variant_title={"youtube": "first title"})
+        for i in range(5):
+            st.set_meta(f"b{i}", posted_at={"youtube": now},
+                        metrics={"youtube": {"views": 300, "likes": 0}},
+                        copy_variant={"youtube": 1},
+                        copy_variant_title={"youtube": "second title"})
+
+        webui.Handler.cfg = self.cfg
+        webui.Handler.config_path = self.cfg_path
+        webui.Handler._cfg_sig = None
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _QuietHandler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_port}"
+
+    def tearDown(self):
+        for srv in (self.srv, self.model):
+            srv.shutdown()
+            srv.server_close()
+        webui.Handler.cfg = {}
+        webui.Handler.config_path = None
+        webui.Handler._cfg_sig = None
+
+    def _call(self, method: str, path: str, body: dict | None = None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, json.loads(r.read())
+
+    def test_the_editor_shows_its_evidence_and_saves_every_editing_path(self):
+        code, view = self._call("GET", "/api/clip/clip/copy")
+        self.assertEqual(code, 200)
+        self.assertEqual(view["ab"]["youtube"]["winner"], 1)
+        self.assertEqual(view["ab"]["youtube"]["margin_pct"], 200)
+        self.assertIn("Second title", view["previews"]["youtube"])
+
+        code, saved = self._call("POST", "/api/clip/clip/copy", {
+            "variant": 0, "copy": {"title": "Edited title", "hashtags": ["#new"]}})
+        self.assertEqual(code, 200)
+        self.assertEqual(saved["variants"][0]["title"], "Edited title")
+
+        code, over = self._call("POST", "/api/clip/clip/copy", {
+            "platform": "youtube",
+            "copy": {"title": "YouTube only", "hashtags": ["#yt"]}})
+        self.assertEqual(code, 200)
+        self.assertTrue(over["ab"]["youtube"]["override"])
+        self.assertIn("YouTube only", over["previews"]["youtube"])
+
+        code, cleared = self._call("POST", "/api/clip/clip/copy",
+                                  {"platform": "youtube", "clear": True})
+        self.assertEqual(code, 200)
+        self.assertNotIn("youtube", cleared["overrides"])
+
+    def test_regenerate_hits_the_model_and_returns_two_real_variants(self):
+        code, fresh = self._call("POST", "/api/clip/clip/copy/regenerate")
+        self.assertEqual(code, 200)
+        self.assertEqual([v["title"] for v in fresh["variants"]],
+                         ["Stub variant one", "Stub variant two"])
+        self.assertTrue(fresh["has_context"])
+        # the answer came through the real cache path
+        self.assertTrue((self.tmp / "ai_cache.json").exists())
+        again, _ = webui._copy_view(self.cfg, "clip")
+        self.assertEqual(again["variants"][0]["title"], "Stub variant one")
 
 
 if __name__ == "__main__":

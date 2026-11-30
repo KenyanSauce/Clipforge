@@ -6,6 +6,7 @@ strict JSON, cached, and best-effort: a failed translation publishes the
 original copy rather than blocking the clip.
 """
 import json
+import re
 
 from . import aicache, copywriter, scoring
 
@@ -80,6 +81,8 @@ def localize(cfg: dict | None, copy: dict, target: str,
                 "and the description at most 240.\n\n"
                 f"<copy>\nTitle: {copy['title']}\n"
                 f"Description: {copy.get('description') or ''}\n</copy>\n\n"
+                "Do not add, translate or repeat hashtags — they are handled "
+                "separately.\n"
                 'Reply exactly: {"title":"…","description":"…"}'
             )},
         ],
@@ -102,6 +105,14 @@ def localize(cfg: dict | None, copy: dict, target: str,
             why["error"] = "the model did not return usable translated copy"
         print("[translate] skipped: unreadable answer")
         return None
+    # Some models append their own tag block to the description; posting adds
+    # the original hashtags separately, so trailing tags here would duplicate.
+    desc = str(got.get("description") or "")
+    desc = re.sub(r"(?:\s*#[\w-]+)+\s*$", "", desc).strip()
+    if desc:
+        got["description"] = desc
+    else:
+        got.pop("description", None)
     got.update(hashtags=list(copy.get("hashtags") or []), language=target,
                model=model, auto=bool(chosen.get("auto")), task="translate")
     aicache.put(cache_path, "translate", parts, got)

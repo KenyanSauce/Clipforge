@@ -126,11 +126,87 @@ class SignalTests(unittest.TestCase):
             def videos(self):
                 return Videos()
 
-        with mock.patch("clipforge.posters.youtube._service", return_value=Svc()):
+        with mock.patch.object(trends, "_youtube_tokens",
+                               return_value=["secrets/token_youtube.json"]), \
+             mock.patch("clipforge.posters.youtube._service", return_value=Svc()):
             got = trends.youtube("US", 5)
         self.assertEqual(got[0]["topic"], "GTA 6 moment")
         self.assertEqual(got[0]["heat"], "4,200 views")
         self.assertEqual(got[0]["detail"], "Somewhere")
+
+    def test_youtube_falls_back_to_a_working_channel(self):
+        class Req:
+            def execute(self):
+                return {"items": [{"snippet": {"title": "Live chart",
+                                               "channelTitle": "C"},
+                                   "statistics": {"viewCount": "7"}}]}
+
+        class Svc:
+            def videos(self):
+                return self
+
+            def list(self, **kw):
+                return Req()
+
+        calls = []
+
+        def service(token_file):
+            calls.append(token_file)
+            if token_file == "dead.json":
+                raise RuntimeError("invalid_grant: Token has been expired or revoked")
+            return Svc()
+
+        with mock.patch.object(trends, "_youtube_tokens",
+                               return_value=["dead.json", "live.json"]), \
+             mock.patch("clipforge.posters.youtube._service", side_effect=service):
+            got = trends.youtube("US", 5)
+        self.assertEqual(calls, ["dead.json", "live.json"])
+        self.assertEqual(got[0]["topic"], "Live chart")
+
+    def test_youtube_without_a_connection_does_not_start_an_oauth_flow(self):
+        with mock.patch.object(trends, "_youtube_tokens", return_value=[]), \
+             mock.patch("clipforge.posters.youtube._service") as service:
+            with self.assertRaises(RuntimeError) as caught:
+                trends.youtube("US", 5)
+        service.assert_not_called()
+        self.assertIn("no YouTube channel", str(caught.exception))
+
+    def test_youtube_names_a_dead_token_after_every_channel_fails(self):
+        with mock.patch.object(trends, "_youtube_tokens",
+                               return_value=["a.json", "b.json"]), \
+             mock.patch("clipforge.posters.youtube._service",
+                        side_effect=RuntimeError("invalid_grant")):
+            with self.assertRaises(RuntimeError) as caught:
+                trends.youtube("US", 5)
+        self.assertIn("reconnect", str(caught.exception))
+
+    def test_an_echoed_or_generic_why_borrows_the_headline_detail(self):
+        signals = [{"topic": "cranston car dealership tire theft", "source": "google",
+                    "detail": "$55,000 worth of tires and rims stolen from 9 vehicles"}]
+        got = trends.concrete_whys([
+            {"topic": "Cranston Car Dealership Tire Theft", "genre": "news",
+             "queries": ["cranston tire theft"],
+             "why": "Cranston car dealership tire theft"},
+            {"topic": "Storm warning", "genre": "news", "queries": ["storm"],
+             "why": "A dramatic moment with a person reacting to the situation."},
+            {"topic": "Cranston Car Dealership Tire Theft", "genre": "news",
+             "queries": ["cranston tire theft"],
+             "why": "Nine cars stripped of $55,000 in tires in one night"},
+        ], signals)
+        self.assertIn("$55,000", got[0]["why"])
+        # no matching headline: drop the filler instead of forwarding it
+        self.assertEqual(got[1]["why"], "")
+        # a concrete model answer is not overwritten
+        self.assertEqual(got[2]["why"],
+                         "Nine cars stripped of $55,000 in tires in one night")
+
+    def test_render_pulls_an_idea_with_its_own_genre(self):
+        text = trends.render({"signals": [{"topic": "storm warning", "source": "google"}],
+                              "topics": [
+            {"topic": "Storm warning", "genre": "news",
+             "queries": ["storm flooding"], "why": "Coastal towns flood"}]})
+        self.assertIn('--genre news', text)
+        self.assertNotIn('--genre celebrity', text)
 
     def test_one_blocked_source_does_not_empty_the_report(self):
         with mock.patch.object(trends, "google_trends", side_effect=OSError("blocked")), \

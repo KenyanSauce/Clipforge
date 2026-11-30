@@ -44,7 +44,7 @@ GENRES = ("auto", "movie", "series", "ted", "sitcom", "action", "comedy",
           "sports", "news", "celebrity")
 
 MAX_TOPICS = 8
-PROMPT_VERSION = 1
+PROMPT_VERSION = 2        # v2 asks for a concrete "why" instead of filler
 MAX_SIGNALS = 24          # one short request; more headlines rarely helps
 REPORT_NAME = "trends.json"
 REUSE_NAME = "trend_reuse.json"
@@ -239,27 +239,82 @@ def reddit(limit: int = 20, timeout: float = 10, get=None,
     return out
 
 
+def _youtube_tokens() -> list[str]:
+    """Existing YouTube token files, enabled accounts first.
+
+    Posting already works per account, but the chart used the primary token
+    only — so a revoked primary made the signal look broken while the channel
+    that actually posts was fine. Only token files that exist are tried: a
+    missing one would start the interactive OAuth flow inside a trend scan.
+    """
+    from . import accounts
+    from .posters import youtube as yt
+
+    try:
+        rows = accounts.accounts("youtube")
+    except Exception:  # noqa: BLE001 - an unreadable store is "not connected"
+        rows = []
+    out: list[str] = []
+    for enabled in (True, False):
+        for a in rows:
+            if bool(a.get("enabled", True)) != enabled:
+                continue
+            tf = str((accounts.resolved("youtube", a) or {}).get("YOUTUBE_TOKEN_FILE")
+                     or "").strip()
+            if not tf or tf in out:
+                continue
+            try:
+                if not yt._token_path(tf).exists():
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            out.append(tf)
+    if not out:  # legacy single-token layout / env override
+        try:
+            if yt._token_path().exists():
+                out = [yt.TOKEN_FILE]
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
 def youtube(region: str = "US", limit: int = 20) -> list[dict]:
     """YouTube's most-popular chart — what is being watched right now.
 
-    Uses the same OAuth as posting; without a connected channel this raises and
-    the caller records it as "no YouTube token" rather than failing the scan.
+    Tries each connected channel's own token, so one revoked channel does not
+    hide the chart from a working one. Without a connected token this raises
+    and the caller records it as one silent source rather than failing the scan.
     """
     from .posters import youtube as yt
 
-    # The raw error for a revoked token is "invalid_grant: Token has been
-    # expired or revoked", which reads like a bug. Say what to do instead —
-    # this signal cannot be repaired from code, only by reconnecting a channel.
-    try:
-        svc = yt._service()
-        resp = svc.videos().list(
-            part="snippet,statistics", chart="mostPopular",
-            regionCode=(str(region or "US").strip().upper()[:2] or "US"),
-            maxResults=max(1, min(50, int(limit)))).execute()
-    except Exception as e:  # noqa: BLE001 - reported as one signal source
+    files = _youtube_tokens()
+    if not files:
         raise RuntimeError(
-            "YouTube token expired or revoked — reconnect the channel in "
-            "Setup & accounts, then Validate (" + (str(e)[:100] or type(e).__name__) + ")")
+            "no YouTube channel is connected — connect one in Setup & accounts "
+            "to read the most-popular chart")
+    resp = None
+    errors: list[str] = []
+    for token_file in files:
+        try:
+            svc = yt._service(token_file)
+            resp = svc.videos().list(
+                part="snippet,statistics", chart="mostPopular",
+                regionCode=(str(region or "US").strip().upper()[:2] or "US"),
+                maxResults=max(1, min(50, int(limit)))).execute()
+            break
+        except Exception as e:  # noqa: BLE001 - try the next connected channel
+            errors.append(str(e) or type(e).__name__)
+    if resp is None:
+        # The raw error for a revoked token is "invalid_grant: Token has been
+        # expired or revoked", which reads like a bug. Say what to do instead —
+        # this cannot be repaired from code, only by reconnecting a channel.
+        detail = (errors[-1] if errors else "no usable token")[:100]
+        low = " ".join(errors).lower()
+        if "invalid_grant" in low or "revoked" in low or "401" in low:
+            raise RuntimeError(
+                "YouTube token expired or revoked for every connected channel "
+                "— reconnect one in Setup & accounts, then Validate (" + detail + ")")
+        raise RuntimeError("YouTube chart unavailable — " + detail)
     out: list[dict] = []
     for item in (resp.get("items") or []):
         snip = item.get("snippet") or {}
@@ -342,7 +397,10 @@ def _prompt(signals: list[dict], limit: int, genres: list[str] | None = None) ->
         "for those. For each give: topic (short, how you would name it), genre "
         f"(one of {', '.join(GENRES)}), queries (1-3 search phrases that would "
         "find footage about it, specific enough to beat generic results), why "
-        "(one short sentence).\n\n"
+        "(one concrete sentence naming the person, quote, number or turn in the "
+        "headline that makes it clip-able — never filler like 'a dramatic "
+        "moment' or 'people are reacting', and never invent facts that are not "
+        "in the headline).\n\n"
         'Reply exactly: {"topics":[{"topic":"…","genre":"…",'
         '"queries":["…"],"why":"…"}]}'
     )
@@ -412,6 +470,49 @@ def fallback(signals: list[dict], limit: int = 5) -> list[dict]:
     return [t for t in out if t["topic"]]
 
 
+GENERIC_WHY = ("a dramatic moment", "a person reacting", "people reacting",
+               "the situation", "a moment of", "this is about", "a story about",
+               "something happened", "a reaction", "the event")
+
+
+def concrete_whys(topics: list[dict], signals: list[dict]) -> list[dict]:
+    """Give every idea a concrete angle, borrowing the headline's detail.
+
+    Small local models often echo the topic ("Cranston car dealership tire
+    theft") or answer with filler ("a dramatic moment") when asked why a story
+    is clip-able. The angle then reaches the copy prompt as nothing useful. The
+    headline already carries the concrete fact ("$55,000 worth of tires…"), so
+    an echoed/generic answer is replaced with that, and a genuinely specific
+    model answer is left alone.
+    """
+    detail: dict[str, str] = {}
+    for s in signals or []:
+        for raw in (s.get("topic"), s.get("detail")):
+            k = _topic_key(raw)
+            if k and str(s.get("detail") or "").strip():
+                detail.setdefault(k, " ".join(str(s.get("detail") or "").split())[:200])
+    out: list[dict] = []
+    for t in topics or []:
+        why = " ".join(str(t.get("why") or "").split())
+        low = why.lower()
+        topic = _topic_key(t.get("topic"))
+        same = _topic_key(why)
+        generic = (not why or any(g in low for g in GENERIC_WHY)
+                   or (topic and same and (same == topic or same in topic
+                                           or topic in same)))
+        if generic:
+            found = ""
+            for candidate in [t.get("topic")] + list(t.get("queries") or []):
+                found = detail.get(_topic_key(candidate)) or found
+                if found:
+                    break
+            # No headline to borrow from means no angle: an empty angle is
+            # better than passing filler into the copy prompt as a fact.
+            why = found
+        out.append({**t, "why": why[:200]})
+    return out
+
+
 def suggest(ai: dict | None, signals: list[dict], limit: int = 5,
             cache_path=None, why: dict | None = None,
             genres: list[str] | None = None) -> list[dict] | None:
@@ -449,7 +550,10 @@ def suggest(ai: dict | None, signals: list[dict], limit: int = 5,
     if isinstance(hit, list) and hit:
         if why is not None:
             why["cached"] = True
-        return hit
+        # Repair on the way out too: answers cached before this rule existed
+        # still reach the copy prompt with a usable angle, and no model call
+        # is paid to fix them.
+        return concrete_whys(hit, signals)
     payload = {
         "model": model,
         "temperature": 0.2,
@@ -488,6 +592,7 @@ def suggest(ai: dict | None, signals: list[dict], limit: int = 5,
             why["error"] = msg_out
         print(f"[trends] skipped: {msg_out}", file=sys.stderr)
         return None
+    got = concrete_whys(got, signals)
     aicache.put(cache_path, "trends", parts, got)
     return got
 
@@ -810,6 +915,10 @@ def render(rep: dict, signals: int = 12) -> str:
             lines.append("     search: " + " · ".join(
                 f"ytsearch5:{q}" if not q.startswith("ytsearch") else q
                 for q in t["queries"]))
+        if t.get("genre"):
+            # the genre belongs to the idea, not to the channel: the old line
+            # told everyone to pull news with --genre celebrity
+            lines.append(f'     pull: python main.py pull "<url>" --genre {t["genre"]}')
 
     reuse = rep.get("reuse") or []
     if reuse:
@@ -827,7 +936,8 @@ def render(rep: dict, signals: int = 12) -> str:
                      "each idea has reusable footage.")
     if rep.get("note"):
         lines.append(f"\nnote: {rep['note']}")
-    lines.append("\nUse one: python main.py pull \"<url>\" --genre celebrity, or add a "
-                 "repeating source in the dashboard (ytsearch5:<query>).")
+    lines.append("\nUse one: run the pull command above with a URL you have the right "
+                 "to use, or add a repeating source in the dashboard "
+                 "(ytsearch5:<query>).")
     lines.append("Discovery still checks every licence; a trending topic is not a licence.")
     return "\n".join(lines)
