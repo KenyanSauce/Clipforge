@@ -334,7 +334,9 @@ python main.py trends --add 2       # ...and save idea 2 as a repeating ytsearch
 ```
 
 - **Google Trends** daily RSS needs no key. **Reddit**'s anonymous JSON feed is
-  refused (HTTP 403) from most datacenter hosts; add a free *web app* from
+  refused (HTTP 403) from most datacenter hosts; the scan then tries Reddit's
+  public Atom feed (`/r/all/hot/.rss`), which needs no app and often survives the
+  same block. If both are refused, add a free *web app* from
   reddit.com/prefs/apps as `reddit.client_id` / `reddit.client_secret` and the scan
   uses the authenticated API instead — the same hot list, not blocked that way.
 - **YouTube's most-popular chart** uses the OAuth you already post with. It asks
@@ -656,7 +658,9 @@ a different title/description without changing the shared variant; **Use variant
 removes that override. The editor also shows the **A/B evidence** per platform —
 posts and views/day for each variant, the current leader and its lead margin, or
 why it is still splitting — from the same calculation the publisher uses, so the
-title cannot change without you seeing the reason first.
+title cannot change without you seeing the reason first. A second line aggregates
+the same variants **across clips**, because one clip publishes at most one
+variant per platform and can never reach the 3-post threshold on its own.
 
 A/B starts as a stable per-platform hash, so both titles get exposure. Once one
 title has at least 3 posts on that platform and leads the other by 25% in

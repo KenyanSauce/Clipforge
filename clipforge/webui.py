@@ -1429,7 +1429,13 @@ function renderCopyAB(platform){
       : ev.winner!=null ? `variant ${ev.winner+1} leads${ev.margin_pct!=null?' by '+ev.margin_pct+'%':''} — the publisher uses it`
       : ((ev.variants||[]).length<2 ? 'one variant — A/B needs two'
          : `still splitting by hash until a variant has ${ev.min_posts}+ posts and a ${Math.round((ev.margin||0)*100)}% lead`);
-    return `<div><b>${esc(p)}</b>${vs?': '+esc(vs):''}<div class="empty">${esc(state)}${ev.chosen!=null&&!ev.override?` · this clip publishes variant ${ev.chosen+1} here`:''}</div></div>`;
+    const cv = (copyData.campaign||{})[p];
+    const cvs = (cv&&cv.variants||[]).map(v=>`variant ${v.variant+1}: ${v.posts} post(s), ${Math.round(v.per_day).toLocaleString()}/day`).join(' · ');
+    const cstate = cv&&cv.winner!=null
+      ? `variant ${cv.winner+1} leads${cv.margin_pct!=null?' by '+cv.margin_pct+'%':''} across clips`
+      : cv ? `across clips, still splitting until a variant has ${cv.min_posts}+ posts and a ${Math.round((cv.margin||0)*100)}% lead` : '';
+    const camp = cvs ? `<div class="empty">${esc(cvs)} · ${esc(cstate)}</div>` : '';
+    return `<div><b>${esc(p)}</b>${vs?': '+esc(vs):''}<div class="empty">${esc(state)}${ev.chosen!=null&&!ev.override?` · this clip publishes variant ${ev.chosen+1} here`:''}</div>${camp}</div>`;
   });
   el.innerHTML = rows.length ? '<b style="font-size:12px">A/B evidence</b>'+rows.join('') : '';
 }
@@ -3094,12 +3100,19 @@ def _copy_view(cfg: dict, key: str):
     titles = copytools.variant_titles(variants)
     # The editor shows the same evidence the publisher acts on, so "which
     # variant is winning" is visible before the title has already changed.
-    ab = {}
+    ab, campaign = {}, {}
     for platform in platforms:
         ev = copytools.variant_evidence(perf, platform, len(variants), titles=titles)
         ev["chosen"] = copytools.variant_index(item, key, platform, perf=perf)
         ev["override"] = isinstance(overrides.get(platform), dict)
         ab[platform] = ev
+        # One clip publishes one variant per platform, so its own evidence can
+        # never reach the 3-post threshold. The cross-clip view is the test the
+        # picker can actually learn from; show it beside the per-clip row.
+        rows = [r for r in perf
+                if r.get("platform") == platform and r.get("title")]
+        count = max([2] + [int(r.get("variant") or 0) + 1 for r in rows])
+        campaign[platform] = copytools.variant_evidence(rows, platform, count)
     return {
         "key": key, "title": item.get("title", ""),
         "variants": variants,
@@ -3109,6 +3122,7 @@ def _copy_view(cfg: dict, key: str):
         "platforms": list(copytools.PLATFORMS),
         "overrides": overrides,
         "ab": ab,
+        "campaign": campaign,
         "has_context": bool(item.get("ai_copy_context")),
         "target": str((cfg.get("ai") or {}).get("translate_to") or ""),
     }, 200

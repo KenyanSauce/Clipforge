@@ -372,6 +372,9 @@ class CopyEditorHttpTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(view["ab"]["youtube"]["winner"], 1)
         self.assertEqual(view["ab"]["youtube"]["margin_pct"], 200)
+        # the cross-clip test is what the picker can actually learn from
+        self.assertEqual(view["campaign"]["youtube"]["winner"], 1)
+        self.assertEqual(sum(v["posts"] for v in view["campaign"]["youtube"]["variants"]), 8)
         self.assertIn("Second title", view["previews"]["youtube"])
 
         code, saved = self._call("POST", "/api/clip/clip/copy", {

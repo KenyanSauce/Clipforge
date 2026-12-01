@@ -36,6 +36,7 @@ REDDIT = "https://www.reddit.com/r/all/hot.json?limit={limit}"
 # authenticated API is not blocked that way — so the same data stays reachable.
 REDDIT_API = "https://oauth.reddit.com/r/all/hot?limit={limit}"
 REDDIT_TOKEN = "https://www.reddit.com/api/v1/access_token"
+REDDIT_RSS = "https://www.reddit.com/r/all/hot/.rss"
 UA = "clipforge/1.0 (personal clip pipeline; trend scan)"
 
 # The same genre vocabulary fetch.py accepts, so a suggestion can be pasted
@@ -200,16 +201,7 @@ def reddit_token(cfg: dict | None = None, timeout: float = 10,
     return str((body or {}).get("access_token") or "")
 
 
-def reddit(limit: int = 20, timeout: float = 10, get=None,
-           token: str = "") -> list[dict]:
-    """Reddit's hot list across every subreddit.
-
-    Anonymous JSON first (works from a home connection); with a client token
-    the authenticated endpoint is used, because Reddit blocks the anonymous one
-    from most datacenter IPs.
-    """
-    get = get or requests.get
-    n = max(1, min(100, int(limit)))
+def _reddit_json(n: int, timeout: float, get, token: str) -> list[dict]:
     # Reddit answers 429 without a descriptive User-Agent.
     headers = {"User-Agent": UA}
     if token:
@@ -217,11 +209,7 @@ def reddit(limit: int = 20, timeout: float = 10, get=None,
     r = get((REDDIT_API if token else REDDIT).format(limit=n),
             headers=headers, timeout=timeout)
     if r.status_code in (401, 403, 429) and not token:
-        raise RuntimeError(
-            f"Reddit refused this network (HTTP {r.status_code}). The free "
-            "anonymous feed is blocked from many hosts — add "
-            "reddit.client_id and reddit.client_secret (a free 'web app' at "
-            "reddit.com/prefs/apps) and the scan uses the authenticated API")
+        raise RuntimeError(f"HTTP {r.status_code}")
     r.raise_for_status()
     body = r.json() if hasattr(r, "json") else json.loads(r.text)
     children = (((body or {}).get("data") or {}).get("children") or [])
@@ -237,6 +225,70 @@ def reddit(limit: int = 20, timeout: float = 10, get=None,
         if len(out) >= n:
             break
     return out
+
+
+def _reddit_rss(n: int, timeout: float, get) -> list[dict]:
+    """Reddit's public hot feed as Atom.
+
+    The anonymous JSON API is the one Reddit blocks from many hosts; the RSS
+    feed often still answers there, needs no app registration, and carries the
+    same headlines. It has no score, so `heat` stays empty rather than invented.
+    """
+    r = get(REDDIT_RSS, headers={"User-Agent": UA,
+                                 "Accept": "application/atom+xml"},
+            timeout=timeout)
+    r.raise_for_status()
+    content = getattr(r, "content", b"") or b""
+    root = ET.fromstring(content)
+    ns = "{http://www.w3.org/2005/Atom}"
+    out: list[dict] = []
+    for entry in root.findall(ns + "entry"):
+        title = " ".join((entry.findtext(ns + "title") or "").split())
+        if not title:
+            continue
+        cat = entry.find(ns + "category")
+        sub = str((cat.get("term") if cat is not None else "") or "").strip()
+        out.append({"topic": title[:120], "source": "reddit", "heat": "",
+                    "detail": ("r/" + sub) if sub else "r/all"})
+        if len(out) >= n:
+            break
+    return out
+
+
+def reddit(limit: int = 20, timeout: float = 10, get=None,
+           token: str = "") -> list[dict]:
+    """Reddit's hot list across every subreddit.
+
+    Anonymous JSON first (works from a home connection); with a client token
+    the authenticated endpoint is used, because Reddit blocks the anonymous one
+    from most datacenter IPs. If JSON is refused, the public Atom feed is tried
+    — it needs no app and often survives the same block. Only when both fail
+    does the scan report the error and say how to authenticate.
+    """
+    get = get or requests.get
+    n = max(1, min(100, int(limit)))
+    try:
+        return _reddit_json(n, timeout, get, token)
+    except Exception as e:  # noqa: BLE001 - try the credential-free route
+        first = e
+    try:
+        rows = _reddit_rss(n, timeout, get)
+        if rows:
+            return rows
+        rss_error = "the feed was empty"
+    except Exception as e:  # noqa: BLE001 - reported with the JSON failure
+        rss_error = str(e) or type(e).__name__
+    detail = str(first) or type(first).__name__
+    if not token:
+        raise RuntimeError(
+            f"Reddit refused this network ({detail}). The free anonymous feed is "
+            "blocked from many hosts, and the public RSS feed was refused too "
+            f"({rss_error}) — add reddit.client_id and reddit.client_secret (a "
+            "free 'web app' at reddit.com/prefs/apps) and the scan uses the "
+            "authenticated API instead")
+    raise RuntimeError(
+        f"Reddit refused the authenticated feed ({detail}) and the public RSS "
+        f"feed failed too ({rss_error})")
 
 
 def _youtube_tokens() -> list[str]:

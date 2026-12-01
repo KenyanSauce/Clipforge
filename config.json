@@ -101,7 +101,7 @@
     "model": "phi4-mini:latest",
     "auto_model": true,
     "copy_enabled": true,
-    "copy_variants": 1,
+    "copy_variants": 2,
     "translate_to": "",
     "timeout": 420,
     "key_env": "AI_API_KEY",

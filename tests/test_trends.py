@@ -24,6 +24,13 @@ RSS_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
 </channel></rss>"""
 
 
+REDDIT_ATOM = b"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<entry><title>GTA 6 is out</title><category term="gaming"/></entry>
+<entry><title>Storm warning</title><category term="weather"/></entry>
+</feed>"""
+
+
 class _Resp:
     status_code = 200
 
@@ -67,6 +74,23 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(got[0]["topic"], "GTA 6 is out")
         self.assertEqual(got[0]["heat"], "1,200 pts")
         self.assertEqual(got[0]["detail"], "r/gaming")
+
+    def test_the_public_rss_feed_stands_in_for_the_blocked_json(self):
+        seen: list[str] = []
+
+        def get(url, **kw):
+            seen.append(url)
+            if "hot.json" in url:
+                class Blocked(_Resp):
+                    status_code = 403
+                return Blocked()
+            return _Resp(content=REDDIT_ATOM)
+
+        got = trends.reddit(get=get)
+        self.assertEqual([g["topic"] for g in got], ["GTA 6 is out", "Storm warning"])
+        self.assertEqual(got[0]["detail"], "r/gaming")
+        self.assertEqual(got[0]["heat"], "")   # RSS has no score; never invent one
+        self.assertIn("/.rss", seen[1])
 
     def test_a_blocked_reddit_says_how_to_unblock_it(self):
         class Blocked(_Resp):
