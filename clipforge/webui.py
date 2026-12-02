@@ -896,6 +896,19 @@ const fmtChips = (posted, links={}) => Object.entries(posted||{}).map(([k,v]) =>
     ? `<a class="${cls}" href="${esc(u)}" target="_blank" rel="noopener" title="open the published post">${lbl} ↗</a>`
     : `<span class="${cls}">${lbl}</span>`;
 }).join('');
+const fmtRouteChips = r => {
+  const rows = r.route_status || [];
+  if(!rows.length) return '';
+  const done = rows.filter(x=>x.posted).length;
+  return `<span class="chip ${done===rows.length?'return':'dim'}" title="destinations this clip has reached">${done}/${rows.length} sites</span>` +
+    rows.map(x=>{
+      const cls = `chip ${x.posted?'return':'warn'}`;
+      const lbl = `${x.label} ${x.posted?'✓':'…'}`;
+      return (x.url && /^https?:/.test(x.url))
+        ? `<a class="${cls}" href="${esc(x.url)}" target="_blank" rel="noopener" title="open the published post">${esc(lbl)} ↗</a>`
+        : `<span class="${cls}" title="${x.posted?'posted':'not posted yet'}">${esc(lbl)}</span>`;
+    }).join('');
+};
 
 let lastRev = '';
 async function refresh(){
@@ -959,7 +972,7 @@ async function refresh(){
         <td>${esc(((r.ai_copy||{}).title)||r.title||'—')}${r.ai_copy?` <span class="chip return" title="AI title, description and hashtags are used at posting">AI copy</span>`:''}${r.expired?' <span class="chip dim">expired</span>':''}</td>
         <td>${r.views ? `<b>${r.views.toLocaleString()}</b> views${r.likes?` · ${r.likes} ♥`:''}`
                      : (fmtChips(r.posted).match(/✓/)?'awaiting collect':'—')}</td>
-        <td>${r.route_pinned && !r.held_route ? `<span class="chip dim" title="destination pinned by its source">→ ${esc(r.route_label)}</span>` : ''}${r.held_route ? `<span class="chip warn" title="its source names a site that is switched off — turn it on to release this clip">held: ${esc(r.route_label||'no enabled site')}</span>` : ''}${fmtChips(r.posted, r.links)}${approveMode && !r.done ? `<span class="chip ${r.approved?'return':'warn'}">${r.approved?'approved':'needs ✓'}</span>` : ''}${r.review_in>0 ? `<span class="chip warn" title="Inside its review window — ✅ posts it now, 🗑 skips it">posts in ${r.review_in}m</span>` : ''}${r.gate_ok===false ? `<span class="chip ${r.gate_override?'dim':'warn'}" title="${esc((r.gate_reasons||[]).join(' · '))}">${r.gate_override?'gate overridden':'gate blocked'}</span>` : ''}</td>
+        <td>${r.held_route ? `<span class="chip warn" title="its source names a site that is switched off — turn it on to release this clip">held: ${esc(r.route_label||'no enabled site')}</span>` : (r.route_pinned ? fmtRouteChips(r) : fmtChips(r.posted, r.links))}${approveMode && !r.done ? `<span class="chip ${r.approved?'return':'warn'}">${r.approved?'approved':'needs ✓'}</span>` : ''}${r.review_in>0 ? `<span class="chip warn" title="Inside its review window — ✅ posts it now, 🗑 skips it">posts in ${r.review_in}m</span>` : ''}${r.gate_ok===false ? `<span class="chip ${r.gate_override?'dim':'warn'}" title="${esc((r.gate_reasons||[]).join(' · '))}">${r.gate_override?'gate overridden':'gate blocked'}</span>` : ''}</td>
         <td>${!r.done && !r.approved && (approveMode || r.review_in>0)
           ? `<button class="icon" onclick="approve('${r.key}');" title="${approveMode?'Approve for posting':'Post it now, without waiting out the review window'}">✅</button>` : ''}
            ${r.gate_ok===false && !r.gate_override ? `<button class="icon" onclick="gateOverride('${r.key}',true)" title="Quality gate blocked this clip — post it anyway">⚠</button>` : ''}
@@ -3327,6 +3340,11 @@ def _state_payload(cfg: dict) -> dict:
             "route_label": ", ".join(_routing.label(p, a)
                                       for p, a in (route or pinned).items()),
             "route_pinned": bool(pinned),
+            "route_status": [
+                {"platform": p, "account": a, "label": _routing.label(p, a),
+                 "posted": bool(posted.get(p)),
+                 "url": str((v.get("links") or {}).get(p) or "")}
+                for p, a in route.items()] if pinned else [],
             "views": views, "likes": likes,
             "links": v.get("links") or {},
             "metrics_at": v.get("metrics_at", ""),

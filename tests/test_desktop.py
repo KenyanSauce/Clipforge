@@ -219,6 +219,9 @@ class LaunchFromAnywhereTests(unittest.TestCase):
         self.assertTrue(row["route_pinned"])
         self.assertTrue(row["route_label"].startswith("YouTube/"))
         self.assertIn("dailysync", row["route_label"].lower())
+        self.assertEqual([(x["platform"], x["posted"]) for x in row["route_status"]],
+                         [("youtube", False)])
+        self.assertIn("dailysync", row["route_status"][0]["label"].lower())
 
     def test_dashboard_reports_the_secret_file_locations(self):
         from clipforge import webui

@@ -119,9 +119,10 @@ each, and the pipeline divides the work:
   behaviour (every enabled site, best ready account). A named account is used
   even when its filters would normally hand the clip elsewhere, and a clip pinned
   to a site that is switched off stays queued — switching the site back on
-  releases it instead of publishing somewhere the source never allowed. The queue
-  shows a `→ YouTube/DailySync` chip for pinned clips and a `held:` chip when
-  every named site is off.
+  releases it instead of publishing somewhere the source never allowed. In the
+  queue a pinned clip shows `1/2 sites` plus a named chip per destination
+  (`YouTube/DailySync ✓`, `TikTok/Main …`), and a `held:` chip when every named
+  site is off.
 
 Credentials are namespaced per account (`TIKTOK_ACCESS_TOKEN__<account>`) in the
 same 0600 store, and the **primary** account keeps using the plain names —
