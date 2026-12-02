@@ -31,6 +31,41 @@ def enabled(cfg: dict) -> list[str]:
             if isinstance(post.get(p), dict) and post[p].get("enabled")]
 
 
+def normalize_routes(value, platform="", account="") -> dict[str, str]:
+    """A site -> account map from the current `routes` field or the old pair.
+
+    Accepts both the on-disk dict and the dashboard's list of
+    ``{"platform": ..., "account": ...}`` rows, so a save from either shape
+    leaves one canonical map. The first route for a site wins: a clip carries a
+    single `posted[platform]` flag, so two accounts on one site could never both
+    publish it.
+    """
+    out: dict[str, str] = {}
+    if isinstance(value, dict):
+        rows = list(value.items())
+    elif isinstance(value, (list, tuple)):
+        rows = [(row.get("platform"), row.get("account")) for row in value
+                if isinstance(row, dict)]
+    else:
+        rows = []
+    for site, acct in rows:
+        site, acct = normalize(site, acct)
+        if site and site not in out:
+            out[site] = acct
+    if not out:  # entries saved before multi-destination support
+        site, acct = normalize(platform, account)
+        if site:
+            out[site] = acct
+    return out
+
+
+def pinned(item: dict | None) -> dict[str, str]:
+    """The sites a source intentionally named (empty = no pin at all)."""
+    item = item or {}
+    return normalize_routes(item.get("routes"), item.get("route_platform"),
+                            item.get("route_account"))
+
+
 def routes(cfg: dict, item: dict | None,
            targets: list[str] | None = None) -> dict[str, str]:
     """{platform: pinned account id or ""} this clip is allowed to post to.
@@ -38,16 +73,14 @@ def routes(cfg: dict, item: dict | None,
     `targets` is the calling pass's own list (tests and explicit platform runs
     pass a subset); without it, every enabled platform counts. An empty dict
     means the clip cannot post anywhere right now — either no platform is
-    enabled, or its source is pinned to a site that is switched off. Keeping that
-    clip queued is deliberate: turning the site back on should release it rather
-    than silently publishing somewhere else.
+    enabled, or every site its source named is switched off. Keeping that clip
+    queued is deliberate: turning a site back on should release it rather than
+    silently publishing somewhere else.
     """
-    item = item or {}
-    site, acct = normalize(item.get("route_platform"),
-                           item.get("route_account"))
     allowed = list(targets) if targets is not None else enabled(cfg)
-    if site:
-        return {site: acct} if site in allowed else {}
+    wanted = pinned(item)
+    if wanted:
+        return {p: a for p, a in wanted.items() if p in allowed}
     return {p: "" for p in allowed}
 
 

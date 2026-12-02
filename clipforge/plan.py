@@ -177,10 +177,22 @@ def run(cfg: dict, out=print) -> int:
                 extra.append(f"every {e['every']:g}h")
             probe = {"content_type": e["content_type"], "genre": e["genre"],
                      "series": e.get("series") or "", "source_name": e.get("source_name") or ""}
+            pinned = routing.normalize_routes(e.get("routes"), e.get("platform"),
+                                              e.get("account"))
+            if pinned:
+                extra.append("to " + ", ".join(routing.label(p, a)
+                                               for p, a in pinned.items()))
+            feed_targets = [p for p in targets if not pinned or p in pinned]
             feeds = []
-            for p in targets:
+            if pinned and not feed_targets:
+                feeds = ["held — pinned site is switched off"]
+            for p in feed_targets:
+                want = pinned.get(p, "")
                 for page in pages[p]:
-                    if not accounts.accepts({"accepts": page.get("accepts") or {}}, probe):
+                    if want and page["id"] != want:
+                        continue
+                    if not want and not accounts.accepts(
+                            {"accepts": page.get("accepts") or {}}, probe):
                         continue
                     feeds.append(f"{p}/{page['label']}" + ("" if page["ready"] else " (not ready)"))
             state_txt = "due now" if due else "waiting"

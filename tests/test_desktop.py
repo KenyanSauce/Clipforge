@@ -198,6 +198,28 @@ class LaunchFromAnywhereTests(unittest.TestCase):
         self.assertEqual(Path(payload["paths"]["state"]), tmp / "state.json")
         self.assertTrue(Path(payload["paths"]["state"]).is_absolute())
 
+    def test_queue_reports_a_pinned_destination(self):
+        from clipforge.state import State
+        from clipforge.webui import _state_payload
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "out").mkdir()
+        (tmp / "out" / "x.mp4").write_bytes(b"x")
+        cfg = {"data_dir": str(tmp),
+               "post": {"youtube": {"enabled": True}},
+               "sources": {"whitelist": []},
+               "_paths": {"data": tmp, "raw": tmp / "raw", "out": tmp / "out",
+                          "state": tmp / "state.json"}}
+        st = State(cfg["_paths"]["state"])
+        st.d["yt:x#hl01"] = {"edited": str(tmp / "out" / "x.mp4"),
+                             "title": "x", "posted": {}, "posted_at": {},
+                             "routes": {"youtube": "dailysync"}}
+        st._save()
+        row = _state_payload(cfg)["queue"][0]
+        self.assertEqual(row["route"], ["youtube"])
+        self.assertTrue(row["route_pinned"])
+        self.assertTrue(row["route_label"].startswith("YouTube/"))
+        self.assertIn("dailysync", row["route_label"].lower())
+
     def test_dashboard_reports_the_secret_file_locations(self):
         from clipforge import webui
         paths = webui._secret_paths()

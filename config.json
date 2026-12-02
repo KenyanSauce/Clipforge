@@ -7,10 +7,16 @@
         "series": "Dragnet",
         "source_name": "Public domain (archive.org)",
         "pick": "random",
-        "every": 24.0
+        "every": 24.0,
+        "routes": {
+          "youtube": "dailysync"
+        }
       },
       {
-        "url": "https://archive.org/details/pdcartooncollection"
+        "url": "https://archive.org/details/pdcartooncollection",
+        "routes": {
+          "youtube": "dailysync"
+        }
       },
       {
         "url": "ytsearch5:gta 6 reaction",

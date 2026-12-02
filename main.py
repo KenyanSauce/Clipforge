@@ -335,8 +335,7 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
                 "series": c.get("series", "") or "",
                 "trend_angle": angle,
                 "source_name": c.get("source_name", "") or "",
-                "route_platform": c.get("platform", "") or "",
-                "route_account": c.get("account", "") or ""}
+                "routes": dict(c.get("routes") or {})}
         # full movie / whole episode: post the upload as-is, with watermark
         if ctype in ("full", "episode"):
             st.d[c["id"]]["title"] = c.get("title", "")
@@ -1091,17 +1090,19 @@ def cmd_reclip(cfg: dict, key: str) -> int:
     # keep the winning clip's own genre so a re-clip of a news or celebrity
     # video gets that pack's hooks, not whichever source happens to be first
     genre = item.get("genre") or ""
-    route_platform = item.get("route_platform") or ""
-    route_account = item.get("route_account") or ""
-    # a winner's own route wins; otherwise ask the whitelist entry it came from
+    routes = routing.normalize_routes(item.get("routes"),
+                                      item.get("route_platform"),
+                                      item.get("route_account"))
+    # a winner's own routes win; otherwise ask the whitelist entry it came from
     for raw in (cfg.get("sources", {}).get("whitelist") or []):
         entry = raw if isinstance(raw, dict) else {"url": raw}
         if (entry.get("url") or "") != url:
             continue
         genre = genre or entry.get("genre") or "auto"
-        if not route_platform:
-            route_platform = entry.get("platform") or ""
-            route_account = entry.get("account") or ""
+        if not routes:
+            routes = routing.normalize_routes(entry.get("routes"),
+                                              entry.get("platform"),
+                                              entry.get("account"))
         break
     genre = genre or "auto"
     c = {"type": "yt", "id": base, "url": url, "title": item.get("title", "clip"),
@@ -1140,8 +1141,7 @@ def cmd_reclip(cfg: dict, key: str) -> int:
                     reclip=True, hook=r.get("hook"), hook_template=r.get("hook_template"),
                     hook_voice=r.get("voice"), ai_copy=r.get("ai_copy"),
                     ai_copy_variants=r.get("ai_copy_variants"),
-                    ai_copy_context=r.get("ai_copy_context"),
-                    route_platform=route_platform, route_account=route_account)
+                    ai_copy_context=r.get("ai_copy_context"), routes=routes)
         st.mark_fetched(k2, dl)
         st.mark_edited(k2, r["clip"])
         thumb = E.make_thumb(r["clip"])

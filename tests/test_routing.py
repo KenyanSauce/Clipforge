@@ -28,6 +28,24 @@ class RoutingTests(unittest.TestCase):
         cfg = self.cfg(youtube=True, tiktok=False)
         self.assertEqual(routing.routes(cfg, {"route_platform": "tiktok"}), {})
 
+    def test_multiple_destinations_are_kept(self):
+        cfg = self.cfg(youtube=True, tiktok=True)
+        got = routing.routes(cfg, {"routes": {"youtube": "dailysync",
+                                              "tiktok": ""}})
+        self.assertEqual(got, {"youtube": "dailysync", "tiktok": ""})
+
+    def test_a_disabled_destination_is_dropped_and_the_others_survive(self):
+        cfg = self.cfg(youtube=True, tiktok=False)
+        got = routing.routes(cfg, {"routes": {"youtube": "",
+                                              "tiktok": "main"}})
+        self.assertEqual(got, {"youtube": ""})
+
+    def test_one_destination_per_site_wins(self):
+        got = routing.normalize_routes([
+            {"platform": "youtube", "account": "a"},
+            {"platform": "youtube", "account": "b"}])
+        self.assertEqual(got, {"youtube": "a"})
+
     def test_an_account_without_a_site_is_ignored_and_an_unknown_site_clears_both(self):
         self.assertEqual(routing.normalize("", "dailysync"), ("", ""))
         self.assertEqual(routing.normalize("myspace", "x"), ("", ""))

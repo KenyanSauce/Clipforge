@@ -94,8 +94,7 @@ class AccountPostingTests(unittest.TestCase):
     def test_a_source_route_pins_the_account(self):
         ids = self._accounts(2, cap=3)
         self._clip("routed")
-        self.st.set_meta("routed", route_platform="tiktok",
-                         route_account=ids[1])
+        self.st.set_meta("routed", routes={"tiktok": ids[1]})
         M._post_batch(self.cfg, self.st, ["tiktok"], pacing=False)
         self.assertEqual([c[1] for c in self.rec.calls], [ids[1]])
         self.assertTrue(self.st.d["routed"]["posted"]["tiktok"])

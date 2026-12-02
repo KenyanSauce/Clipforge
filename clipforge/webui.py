@@ -702,7 +702,8 @@ _GLANG = """<!doctype html>
   .srcrow input,.srcrow select{width:100%}
   .srcword{font-size:11px;color:var(--dim);letter-spacing:.5px}
   .srcroute{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:-2px 0 10px;padding-left:2px;font-size:11px;color:var(--dim)}
-  .srcroute select{width:auto;min-width:130px;max-width:240px;font-size:11px;padding:4px 7px}
+  .srcrouteline{display:inline-flex;gap:6px;align-items:center;background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:10px;padding:3px 5px}
+  .srcroute select{width:auto;min-width:118px;max-width:220px;font-size:11px;padding:4px 7px}
   @media (max-width:900px){.srcrow{grid-template-columns:1fr 90px 90px;row-gap:4px}}
   .acctfilters{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-top:8px}
   .acctfilters input{width:100%}
@@ -958,7 +959,7 @@ async function refresh(){
         <td>${esc(((r.ai_copy||{}).title)||r.title||'—')}${r.ai_copy?` <span class="chip return" title="AI title, description and hashtags are used at posting">AI copy</span>`:''}${r.expired?' <span class="chip dim">expired</span>':''}</td>
         <td>${r.views ? `<b>${r.views.toLocaleString()}</b> views${r.likes?` · ${r.likes} ♥`:''}`
                      : (fmtChips(r.posted).match(/✓/)?'awaiting collect':'—')}</td>
-        <td>${fmtChips(r.posted, r.links)}${approveMode && !r.done ? `<span class="chip ${r.approved?'return':'warn'}">${r.approved?'approved':'needs ✓'}</span>` : ''}${r.review_in>0 ? `<span class="chip warn" title="Inside its review window — ✅ posts it now, 🗑 skips it">posts in ${r.review_in}m</span>` : ''}${r.gate_ok===false ? `<span class="chip ${r.gate_override?'dim':'warn'}" title="${esc((r.gate_reasons||[]).join(' · '))}">${r.gate_override?'gate overridden':'gate blocked'}</span>` : ''}</td>
+        <td>${r.route_pinned && !r.held_route ? `<span class="chip dim" title="destination pinned by its source">→ ${esc(r.route_label)}</span>` : ''}${r.held_route ? `<span class="chip warn" title="its source names a site that is switched off — turn it on to release this clip">held: ${esc(r.route_label||'no enabled site')}</span>` : ''}${fmtChips(r.posted, r.links)}${approveMode && !r.done ? `<span class="chip ${r.approved?'return':'warn'}">${r.approved?'approved':'needs ✓'}</span>` : ''}${r.review_in>0 ? `<span class="chip warn" title="Inside its review window — ✅ posts it now, 🗑 skips it">posts in ${r.review_in}m</span>` : ''}${r.gate_ok===false ? `<span class="chip ${r.gate_override?'dim':'warn'}" title="${esc((r.gate_reasons||[]).join(' · '))}">${r.gate_override?'gate overridden':'gate blocked'}</span>` : ''}</td>
         <td>${!r.done && !r.approved && (approveMode || r.review_in>0)
           ? `<button class="icon" onclick="approve('${r.key}');" title="${approveMode?'Approve for posting':'Post it now, without waiting out the review window'}">✅</button>` : ''}
            ${r.gate_ok===false && !r.gate_override ? `<button class="icon" onclick="gateOverride('${r.key}',true)" title="Quality gate blocked this clip — post it anyway">⚠</button>` : ''}
@@ -1314,8 +1315,7 @@ async function addTrendSource(idx){
     return;
   }
   rows.push({url, genre: idea.genre||'auto', content_type:'clip', series:'',
-             source_name:'', pick:'latest', full_episode:false, every:24,
-             platform:'', account:''});
+             source_name:'', pick:'latest', full_episode:false, every:24, routes:[]});
   if(m) m.textContent = 'adding…';
   const r = await saveConfig({whitelist: rows});
   if(m) m.innerHTML = r.saved
@@ -2398,32 +2398,64 @@ const PICKS = ['latest','random'];
 function srcKey(u){ return String(u||'').trim().toLowerCase().replace(/\\s+/g,' '); }
 function normEntry(w){
   return typeof w==='string'
-    ? {url:w.trim(), genre:'auto', content_type:'clip', series:'', source_name:'', pick:'latest', full_episode:false, every:0, platform:'', account:''}
+    ? {url:w.trim(), genre:'auto', content_type:'clip', series:'', source_name:'', pick:'latest', full_episode:false, every:0, routes:[]}
     : {url:(w.url||'').trim(), genre:w.genre||'auto',
        content_type:w.content_type||((w.full_episode)?'full':'clip'),
        series:w.series||'', source_name:w.source_name||'', pick:w.pick||'latest',
        full_episode:!!w.full_episode, every:+w.every||0,
-       platform:w.platform||'', account:w.account||''};
+       routes:routeList(w)};
+}
+function routeList(w){
+  if(Array.isArray(w.routes)) return w.routes.map(x=>({platform:(x&&x.platform)||'',account:(x&&x.account)||''})).filter(x=>x.platform);
+  if(w.routes && typeof w.routes==='object')
+    return Object.entries(w.routes).map(([platform,account])=>({platform,account:account||''})).filter(x=>x.platform);
+  return w.platform ? [{platform:w.platform,account:w.account||''}] : [];
 }
 const PLATNAMES={youtube:'YouTube',tiktok:'TikTok',instagram:'Instagram',facebook:'Facebook'};
 function siteOptions(sel){
   const ps=(lastState&&lastState.platforms)||{};
-  return '<option value="">all enabled sites</option>'+
-    Object.entries(ps).map(([k,p])=>`<option value="${esc(k)}" ${sel===k?'selected':''}>${esc(p.label||PLATNAMES[k]||k)}${p.enabled?'':' (off)'}</option>`).join('');
+  return Object.entries(ps).map(([k,p])=>`<option value="${esc(k)}" ${sel===k?'selected':''}>${esc(p.label||PLATNAMES[k]||k)}${p.enabled?'':' (off)'}</option>`).join('');
 }
 function accountOptions(site, sel){
-  if(!site) return '<option value="">auto — each site picks</option>';
+  if(!site) return '<option value="">auto</option>';
   const p=((lastState&&lastState.platforms)||{})[site];
   const rows=(p&&p.accounts)||[];
   const opts=rows.map(a=>`<option value="${esc(a.id)}" ${sel===a.id?'selected':''}>${esc(a.label||a.id)}${a.channel?' · '+esc(a.channel):''}${a.ready?'':' (not ready)'}</option>`).join('');
   const stale=(sel&&!rows.some(a=>a.id===sel))?`<option value="${esc(sel)}" selected>${esc(sel)} (missing)</option>`:'';
   return '<option value="">auto — best ready account</option>'+opts+stale;
 }
-function srcSite(i, site){
-  srcRows[i].platform=site;
-  const rows=(((lastState&&lastState.platforms)||{})[site]||{}).accounts||[];
-  if(!site || !rows.some(a=>a.id===srcRows[i].account)) srcRows[i].account='';
+function firstSite(){
+  const ps=(lastState&&lastState.platforms)||{};
+  return Object.keys(ps).find(k=>ps[k].enabled) || Object.keys(ps)[0] || 'youtube';
+}
+function srcAddRoute(i){
+  const r=srcRows[i];
+  r.routes=r.routes||[];
+  const site=firstSite();
+  if(r.routes.some(x=>x.platform===site)) return;
+  r.routes.push({platform:site,account:''});
   srcDirty=true; renderSources();
+}
+function srcSetRoute(i,j,site){
+  const r=srcRows[i];
+  const rt=r.routes[j];
+  rt.platform=site;
+  const rows=(((lastState&&lastState.platforms)||{})[site]||{}).accounts||[];
+  if(!rows.some(a=>a.id===rt.account)) rt.account='';
+  // one destination per site: a clip carries a single posted flag per platform
+  r.routes=r.routes.filter((x,k)=>k===j || x.platform!==site);
+  srcDirty=true; renderSources();
+}
+function srcSetAccount(i,j,acct){ srcRows[i].routes[j].account=acct; srcDirty=true; }
+function srcDelRoute(i,j){ srcRows[i].routes.splice(j,1); srcDirty=true; renderSources(); }
+function renderRoutes(r,i){
+  const list=r.routes||[];
+  if(!list.length) return '<span class="empty">every enabled site · auto account</span>';
+  return list.map((rt,j)=>`<span class="srcrouteline">
+    <select onchange="srcSetRoute(${i},${j},this.value)" title="site/app for this destination">${siteOptions(rt.platform)}</select>
+    <select onchange="srcSetAccount(${i},${j},this.value)" title="account for this destination">${accountOptions(rt.platform, rt.account||'')}</select>
+    <button class="icon danger" onclick="srcDelRoute(${i},${j})" title="remove this destination">✕</button>
+  </span>`).join('');
 }
 function syncSources(s){
   const sj = JSON.stringify(s.config.whitelist);
@@ -2451,13 +2483,11 @@ function renderSources(){
       <button class="icon danger" onclick="delSourceRow(${i})">✕</button>
     </div>
     <div class="srcroute">
-      ↳ post to
-      <select onchange="srcSite(${i},this.value)" title="pin this source's clips to one site instead of every enabled platform">${siteOptions(r.platform||'')}</select>
-      <select onchange="srcRows[${i}].account=this.value;srcDirty=true" title="pin this source to one linked account; auto lets the publisher pick the best ready one">${accountOptions(r.platform||'', r.account||'')}</select>
-      <span class="empty">${r.platform?'only this site gets clips from this link':'blank site = every enabled site, same as before'}</span>
+      ↳ post to ${renderRoutes(r,i)}
+      <button class="icon" onclick="srcAddRoute(${i})" title="add another destination site">＋ destination</button>
     </div>`).join('');
 }
-function addSourceRow(){ srcRows.push({url:'',genre:'auto',content_type:'clip',series:'',source_name:'',pick:'latest',full_episode:false,every:0,platform:'',account:''}); srcDirty=true; renderSources(); }
+function addSourceRow(){ srcRows.push({url:'',genre:'auto',content_type:'clip',series:'',source_name:'',pick:'latest',full_episode:false,every:0,routes:[]}); srcDirty=true; renderSources(); }
 function delSourceRow(i){ srcRows.splice(i,1); srcDirty=true; renderSources(); }
 async function saveSources(){
   const m = document.getElementById('srcmsg');
@@ -3058,24 +3088,36 @@ def _save_config_updates(path: Path, body: dict) -> dict:
                     e["pick"] = "random"
                 if item.get("full_episode"):
                     e["full_episode"] = True
-                # Optional per-source destination. The site must be one this
-                # build posts to, and the account must still be linked to it.
+                # Optional per-source destinations. Every site must be one this
+                # build posts to, and every named account must still be linked.
                 from . import routing as _routing
-                site, acct = _routing.normalize(item.get("platform"),
-                                                item.get("account"))
-                if item.get("account") and not site:
+                from . import accounts as _accounts
+                raw_routes = item.get("routes")
+                if raw_routes is not None and not isinstance(raw_routes, (dict, list, tuple)):
+                    return {"saved": False, "error": "routes must be a site → account map"}
+                if isinstance(raw_routes, dict):
+                    raw_sites = list(raw_routes)
+                elif isinstance(raw_routes, (list, tuple)):
+                    raw_sites = [r.get("platform") for r in raw_routes
+                                 if isinstance(r, dict)]
+                else:
+                    raw_sites = []
+                if item.get("platform"):
+                    raw_sites.append(item["platform"])
+                for raw_site in raw_sites:
+                    if str(raw_site or "").strip() and not _routing.normalize(raw_site)[0]:
+                        return {"saved": False, "error": f"unknown site {raw_site}"}
+                if item.get("account") and not item.get("platform"):
                     return {"saved": False,
                             "error": "choose a site before pinning a source to an account"}
-                if item.get("platform") and not site:
-                    return {"saved": False, "error": f"unknown site {item.get('platform')}"}
-                if site:
-                    e["platform"] = site
-                if site and acct:
-                    from . import accounts as _accounts
-                    if acct not in {a["id"] for a in _accounts.accounts(site)}:
+                routes = _routing.normalize_routes(raw_routes, item.get("platform"),
+                                                  item.get("account"))
+                for site, acct in routes.items():
+                    if acct and acct not in {a["id"] for a in _accounts.accounts(site)}:
                         return {"saved": False,
                                 "error": f"unknown {site} account {acct}"}
-                    e["account"] = acct[:80]
+                if routes:
+                    e["routes"] = routes
                 try:
                     every = float(item.get("every") or 0)
                 except (TypeError, ValueError):
@@ -3272,6 +3314,7 @@ def _state_payload(cfg: dict) -> dict:
             continue
         posted = v.get("posted", {})
         route = _routing.routes(cfg, v, targets)
+        pinned = _routing.pinned(v)
         shown_targets = list(route) if route else targets
         metrics = v.get("metrics") or {}
         views = sum(int(m.get("views", 0) or 0) for m in metrics.values())
@@ -3281,6 +3324,9 @@ def _state_payload(cfg: dict) -> dict:
             "posted": {t: posted.get(t) for t in shown_targets} if shown_targets else posted,
             "done": bool(route) and all(posted.get(t) for t in route),
             "route": list(route), "held_route": not route,
+            "route_label": ", ".join(_routing.label(p, a)
+                                      for p, a in (route or pinned).items()),
+            "route_pinned": bool(pinned),
             "views": views, "likes": likes,
             "links": v.get("links") or {},
             "metrics_at": v.get("metrics_at", ""),

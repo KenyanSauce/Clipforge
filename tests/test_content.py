@@ -35,12 +35,15 @@ class SourceEntryTests(unittest.TestCase):
         self.assertEqual((e["content_type"], e["genre"], e["series"], e["source_name"]),
                          ("promo", "movie", "Season 2", "streamex"))
 
-    def test_a_source_can_pin_a_site_and_account(self):
-        e = _normalize_source({"url": "u", "platform": "YouTube",
-                               "account": "dailysync"})
-        self.assertEqual((e["platform"], e["account"]), ("youtube", "dailysync"))
+    def test_a_source_can_pin_sites_and_accounts(self):
+        e = _normalize_source({"url": "u", "routes": {
+            "YouTube": "dailysync", "tiktok": "main"}})
+        self.assertEqual(e["routes"], {"youtube": "dailysync", "tiktok": "main"})
+        old = _normalize_source({"url": "u", "platform": "YouTube",
+                                 "account": "dailysync"})
+        self.assertEqual(old["routes"], {"youtube": "dailysync"})
         plain = _normalize_source("https://youtube.com/@x")
-        self.assertEqual((plain["platform"], plain["account"]), ("", ""))
+        self.assertEqual(plain["routes"], {})
 
 
 class OneFilmThreeFormatsTests(unittest.TestCase):
@@ -561,11 +564,12 @@ class SourceSaveTests(unittest.TestCase):
                 accounts, "accounts", return_value=[{"id": "dailysync"}]):
             ok = _save_config_updates(self.path, {"whitelist": [{
                 "url": "https://archive.org/details/Dragnet1951",
-                "platform": "youtube", "account": "dailysync"}]})
+                "routes": [{"platform": "youtube", "account": "dailysync"},
+                           {"platform": "tiktok", "account": ""}]}]})
         self.assertTrue(ok.get("saved"), ok)
         saved = json.loads(self.path.read_text())["sources"]["whitelist"][0]
-        self.assertEqual((saved["platform"], saved["account"]),
-                         ("youtube", "dailysync"))
+        self.assertEqual(saved["routes"],
+                         {"youtube": "dailysync", "tiktok": ""})
 
     def test_a_source_account_needs_its_site_and_a_known_id(self):
         from clipforge import accounts
