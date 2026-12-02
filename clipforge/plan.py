@@ -9,7 +9,7 @@ three questions that matter before leaving the thing running for weeks:
 """
 import time
 
-from . import accounts, publishing
+from . import accounts, publishing, routing
 from .fetch import _due, _normalize_source
 from .state import State
 
@@ -51,6 +51,8 @@ def run(cfg: dict, out=print) -> int:
     pages = {p: [s for s in accounts.status(p) if s.get("enabled")] for p in targets}
     caps = {p: _default_account_cap(post, p) for p in targets}
     pending = st.pending_posts(targets, require_approved=hold)
+    held_route = sum(1 for _k, v in pending if not routing.routes(cfg, v, targets))
+    pending = [(k, v) for k, v in pending if routing.routes(cfg, v, targets)]
     unapproved = 0
     if hold:
         unapproved = len([1 for _k, v in st.pending_posts(targets, require_approved=False)
@@ -61,6 +63,9 @@ def run(cfg: dict, out=print) -> int:
         + (" — manual publishing is ON, only ✅ clips post" if hold else ""))
     if unapproved:
         out(f"  ({unapproved} more rendered clip(s) are waiting for ✅ in the dashboard)")
+    if held_route:
+        out(f"  ({held_route} clip(s) are pinned to a source site that is switched off — "
+            "turn it on to release them)")
     used = _posted_today_by_account(st)
     idle: dict[str, int] = {}
     unrouted: dict[str, int] = {}
@@ -73,8 +78,22 @@ def run(cfg: dict, out=print) -> int:
         lane = " · ".join(x for x in (kind, item.get("genre") or "auto",
                                       item.get("series") or "", item.get("source_name") or "") if x)
         where, why = [], []
-        for platform in targets:
+        for platform, want in routing.routes(cfg, item, targets).items():
             if item.get("posted", {}).get(platform):
+                continue
+            if want:
+                acct = next((a for a in rows[platform]
+                             if a.get("id") == want), None)
+                if acct is None or acct not in usable[platform]:
+                    why.append(f"{platform}: routed to {want}, which is off or not ready")
+                    no_acct[platform] = no_acct.get(platform, 0) + 1
+                    continue
+                acct_cap = accounts.quota(acct, caps[platform])
+                if acct_cap > 0 and used.get(platform, {}).get(want, 0) >= acct_cap:
+                    why.append(f"{platform}: routed account {want} is at its daily cap")
+                    quota[platform] = quota.get(platform, 0) + 1
+                    continue
+                where.append(_label(platform, rows[platform], acct["id"]))
                 continue
             acct = accounts.choose(usable[platform], used.get(platform, {}),
                                    key, caps[platform], clip=item)

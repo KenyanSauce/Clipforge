@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from shutil import which
 
 from clipforge import accounts, formats
@@ -33,6 +34,13 @@ class SourceEntryTests(unittest.TestCase):
                                "series": "Season 2", "source_name": "streamex"})
         self.assertEqual((e["content_type"], e["genre"], e["series"], e["source_name"]),
                          ("promo", "movie", "Season 2", "streamex"))
+
+    def test_a_source_can_pin_a_site_and_account(self):
+        e = _normalize_source({"url": "u", "platform": "YouTube",
+                               "account": "dailysync"})
+        self.assertEqual((e["platform"], e["account"]), ("youtube", "dailysync"))
+        plain = _normalize_source("https://youtube.com/@x")
+        self.assertEqual((plain["platform"], plain["account"]), ("", ""))
 
 
 class OneFilmThreeFormatsTests(unittest.TestCase):
@@ -545,6 +553,34 @@ class SourceSaveTests(unittest.TestCase):
         self.assertEqual(saved["series"], "Season 2")
         self.assertEqual(saved["source_name"], "streamex")
         self.assertEqual(saved["genre"], "movie")
+
+    def test_sources_save_a_site_and_account_pin(self):
+        from clipforge import accounts
+        from clipforge.webui import _save_config_updates
+        with mock.patch.object(
+                accounts, "accounts", return_value=[{"id": "dailysync"}]):
+            ok = _save_config_updates(self.path, {"whitelist": [{
+                "url": "https://archive.org/details/Dragnet1951",
+                "platform": "youtube", "account": "dailysync"}]})
+        self.assertTrue(ok.get("saved"), ok)
+        saved = json.loads(self.path.read_text())["sources"]["whitelist"][0]
+        self.assertEqual((saved["platform"], saved["account"]),
+                         ("youtube", "dailysync"))
+
+    def test_a_source_account_needs_its_site_and_a_known_id(self):
+        from clipforge import accounts
+        from clipforge.webui import _save_config_updates
+        no_site = _save_config_updates(self.path, {"whitelist": [{
+            "url": "https://x.test/v", "account": "dailysync"}]})
+        self.assertFalse(no_site.get("saved"))
+        self.assertIn("site", no_site["error"])
+        with mock.patch.object(
+                accounts, "accounts", return_value=[{"id": "dailysync"}]):
+            unknown = _save_config_updates(self.path, {"whitelist": [{
+                "url": "https://x.test/v", "platform": "youtube",
+                "account": "ghost"}]})
+        self.assertFalse(unknown.get("saved"))
+        self.assertIn("unknown", unknown["error"])
 
     def test_pick_mode_saves_and_validates(self):
         from clipforge.webui import _save_config_updates

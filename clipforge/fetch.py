@@ -10,6 +10,7 @@ from pathlib import Path
 
 import requests
 
+from . import routing
 from .creds import get as _cred
 # ---------------------------------------------------------------- yt-dlp ---
 DEFAULT_GENRE = "auto"  # auto | ted | sitcom | action | podcast
@@ -30,6 +31,8 @@ def _normalize_source(item) -> dict:
      "series": "Breaking Bad",      # optional label for series/episode sources
      "source_name": "streamex",     # library/studio the footage comes from
      "pick": "latest|random",        # newest upload, or a random unseen one
+     "platform": "youtube",          # optional: only this site may post it
+     "account": "dailysync",         # optional: only this linked account
      "full_episode": bool, "every": hours}
 
     `content_type` decides how the pipeline treats the download (cut a highlight,
@@ -40,7 +43,8 @@ def _normalize_source(item) -> dict:
     if isinstance(item, str):
         return {"url": item, "genre": DEFAULT_GENRE, "content_type": "clip",
                 "series": "", "source_name": "", "pick": "latest",
-                "full_episode": False, "every": None}
+                "full_episode": False, "every": None,
+                "platform": "", "account": ""}
     d = dict(item)
     d.setdefault("url", "")
     d.setdefault("genre", DEFAULT_GENRE)
@@ -54,6 +58,11 @@ def _normalize_source(item) -> dict:
     d["pick"] = pick if pick in PICK_MODES else "latest"
     d.setdefault("full_episode", False)
     d.setdefault("every", None)
+    # Optional per-source destination. Empty means every enabled platform, as
+    # before; a pin narrows both the site and (optionally) the account.
+    platform, account = routing.normalize(d.get("platform"), d.get("account"))
+    d["platform"] = platform
+    d["account"] = account
     # Discovery from a trend scan attaches the reason the topic is hot; copy
     # uses it as the angle. A plain source simply has none.
     d.setdefault("angle", "")
@@ -235,6 +244,8 @@ def fetch_youtube_whitelist(cfg: dict, limit: int, state=None) -> list[dict]:
                     "content_type": entry["content_type"],
                     "series": entry.get("series", ""),
                     "source_name": entry.get("source_name", ""),
+                    "platform": entry.get("platform", ""),
+                    "account": entry.get("account", ""),
                     "angle": str(entry.get("angle") or "" or angle_by_query.get(
                         _search_query(entry["url"]).lower(), ""))[:200],
                     "full_episode": bool(entry["full_episode"] or entry["content_type"] in ("full", "episode")),

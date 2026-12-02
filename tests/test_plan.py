@@ -71,6 +71,18 @@ class PlanTests(unittest.TestCase):
         # the sitcom page exists but has no credentials of its own
         self.assertIn("the page that accepts it is not ready", text)
 
+    def test_a_source_pin_names_its_account_and_holds_a_switched_off_site(self):
+        self._clip("yt:pinned#hl01", "Pinned teaser", content_type="promo",
+                   genre="movie", route_platform="tiktok",
+                   route_account="default")
+        self._clip("yt:held#hl01", "Held clip", content_type="promo",
+                   genre="movie", route_platform="youtube")
+        code, text = self._run()
+        self.assertEqual(code, 0)
+        self.assertIn("-> tiktok/Trailers", text)
+        self.assertIn("pinned to a source site that is switched off", text)
+        self.assertNotIn("Held clip", text)
+
     def test_names_the_source_that_can_never_feed_a_page(self):
         code, text = self._run()
         self.assertIn("Recaps", text)

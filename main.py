@@ -22,7 +22,7 @@ from clipforge.config import ai_settings, ensure_dirs, load_config
 from clipforge.state import State
 from clipforge import (accounts, alerts, discover, housekeeping, learn, publishing,
                        quality, stops, tokens, watchdog, fetch as F, edit as E,
-                       subtitles as S)
+                       subtitles as S, routing)
 from clipforge.caption import caption_for
 from clipforge import copytools
 from clipforge.posters import POSTERS
@@ -334,7 +334,9 @@ def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
         meta = {"content_type": ctype, "genre": genre,
                 "series": c.get("series", "") or "",
                 "trend_angle": angle,
-                "source_name": c.get("source_name", "") or ""}
+                "source_name": c.get("source_name", "") or "",
+                "route_platform": c.get("platform", "") or "",
+                "route_account": c.get("account", "") or ""}
         # full movie / whole episode: post the upload as-is, with watermark
         if ctype in ("full", "episode"):
             st.d[c["id"]]["title"] = c.get("title", "")
@@ -702,6 +704,16 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
     the platform link/ID of every success so metrics can track results later."""
     hold = publishing.requires_approval(cfg)
     pending = st.pending_posts(targets, require_approved=hold)
+    # A source can pin its clips to one site/account. Clips whose pinned site is
+    # switched off stay queued (turning it back on releases them) instead of
+    # being posted somewhere the source never allowed.
+    dest_pending, held_route = [], 0
+    for key, item in pending:
+        if routing.routes(cfg, item, targets):
+            dest_pending.append((key, item))
+        else:
+            held_route += 1
+    pending = dest_pending
     if pending and publishing.gate_off_fallback(cfg):
         print(f"[{ts()}] publishing: {publishing.summary(cfg)}"
               " — turn quality.enabled back on to publish automatically")
@@ -775,6 +787,7 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
     held_by_quota: dict[str, int] = {}
     no_account: dict[str, int] = {}
     unrouted: dict[str, int] = {}
+    route_missing: dict[str, int] = {}
     for key, item in pending:
         if gate_on and key not in gated:
             cached = item.get("gate") or {}
@@ -800,11 +813,22 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
             print(f"[{ts()}] quality gate blocked {key}: {', '.join(reasons) or 'failed checks'}"
                   f" — use “Post anyway” in the dashboard to publish it regardless")
             continue
-        for platform in targets:
+        for platform, want in routing.routes(cfg, item, targets).items():
             if st.d[key].get("posted", {}).get(platform):
                 continue
-            acct = accounts.choose(usable[platform], used.get(platform, {}),
-                                   key, default_caps[platform], clip=item)
+            if want:  # the source named this account: use it or hold the clip
+                acct = next((a for a in usable[platform]
+                             if a.get("id") == want), None)
+                if acct is None:
+                    route_missing[platform] = route_missing.get(platform, 0) + 1
+                    continue
+                cap = accounts.quota(acct, default_caps[platform])
+                if cap > 0 and used.get(platform, {}).get(want, 0) >= cap:
+                    held_by_quota[platform] = held_by_quota.get(platform, 0) + 1
+                    continue
+            else:
+                acct = accounts.choose(usable[platform], used.get(platform, {}),
+                                       key, default_caps[platform], clip=item)
             if acct is None:
                 if not usable[platform]:
                     bucket = no_account
@@ -870,7 +894,14 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
         kinds = sorted({str(v.get("content_type") or "clip") for _, v in pending})
         print(f"[{ts()}] {platform}: no account accepts these clips ({', '.join(kinds)}) — "
               f"widen an account's filters in the dashboard; holding {n} clip(s)")
-    left = len(st.pending_posts(targets))
+    for platform, n in route_missing.items():
+        print(f"[{ts()}] {platform}: {n} clip(s) are routed to an account that is "
+              f"switched off or missing credentials — holding them")
+    if held_route:
+        print(f"[{ts()}] {held_route} clip(s) are pinned to a source whose site is "
+              f"switched off — turn it on to release them")
+    left = sum(1 for _k, v in st.pending_posts(targets)
+               if routing.routes(cfg, v, targets))
     if left:
         if hold:
             print(f"[{ts()}] manual publishing: {left} clip(s) still queued for your ✓ in the dashboard")
@@ -1060,12 +1091,18 @@ def cmd_reclip(cfg: dict, key: str) -> int:
     # keep the winning clip's own genre so a re-clip of a news or celebrity
     # video gets that pack's hooks, not whichever source happens to be first
     genre = item.get("genre") or ""
-    if not genre:
-        for raw in (cfg.get("sources", {}).get("whitelist") or []):
-            entry = raw if isinstance(raw, dict) else {"url": raw}
-            if (entry.get("url") or "") == url:
-                genre = entry.get("genre") or "auto"
-                break
+    route_platform = item.get("route_platform") or ""
+    route_account = item.get("route_account") or ""
+    # a winner's own route wins; otherwise ask the whitelist entry it came from
+    for raw in (cfg.get("sources", {}).get("whitelist") or []):
+        entry = raw if isinstance(raw, dict) else {"url": raw}
+        if (entry.get("url") or "") != url:
+            continue
+        genre = genre or entry.get("genre") or "auto"
+        if not route_platform:
+            route_platform = entry.get("platform") or ""
+            route_account = entry.get("account") or ""
+        break
     genre = genre or "auto"
     c = {"type": "yt", "id": base, "url": url, "title": item.get("title", "clip"),
          "genre": genre}
@@ -1103,7 +1140,8 @@ def cmd_reclip(cfg: dict, key: str) -> int:
                     reclip=True, hook=r.get("hook"), hook_template=r.get("hook_template"),
                     hook_voice=r.get("voice"), ai_copy=r.get("ai_copy"),
                     ai_copy_variants=r.get("ai_copy_variants"),
-                    ai_copy_context=r.get("ai_copy_context"))
+                    ai_copy_context=r.get("ai_copy_context"),
+                    route_platform=route_platform, route_account=route_account)
         st.mark_fetched(k2, dl)
         st.mark_edited(k2, r["clip"])
         thumb = E.make_thumb(r["clip"])

@@ -91,6 +91,32 @@ class AccountPostingTests(unittest.TestCase):
         self.assertEqual([c[0] for c in self.rec.calls], ["promo1.mp4"])
         self.assertFalse(self.st.d["sitcom1"].get("posted", {}).get("tiktok"))
 
+    def test_a_source_route_pins_the_account(self):
+        ids = self._accounts(2, cap=3)
+        self._clip("routed")
+        self.st.set_meta("routed", route_platform="tiktok",
+                         route_account=ids[1])
+        M._post_batch(self.cfg, self.st, ["tiktok"], pacing=False)
+        self.assertEqual([c[1] for c in self.rec.calls], [ids[1]])
+        self.assertTrue(self.st.d["routed"]["posted"]["tiktok"])
+
+    def test_a_source_route_to_a_switched_off_site_holds_the_clip(self):
+        self._accounts(1, cap=3)
+        self._clip("held")
+        # the fixture enables tiktok only; a pin to youtube must not fall back
+        self.st.set_meta("held", route_platform="youtube")
+        M._post_batch(self.cfg, self.st, ["tiktok"], pacing=False)
+        self.assertEqual(self.rec.calls, [])
+        self.assertFalse(self.st.d["held"].get("posted", {}).get("tiktok"))
+
+    def test_a_route_to_a_missing_account_never_falls_back(self):
+        self._accounts(2, cap=3)
+        self._clip("pin")
+        self.st.set_meta("pin", route_platform="tiktok", route_account="gone")
+        M._post_batch(self.cfg, self.st, ["tiktok"], pacing=False)
+        self.assertEqual(self.rec.calls, [])
+        self.assertFalse(self.st.d["pin"].get("posted", {}).get("tiktok"))
+
     def test_same_clip_is_never_posted_twice_on_a_platform(self):
         self._accounts(3, cap=3)
         self._clip("only-one")

@@ -29,8 +29,12 @@ def sweep_retention(cfg: dict, st: "State", targets: list[str] | None = None) ->
             continue
         posted_at = item.get("posted_at") or {}
         posted = item.get("posted") or {}
-        # fully posted (per current targets) AND at least one stored success stamp
-        if not (targets and all(posted.get(t) for t in targets) and posted_at):
+        # Fully posted to the sites this clip is allowed to reach. A routed clip
+        # is finished once its pinned site has it — the other platforms were
+        # never a destination, so waiting for them would keep the file forever.
+        from .routing import routes
+        wanted = routes(cfg, item, targets)
+        if not (wanted and all(posted.get(t) for t in wanted) and posted_at):
             continue
         try:
             newest = max(_posted_epoch(v) for v in posted_at.values())

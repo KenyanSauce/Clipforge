@@ -698,9 +698,11 @@ _GLANG = """<!doctype html>
   .fctl input,.fctl textarea{flex:1;min-width:0}
   .forget{font-size:10px;color:var(--dim);cursor:pointer;margin-left:7px}
   .forget:hover{color:var(--bad)}
-  .srcrow{display:grid;grid-template-columns:1fr 88px 92px 110px 100px 58px 28px;gap:8px;margin:6px 0;align-items:center}
+  .srcrow{display:grid;grid-template-columns:1fr 82px 88px 105px 100px 58px 52px 28px;gap:8px;margin:6px 0;align-items:center}
   .srcrow input,.srcrow select{width:100%}
   .srcword{font-size:11px;color:var(--dim);letter-spacing:.5px}
+  .srcroute{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:-2px 0 10px;padding-left:2px;font-size:11px;color:var(--dim)}
+  .srcroute select{width:auto;min-width:130px;max-width:240px;font-size:11px;padding:4px 7px}
   @media (max-width:900px){.srcrow{grid-template-columns:1fr 90px 90px;row-gap:4px}}
   .acctfilters{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-top:8px}
   .acctfilters input{width:100%}
@@ -1312,7 +1314,8 @@ async function addTrendSource(idx){
     return;
   }
   rows.push({url, genre: idea.genre||'auto', content_type:'clip', series:'',
-             source_name:'', pick:'latest', full_episode:false, every:24});
+             source_name:'', pick:'latest', full_episode:false, every:24,
+             platform:'', account:''});
   if(m) m.textContent = 'adding…';
   const r = await saveConfig({whitelist: rows});
   if(m) m.innerHTML = r.saved
@@ -2395,11 +2398,32 @@ const PICKS = ['latest','random'];
 function srcKey(u){ return String(u||'').trim().toLowerCase().replace(/\\s+/g,' '); }
 function normEntry(w){
   return typeof w==='string'
-    ? {url:w.trim(), genre:'auto', content_type:'clip', series:'', source_name:'', pick:'latest', full_episode:false, every:0}
+    ? {url:w.trim(), genre:'auto', content_type:'clip', series:'', source_name:'', pick:'latest', full_episode:false, every:0, platform:'', account:''}
     : {url:(w.url||'').trim(), genre:w.genre||'auto',
        content_type:w.content_type||((w.full_episode)?'full':'clip'),
        series:w.series||'', source_name:w.source_name||'', pick:w.pick||'latest',
-       full_episode:!!w.full_episode, every:+w.every||0};
+       full_episode:!!w.full_episode, every:+w.every||0,
+       platform:w.platform||'', account:w.account||''};
+}
+const PLATNAMES={youtube:'YouTube',tiktok:'TikTok',instagram:'Instagram',facebook:'Facebook'};
+function siteOptions(sel){
+  const ps=(lastState&&lastState.platforms)||{};
+  return '<option value="">all enabled sites</option>'+
+    Object.entries(ps).map(([k,p])=>`<option value="${esc(k)}" ${sel===k?'selected':''}>${esc(p.label||PLATNAMES[k]||k)}${p.enabled?'':' (off)'}</option>`).join('');
+}
+function accountOptions(site, sel){
+  if(!site) return '<option value="">auto — each site picks</option>';
+  const p=((lastState&&lastState.platforms)||{})[site];
+  const rows=(p&&p.accounts)||[];
+  const opts=rows.map(a=>`<option value="${esc(a.id)}" ${sel===a.id?'selected':''}>${esc(a.label||a.id)}${a.channel?' · '+esc(a.channel):''}${a.ready?'':' (not ready)'}</option>`).join('');
+  const stale=(sel&&!rows.some(a=>a.id===sel))?`<option value="${esc(sel)}" selected>${esc(sel)} (missing)</option>`:'';
+  return '<option value="">auto — best ready account</option>'+opts+stale;
+}
+function srcSite(i, site){
+  srcRows[i].platform=site;
+  const rows=(((lastState&&lastState.platforms)||{})[site]||{}).accounts||[];
+  if(!site || !rows.some(a=>a.id===srcRows[i].account)) srcRows[i].account='';
+  srcDirty=true; renderSources();
 }
 function syncSources(s){
   const sj = JSON.stringify(s.config.whitelist);
@@ -2425,9 +2449,15 @@ function renderSources(){
       <select onchange="srcRows[${i}].pick=this.value;srcDirty=true" title="latest = newest upload (creator channels) · random = a different unseen video each run (back catalogues)">${PICKS.map(p=>`<option ${r.pick===p?'selected':''}>${p}</option>`).join('')}</select>
       <input type="number" min="0" step="1" value="${r.every||0}" oninput="srcRows[${i}].every=parseFloat(this.value)||0;srcDirty=true" title="min hours between polls of this source">
       <button class="icon danger" onclick="delSourceRow(${i})">✕</button>
+    </div>
+    <div class="srcroute">
+      ↳ post to
+      <select onchange="srcSite(${i},this.value)" title="pin this source's clips to one site instead of every enabled platform">${siteOptions(r.platform||'')}</select>
+      <select onchange="srcRows[${i}].account=this.value;srcDirty=true" title="pin this source to one linked account; auto lets the publisher pick the best ready one">${accountOptions(r.platform||'', r.account||'')}</select>
+      <span class="empty">${r.platform?'only this site gets clips from this link':'blank site = every enabled site, same as before'}</span>
     </div>`).join('');
 }
-function addSourceRow(){ srcRows.push({url:'',genre:'auto',content_type:'clip',series:'',source_name:'',pick:'latest',full_episode:false,every:0}); srcDirty=true; renderSources(); }
+function addSourceRow(){ srcRows.push({url:'',genre:'auto',content_type:'clip',series:'',source_name:'',pick:'latest',full_episode:false,every:0,platform:'',account:''}); srcDirty=true; renderSources(); }
 function delSourceRow(i){ srcRows.splice(i,1); srcDirty=true; renderSources(); }
 async function saveSources(){
   const m = document.getElementById('srcmsg');
@@ -2543,6 +2573,7 @@ def _platform_status(cfg: dict, posted_today: dict | None = None) -> dict:
         # connected = some account can actually post, independent of the
         # pipeline toggle — so the card can show "saved, switched off".
         out[plat] = {"enabled": enabled,
+                     "label": _PLATFORMS[plat]["label"],
                      "missing": shown["missing"],
                      "connected": bool(ready_rows),
                      "ready": enabled and any(r["ready"] and r["enabled"] for r in rows),
@@ -3027,6 +3058,24 @@ def _save_config_updates(path: Path, body: dict) -> dict:
                     e["pick"] = "random"
                 if item.get("full_episode"):
                     e["full_episode"] = True
+                # Optional per-source destination. The site must be one this
+                # build posts to, and the account must still be linked to it.
+                from . import routing as _routing
+                site, acct = _routing.normalize(item.get("platform"),
+                                                item.get("account"))
+                if item.get("account") and not site:
+                    return {"saved": False,
+                            "error": "choose a site before pinning a source to an account"}
+                if item.get("platform") and not site:
+                    return {"saved": False, "error": f"unknown site {item.get('platform')}"}
+                if site:
+                    e["platform"] = site
+                if site and acct:
+                    from . import accounts as _accounts
+                    if acct not in {a["id"] for a in _accounts.accounts(site)}:
+                        return {"saved": False,
+                                "error": f"unknown {site} account {acct}"}
+                    e["account"] = acct[:80]
                 try:
                     every = float(item.get("every") or 0)
                 except (TypeError, ValueError):
@@ -3196,6 +3245,7 @@ def _copy_regen(cfg: dict, key: str):
 
 def _state_payload(cfg: dict) -> dict:
     from .state import State
+    from . import routing as _routing
     st = State(cfg["_paths"]["state"])
     targets = [p for p, on in cfg.get("post", {}).items()
                if isinstance(on, dict) and on.get("enabled")]
@@ -3221,13 +3271,16 @@ def _state_payload(cfg: dict) -> dict:
         if not v.get("edited"):
             continue
         posted = v.get("posted", {})
+        route = _routing.routes(cfg, v, targets)
+        shown_targets = list(route) if route else targets
         metrics = v.get("metrics") or {}
         views = sum(int(m.get("views", 0) or 0) for m in metrics.values())
         likes = sum(int(m.get("likes", 0) or 0) for m in metrics.values())
         queue.append({
             "key": k, "title": v.get("title", ""), "edited": v.get("edited", ""),
-            "posted": {t: posted.get(t) for t in targets} if targets else posted,
-            "done": bool(targets) and all(posted.get(t) for t in targets),
+            "posted": {t: posted.get(t) for t in shown_targets} if shown_targets else posted,
+            "done": bool(route) and all(posted.get(t) for t in route),
+            "route": list(route), "held_route": not route,
             "views": views, "likes": likes,
             "links": v.get("links") or {},
             "metrics_at": v.get("metrics_at", ""),
@@ -3298,7 +3351,8 @@ def _state_payload(cfg: dict) -> dict:
             "clips": sum(1 for k2 in st.d if not k2.startswith("_")),
             "edited": len(queue),
             "posted": sum(1 for q in queue if q["done"]),
-            "pending": sum(1 for q in queue if not q["done"]),
+            "pending": sum(1 for q in queue if not q["done"] and not q["held_route"]),
+            "held_route": sum(1 for q in queue if q["held_route"]),
             "views": sum(q["views"] for q in queue),
             "with_results": sum(1 for q in queue if q["views"]),
             "winners": [q["key"] for q in queue[:3] if q["views"]],

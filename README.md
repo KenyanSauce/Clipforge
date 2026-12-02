@@ -81,7 +81,8 @@ keep working unchanged.
 The same card contains the rest of the setup:
 - **Sources** — add/remove whitelisted channels (any yt-dlp URL, or
   `ytsearch3:topic`), pick a genre (`auto / ted / sitcom / action`), opt into
-  full-episode posting, and set per-source poll pacing — all saved into
+  full-episode posting, set per-source poll pacing, and (under each link) pin
+  that source's clips to one **site** and one linked **account** — all saved into
   `config.json` for you. **self-source** turns on genre discovery (below).
 - **Pipeline settings** — watermark text, daily post cap, clips per run,
   publishing mode (manual/automatic), hook voiceover, captions, karaoke: one click to save.
@@ -111,6 +112,13 @@ each, and the pipeline divides the work:
   across accounts (A, B, A, B …) instead of filling A first.
 - **Ordering is deterministic.** The same batch always maps the same way, so a
   crashed run resumes without reshuffling who gets what.
+- **A source can name its destination.** Under each whitelist link the sources
+  card has two dropdowns: the site/app, and that site's account (by its label).
+  Leave both blank for the old behaviour (every enabled site, best ready
+  account); pick a site to send only that source's clips there, and an account to
+  use that page even when its filters would normally hand the clip elsewhere. A
+  clip pinned to a site that is switched off stays queued — switching the site
+  back on releases it instead of publishing to a site the source never allowed.
 
 Credentials are namespaced per account (`TIKTOK_ACCESS_TOKEN__<account>`) in the
 same 0600 store, and the **primary** account keeps using the plain names —
