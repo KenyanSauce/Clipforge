@@ -28,6 +28,11 @@ DEFAULTS: dict = {
     "max_black_ratio": 0.5,
     "duplicate_distance": 6,   # hamming distance on a 64-bit dHash (0 = identical)
     "block_words": ["leaked", "nude", "porn", "onlyfans", "sex tape"],
+    # Delivery quality, not only "is it a video": a clip rendered at 720p or
+    # squeezed to mush reads as amateur next to the rest of the feed. Both are
+    # 0 = off by default — a build with no opinion must not block anything.
+    "min_height": 0,           # e.g. 1080 refuses anything rendered below 1080p
+    "min_video_kbps": 0,       # e.g. 1200 catches a clip encoded to nothing
 }
 
 
@@ -58,6 +63,37 @@ def mean_volume_db(path: str) -> float | None:
                        capture_output=True, text=True, timeout=180)
     m = re.search(r"mean_volume:\s*(-?[0-9.]+) dB", r.stderr or "")
     return float(m.group(1)) if m else None
+
+
+def video_stream(path: str) -> dict:
+    """width/height/bit_rate of the first video stream ({} when unreadable)."""
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height,bit_rate",
+         "-of", "default=noprint_wrappers=1", path],
+        capture_output=True, text=True, timeout=120)
+    out = {}
+    for line in (r.stdout or "").splitlines():
+        k, _, v = line.partition("=")
+        if k.strip() and v.strip():
+            out[k.strip()] = v.strip()
+    return out
+
+
+def video_kbps(info: dict, path: str, duration: float) -> float:
+    """Picture bitrate, falling back to the file's own size when the stream
+    header omits it (a remuxed mp4 often does)."""
+    try:
+        if info.get("bit_rate"):
+            return float(info["bit_rate"]) / 1000.0
+    except (TypeError, ValueError):
+        pass
+    try:
+        if duration > 0:
+            return Path(path).stat().st_size * 8 / duration / 1000.0
+    except OSError:
+        pass
+    return 0.0
 
 
 def black_ratio(path: str, duration: float) -> float:
@@ -148,6 +184,23 @@ def check(path: str | Path, title: str = "", cfg: dict | None = None,
         res["reasons"].append(f"too short ({dur:.1f}s < {s['min_seconds']}s)")
     elif dur > float(s["max_seconds"]):
         res["reasons"].append(f"too long ({dur:.0f}s > {s['max_seconds']}s)")
+
+    try:
+        info = video_stream(str(p))
+    except Exception:
+        info = {}
+    if info:
+        h = int(float(info.get("height") or 0) or 0)
+        res["metrics"]["width"] = int(float(info.get("width") or 0) or 0)
+        res["metrics"]["height"] = h
+        need_h = int(float(s.get("min_height") or 0))
+        if need_h and h and h < need_h:
+            res["reasons"].append(f"rendered below {need_h}p ({h}p)")
+        kbps = video_kbps(info, str(p), dur)
+        res["metrics"]["video_kbps"] = round(kbps)
+        need_k = int(float(s.get("min_video_kbps") or 0))
+        if need_k and kbps and kbps < need_k:
+            res["reasons"].append(f"bitrate too low ({kbps:.0f} kbps < {need_k})")
 
     if not src_has_audio(str(p)):
         res["reasons"].append("no audio track")

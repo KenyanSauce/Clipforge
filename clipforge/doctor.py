@@ -409,8 +409,14 @@ def run_doctor(measure: bool = False, config_path: str | None = None) -> int:
         q = cfg.get("quality") or {}
         if q.get("enabled", True):
             words = len(q.get("block_words") or [])
+            floors = []
+            if q.get("min_height"):
+                floors.append(f"min {q['min_height']}p")
+            if q.get("min_video_kbps"):
+                floors.append(f"min {q['min_video_kbps']} kbps")
+            extra = (", " + ", ".join(floors)) if floors else ""
             print(f"  quality gate:  ON (dup distance {q.get('duplicate_distance', 6)}, "
-                  f"{q.get('min_seconds', 5)}-{q.get('max_seconds', 180)}s, {words} blocked word(s))")
+                  f"{q.get('min_seconds', 5)}-{q.get('max_seconds', 180)}s, {words} blocked word(s){extra})")
         else:
             print("  quality gate:  OFF — silent/black/duplicate clips will be published")
         if warn:
@@ -418,5 +424,12 @@ def run_doctor(measure: bool = False, config_path: str | None = None) -> int:
     except Exception as e:
         print(f"  config:        could not validate ({type(e).__name__}: {e})")
 
-    print("\nNote: Instagram additionally needs IG_PUBLIC_VIDEOS_BASE_URL (free static host)\nfor the edited file, or it posts nothing for that platform.")
+    from . import host
+    if host.configured():
+        ig_host = ("handled automatically — each clip is attached to your "
+                   "GITHUB_HOST_REPO release and posted by URL")
+    else:
+        ig_host = ("set GITHUB_HOST_TOKEN + GITHUB_HOST_REPO to host clips from\n"
+                   "the run itself, or IG_PUBLIC_VIDEOS_BASE_URL for a static host of your own")
+    print(f"\nNote: Instagram takes a URL, not an upload, so it needs the clip public first —\n{ig_host}.")
     return 0

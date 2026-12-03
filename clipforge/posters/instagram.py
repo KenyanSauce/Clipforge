@@ -4,11 +4,16 @@ Needs: IG_PAGE_ID + IG_PAGE_TOKEN (long-lived token for a creator/business
 IG account linked to your Facebook page, or FB_PAGE_ID + FB_PAGE_TOKEN for
 Facebook).
 
-Reels API requires the video at a public HTTPS URL. Free workaround:
-drop the finished mp4 into any free static host (e.g. a public GitHub
-release on your own repo, Cloudflare R2 free tier, or Netlify Drop) and set
-IG_PUBLICVideos_BASE_URL; shorter clips from yt-dlp/Pexels sources can also
-be posted with their ORIGINAL download URL (source passthrough).
+Reels API requires the video at a public HTTPS URL, so a clip on your disk has
+to be published somewhere first. Three ways, tried in this order:
+
+  1. IG_PUBLIC_VIDEO_URL        one exact URL (passthrough of a source URL)
+  2. IG_PUBLIC_VIDEOS_BASE_URL  a base you host yourself (R2, Netlify, a
+                                CDN): the clip's filename is appended
+  3. GITHUB_HOST_TOKEN +        automatic: clipforge/host.py attaches the mp4
+     GITHUB_HOST_REPO           to a release in your own repo and hands back
+                                the public URL. Nothing to set up per clip.
+
 Facebook Page videos can be posted as raw bytes (no hosting needed).
 """
 from pathlib import Path
@@ -35,7 +40,15 @@ def post(video_path: str, caption: str = "", account: dict | None = None) -> str
         if base and base != "SET_ME":
             url = f"{base.rstrip('/')}/{base_name}"
         else:
-            return "skip(no IG_PUBLIC_VIDEO_URL set for this clip)"
+            # No host configured by hand: publish the clip ourselves instead of
+            # skipping the post. Silently falls back to the old skip when the
+            # GitHub credentials are not set either.
+            from .. import host
+            url = host.upload(video_path)
+            if not url:
+                return ("skip(no public URL for the video: set "
+                        "IG_PUBLIC_VIDEOS_BASE_URL, or GITHUB_HOST_TOKEN + "
+                        "GITHUB_HOST_REPO to host it automatically)")
 
     make = requests.post(
         f"{GRAPH}/{page_id}/media",
@@ -43,8 +56,13 @@ def post(video_path: str, caption: str = "", account: dict | None = None) -> str
               "share_to_feed": "true"},
         params={"access_token": tok}, timeout=60,
     )
-    make.raise_for_status()
-    container = make.json()["id"]
+    if make.status_code >= 400:
+        # Meta's error text names the real problem (bad URL, unsupported codec,
+        # aspect ratio); surfacing it beats an opaque traceback in the log.
+        return f"fail(media create HTTP {make.status_code}: {make.text[:300]})"
+    container = make.json().get("id")
+    if not container:
+        return f"fail(media create returned no id: {make.text[:200]})"
 
     import time
     for _ in range(60):
@@ -60,6 +78,8 @@ def post(video_path: str, caption: str = "", account: dict | None = None) -> str
 
     pub = requests.post(f"{GRAPH}/{page_id}/media_publish",
                         data={"creation_id": container}, params={"access_token": tok}, timeout=60)
+    if pub.status_code >= 400:
+        return f"fail(media publish HTTP {pub.status_code}: {pub.text[:300]})"
     return f"ok({pub.json().get('id')})"
 
 

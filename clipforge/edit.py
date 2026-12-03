@@ -2,6 +2,22 @@ import subprocess
 from pathlib import Path
 from shutil import which
 
+# Output frame every render path targets: 1080x1920 is the size TikTok, Reels
+# and Shorts all keep without a re-encode, and 720x1280 was visibly soft once
+# the platforms stopped accepting the smaller upload as-is.
+W, H = 1080, 1920
+
+# One set of encoder settings for every finished clip (edit, highlight, promo).
+# A fixed 1500k/2600k bitrate smeared the busy shots — confetti, crowds, a
+# punch — because the bits are spent evenly instead of where the picture needs
+# them. Capped CRF spends them on detail and still has a ceiling, so a grainy
+# source cannot balloon to a size the upload APIs reject. 128k/48kHz stereo
+# instead of 96k mono-ish keeps the music bed and the hook voice intact.
+VIDEO_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+              "-maxrate", "12M", "-bufsize", "24M", "-profile:v", "high",
+              "-pix_fmt", "yuv420p", "-g", "60"]
+AUDIO_ARGS = ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
+
 
 def edit_video(cfg: dict, src: str, out_name: str, srt: str | None = None,
                hook_text: str | None = None, vo_path: str | None = None,
@@ -17,14 +33,20 @@ def edit_video(cfg: dict, src: str, out_name: str, srt: str | None = None,
     ecfg = cfg["edit"]
 
     vf = []
-    # 9:16 vertical crop at 720x1280 with a slow punch-in (zoom 1.0 -> 1.08)
+    # 9:16 crop at 1080x1920, then a slow punch-in (zoom 1.0 -> 1.08). The crop
+    # has to come before zoompan: zoompan stretches whatever it is handed to
+    # fit its output size, so a 16:9 source fed straight in came out squashed
+    # instead of centre-cropped.
     if ecfg.get("vertical"):
         if ecfg.get("punch_zoom"):
             zoom = "min(1+0.08*on/450,1.08)"  # slow punch-in over ~15s
         else:
             zoom = "1"
+        vf.append("crop=ih*9/16:ih")
+        vf.append(f"scale={W}:{H}:flags=lanczos")
+        vf.append("setsar=1")
         vf.append(
-            f"zoompan=z='{zoom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=720x1280:fps=30"
+            f"zoompan=z='{zoom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps=30"
         )
         vf.append("eq=contrast=1.05:saturation=1.08")
         g = grade_filter(ecfg.get("grade") or "")
@@ -97,12 +119,7 @@ def edit_video(cfg: dict, src: str, out_name: str, srt: str | None = None,
             cmd += ["-shortest"]
     elif vf:
         cmd += ["-vf", ",".join(vf), "-af", loud]
-    cmd += [
-        "-c:v", "libx264", "-preset", "veryfast", "-b:v", "1500k", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "96k",
-        "-movflags", "+faststart",
-        str(out),
-    ]
+    cmd += [*VIDEO_ARGS, *AUDIO_ARGS, "-movflags", "+faststart", str(out)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         print(f"[edit] ffmpeg failed (rc={r.returncode}):\n{r.stderr[-1200:]}")
@@ -140,12 +157,21 @@ def src_has_audio(src: str) -> bool:
 
 
 def music_input(ecfg: dict) -> tuple[list[str], float] | None:
-    """If edit.music is configured with an existing file, return extras+[index, volume]."""
+    """If edit.music is configured with an existing file, return extras+[index, volume].
+
+    An empty path means "no music bed" and has to be answered *before* the
+    filesystem is touched: Path("") is Path("."), which exists, so the old
+    check passed an empty music setting straight through and ffmpeg was handed
+    the current directory as an input — every render died with "Is a
+    directory". The shipped config has an empty music path by default.
+    """
     m = ecfg.get("music") or {}
-    p = Path(str(m.get("path", ""))).expanduser()
-    if not p.exists():
-        if m.get("path"):
-            print(f"[edit] music file not found: {p} (skipping music)")
+    raw = str(m.get("path") or "").strip()
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    if not p.is_file():
+        print(f"[edit] music file not found: {p} (skipping music)")
         return None
     return ["-stream_loop", "-1", "-i", str(p)], max(0.0, min(1.0, float(m.get("volume", 0.15))))
 

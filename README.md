@@ -49,7 +49,7 @@ The card walks you through every step with per-platform instructions built in:
 |---|---|---|
 | **TikTok** | save the app key + app secret once (one free developer app serves every account), then press **Connect →** on an account and sign in on TikTok's own page | secrets/credentials.json |
 | **YouTube** | paste your `client_secret.json` contents once → *Save secret*, then **Connect this channel** per account (a browser window opens to authorize; each channel gets `secrets/token_youtube_<account>.json`) | secrets/ |
-| **Instagram** | save the Meta app id + secret once, then **Connect →** — the app reads `/me/accounts` itself and files the page id + token (Reels still need a public base URL for the video) | secrets/credentials.json |
+| **Instagram** | save the Meta app id + secret once, then **Connect →** — the app reads `/me/accounts` itself and files the page id + token, and the clip is hosted automatically so Reels never need a pasted URL | secrets/credentials.json |
 | **Facebook** | save the Meta app id + secret once, then **Connect →** | secrets/credentials.json |
 | **Stock** | Pexels/Pixabay free API keys for zero-copyright filler clips | secrets/credentials.json |
 
@@ -70,6 +70,16 @@ posts from an app that has passed its content-posting **audit**. Until that audi
 lands, TikTok accepts the post but keeps it private (`unaudited_client_can_only_
 post_to_private_accounts`), and ClipForge tells you exactly that instead of
 quietly succeeding. YouTube Shorts has no such gate.
+
+**Instagram needs the clip at a public URL**, because the Reels API takes a link
+and fetches the file itself — it cannot accept an upload. KClips now does that
+step for you: set `GITHUB_HOST_TOKEN` (a fine-grained token with `Contents: read
+and write` on one repo) and `GITHUB_HOST_REPO` (`owner/name`), and each finished
+clip is attached to a release in that repo, whose public download URL is handed
+to the Reels API. Re-uploading the same file is free, and only the newest 20
+uploads are kept, so a months-long run cannot grow the release forever. Set
+`IG_PUBLIC_VIDEOS_BASE_URL` instead if you would rather host the files yourself
+(Cloudflare R2, Netlify, any static host) — that still wins when both are set.
 
 Each block has a **Validate** button that live-checks the token against the
 platform's API (same checks as `doctor`), and an **include in pipeline runs**

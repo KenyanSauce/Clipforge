@@ -25,6 +25,9 @@ KNOWN = [
     "FB_PAGE_ID", "FB_PAGE_TOKEN",
     "PEXELS_API_KEY", "PIXABAY_API_KEY",
     "AI_API_KEY",  # optional LLM moment ranking (see clipforge/scoring.py)
+    # Instagram Reels need the video at a public URL; with these two set the
+    # clip is hosted automatically on a release in your own repo.
+    "GITHUB_HOST_TOKEN", "GITHUB_HOST_REPO",
 ]
 
 

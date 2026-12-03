@@ -638,7 +638,7 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
                          "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=30")
     vf = plain + [v.replace(":", "\\:").replace("'", "\\'") for v in esc]
 
-    from .edit import music_input, src_has_audio
+    from .edit import AUDIO_ARGS, VIDEO_ARGS, music_input, src_has_audio
     extra: list[str] = []
     idx = 1                      # input 0 is the source clip
     vo_idx = music_idx = sfx_idx = -1
@@ -710,11 +710,7 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
         cmd += ["-filter_complex", ";".join(parts), "-map", "[v]", "-map", "[a]"]
     else:
         cmd += ["-vf", ",".join(vf), "-af", acut + loud]
-    cmd += [
-        "-c:v", "libx264", "-preset", "veryfast", "-b:v", "2600k",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
-        "-movflags", "+faststart", out,
-    ]
+    cmd += [*VIDEO_ARGS, *AUDIO_ARGS, "-movflags", "+faststart", out]
     r = subprocess.run(cmd, capture_output=True, text=True)
     for f in (capfile, ass_file, Path(out).with_suffix(".hooktxt"),
               Path(out).with_suffix(".rettxt"), Path(out).with_suffix(".sfx.wav")):

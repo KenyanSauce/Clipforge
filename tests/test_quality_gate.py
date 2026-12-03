@@ -80,6 +80,23 @@ class GateTests(unittest.TestCase):
         other = quality.check(self.other, "something else", CONFIG, published={"yt:old": first["hash"]})
         self.assertTrue(other["ok"], other["reasons"])
 
+    def test_a_render_below_the_height_floor_is_blocked(self):
+        res = quality.check(self.good, "small one",
+                            {"quality": {"enabled": True, "min_height": 1080}})
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("below 1080p" in r for r in res["reasons"]), res["reasons"])
+        self.assertEqual(res["metrics"]["height"], 240)
+
+    def test_a_bitrate_floor_blocks_a_squeezed_render(self):
+        res = quality.check(self.good, "mush",
+                            {"quality": {"enabled": True, "min_video_kbps": 50000}})
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("bitrate too low" in r for r in res["reasons"]), res["reasons"])
+
+    def test_the_delivery_floors_are_off_unless_asked(self):
+        res = quality.check(self.good, "small but fine", CONFIG)
+        self.assertTrue(res["ok"], res["reasons"])
+
     def test_blocklisted_word_in_title(self):
         res = quality.check(self.good, "Leaked footage from set", CONFIG)
         self.assertFalse(res["ok"])

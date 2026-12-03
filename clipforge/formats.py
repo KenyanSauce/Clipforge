@@ -20,7 +20,15 @@ import textwrap
 from pathlib import Path
 from shutil import which
 
+from .edit import AUDIO_ARGS, VIDEO_ARGS  # one delivery setting for every render
+
 W, H = 1080, 1920
+
+# Intermediate cuts are decoded and re-encoded once more during concat, so
+# they are kept near-lossless (CRF 16); only the final pass pays for delivery.
+INTERMEDIATE_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+                     "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                     "-ar", "48000", "-ac", "2"]
 
 
 def _run(cmd: list[str], timeout: int = 900) -> tuple[bool, str]:
@@ -55,9 +63,7 @@ def _cut_segment(src: str, start: float, dur: float, out: Path) -> tuple[bool, s
     cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}",
            "-i", src,
            "-vf", f"crop=ih*9/16:ih,scale={W}:{H}:flags=lanczos,setsar=1",
-           "-c:v", "libx264", "-preset", "veryfast", "-b:v", "2400k",
-           "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "44100", "-ac", "2",
-           str(out)]
+           *INTERMEDIATE_ARGS, str(out)]
     return _run(cmd)
 
 
@@ -65,8 +71,7 @@ def _concat(parts: list[Path], out: Path, workdir: Path) -> tuple[bool, str]:
     lst = workdir / "concat.txt"
     lst.write_text("".join(f"file '{(p).as_posix()}'\n" for p in parts), encoding="utf-8")
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
-           "-i", str(lst), "-c:v", "libx264", "-preset", "veryfast", "-b:v", "2400k",
-           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", str(out)]
+           "-i", str(lst), *VIDEO_ARGS, *AUDIO_ARGS, str(out)]
     return _run(cmd)
 
 
@@ -97,9 +102,7 @@ def _overlay(src: Path, out: Path, hook: str, cta: str, vo_path: str | None,
                 "-map", "[v]", "-map", "[a]"]
     else:
         cmd += ["-vf", ",".join(filters)]
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-b:v", "2600k",
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-            "-movflags", "+faststart", str(out)]
+    cmd += [*VIDEO_ARGS, *AUDIO_ARGS, "-movflags", "+faststart", str(out)]
     return _run(cmd)
 
 
