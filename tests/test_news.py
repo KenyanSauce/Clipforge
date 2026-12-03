@@ -140,5 +140,49 @@ class ReclipGenreTests(unittest.TestCase):
                          "must pick the entry for this URL, not simply the first one")
 
 
+class ReclipDuplicateTests(unittest.TestCase):
+    """A re-clip must not queue a render that is already published."""
+
+    def test_reclip_skips_a_highlight_that_is_already_posted(self):
+        import main as M
+        tmp = Path(tempfile.mkdtemp())
+        for sub in ("raw", "out"):
+            (tmp / sub).mkdir()
+        cfg = {"post": {}, "edit": {"music": None, "karaoke": {}},
+               "quality": {"enabled": True, "duplicate_distance": 6},
+               "_paths": {"data": tmp, "raw": tmp / "raw", "out": tmp / "out",
+                          "state": tmp / "state.json"}}
+        src = tmp / "src.mp4"
+        src.write_bytes(b"x")
+        st = State(cfg["_paths"]["state"])
+        st.set_meta("yt:abc", source_url="https://example.test/v", title="Old winner")
+        st.mark_fetched("yt:abc#hl01", str(src))
+        st.mark_edited("yt:abc#hl01", str(src))
+        st.set_posted("yt:abc#hl01", "youtube", True, url="https://youtu.be/x")
+        st.set_meta("yt:abc#hl01", gate={"hash": "0"})
+        dup = tmp / "dup.mp4"
+        new = tmp / "new.mp4"
+        dup.write_bytes(b"x")
+        new.write_bytes(b"x")
+        rows = [{"score": 1.0, "clip": str(dup), "hook": "h", "voice": "v"},
+                {"score": 0.9, "clip": str(new), "hook": "h2", "voice": "v"}]
+
+        with mock.patch.object(M.F, "download_youtube_downloadable", return_value=str(src)), \
+             mock.patch.object(H, "make_highlights", lambda *a, **k: rows), \
+             mock.patch.object(M.E, "make_thumb", return_value=None), \
+             mock.patch.object(M.quality, "frame_hash",
+                               side_effect=lambda p: "0" if "dup" in str(p)
+                               else "ffffffffffffffffffff"):
+            self.assertEqual(M.cmd_reclip(cfg, "yt:abc"), 0)
+
+        st = State(cfg["_paths"]["state"])  # cmd_reclip saves through its own State
+        queued = {k: v for k, v in st.d.items()
+                  if k.startswith("yt:abc#hl") and k != "yt:abc#hl01"}
+        self.assertEqual(len(queued), 1, queued)
+        self.assertEqual(next(iter(queued.values()))["edited"], str(new))
+        self.assertFalse(dup.exists(), "the duplicate render should be discarded")
+        self.assertTrue(src.exists(), "a posted clip's own file must never be deleted")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -235,6 +235,9 @@ class PublishTitleTests(unittest.TestCase):
                          "Dragnet (1951) - S04E02 — part 1")
         self.assertEqual(M._publish_title(item, "yt:x#hl02"),
                          "Dragnet (1951) - S04E02 — part 2")
+        # a re-clip key carries a timestamp: the part is still the last two digits
+        self.assertEqual(M._publish_title(item, "yt:x#hl12374403"),
+                         "Dragnet (1951) - S04E02 — part 3")
 
     def test_a_titleless_clip_falls_back_to_its_file_name(self):
         self.assertEqual(M._publish_title({"title": "", "edited": "/tmp/my_clip.mp4"}, "x"),

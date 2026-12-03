@@ -926,7 +926,10 @@ def _publish_title(item: dict, key: str) -> str:
     if not raw:
         raw = Path(str(item.get("edited") or key)).stem.replace("_", " ").strip() or "clip"
     tag = key.rsplit("#", 1)[-1] if "#" in key else ""
-    num = re.search(r"(\d+)$", tag)
+    # highlight keys are `hl01` or `hl<HHMMSS><NN>`: the part is the last two
+    # digits, never the timestamp glued in front of them (that published as
+    # "Millie (1931) — part 12374403" whenever the AI copy was unavailable)
+    num = re.search(r"(\d{2})$", tag)
     if num:
         raw = f"{raw} — part {int(num.group(1))}"
     return raw[:95]
@@ -1112,7 +1115,10 @@ def cmd_reclip(cfg: dict, key: str) -> int:
         print("download failed")
         return 1
     hcfg = cfg.get("long_video_highlights", {"enabled": True, "max_per_video": 2, "min_score": 0})
-    srcdir = Path(cfg["_paths"]["out"]) / base.replace(":", "_")
+    # render into its own folder: a re-clip must never overwrite the file an
+    # already-posted clip still points at for its dashboard preview and archive
+    srcdir = (Path(cfg["_paths"]["out"]) / base.replace(":", "_")
+              / f"reclip_{time.strftime('%H%M%S')}")
     recent, _voice = _hook_history(st)
     from clipforge.highlight import length_from_config
     lo, hi = length_from_config(hcfg)
@@ -1133,8 +1139,41 @@ def cmd_reclip(cfg: dict, key: str) -> int:
                            ai_brief=learn.performance_brief(st),
                            ai_cache_path=str(Path(cfg["_paths"]["data"]) / "ai_cache.json"),
         recent_hooks=recent, hook_weights=learn.hook_weights(st))
-    _remember_hooks(st, [r.get("hook") for r in outs], (outs[-1].get("voice") if outs else None))
-    for i, r in enumerate(outs, 1):
+    # Re-clipping re-picks segments, so it can render a picture that is already
+    # public. The gate can only ever block that, which leaves an unpostable
+    # "duplicate of …" row in Needs attention forever — skip it here instead.
+    q = quality.settings(cfg)
+    published_hashes: dict[str, str] = {}
+    if q.get("enabled", True):
+        for k, v in st.d.items():
+            if k.startswith("_") or not str(k).startswith(base + "#"):
+                continue
+            if not any((v.get("posted") or {}).values()):
+                continue
+            h = (v.get("gate") or {}).get("hash")
+            if not h and v.get("edited") and Path(v["edited"]).exists():
+                h = quality.frame_hash(v["edited"])
+            if h:
+                published_hashes[k] = h
+    keep = []
+    for r in outs:
+        h = quality.frame_hash(r["clip"]) if published_hashes else None
+        near = (min(((k, quality.distance(h, ph)) for k, ph in published_hashes.items()),
+                    key=lambda kv: kv[1], default=None) if h else None)
+        if near and near[1] <= int(q.get("duplicate_distance", 6)):
+            print(f"[{ts()}] reclip skipped {Path(r['clip']).name} — same picture as "
+                  f"already-posted {near[0]}")
+            try:
+                Path(r["clip"]).unlink()
+            except OSError:
+                pass
+            continue
+        keep.append(r)
+    if not keep:
+        print(f"[{ts()}] reclip found no new highlights in {base} — nothing queued")
+        return 0
+    _remember_hooks(st, [r.get("hook") for r in keep], keep[-1].get("voice"))
+    for i, r in enumerate(keep, 1):
         k2 = f"{base}#hl{time.strftime('%H%M%S')}{i:02d}"  # unique, never collides
         st.d.setdefault(k2, {})
         st.set_meta(k2, source_url=url, title=item.get("title", ""), score=r.get("score"),

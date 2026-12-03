@@ -257,8 +257,10 @@ same per-page table, copy A/B rows and recommendations live, and `results` print
 each A/B row with the measured title.
 
 The dashboard then ranks clips by views (⭐ top performer) and any viewed clip gets a ⏭
-**winners-loop** button that cuts *more highlights from that winning source*. Metrics also
-refresh automatically after every `once` run (and after every post). Clips whose files were
+**winners-loop** button that cuts *more highlights from that winning source*. A re-clip
+renders into its own folder (the posted preview files are left alone), and a highlight that
+is the same picture as one already published is skipped rather than queued as a blocked
+duplicate. Metrics also refresh automatically after every `once` run (and after every post). Clips whose files were
 cleaned up after posting stay in the list with their metrics, marked **expired**.
 
 ## Who publishes: you, or the pipeline (`post.mode`)
