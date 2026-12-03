@@ -643,6 +643,21 @@ class SourceSaveTests(unittest.TestCase):
         self.assertTrue(_save_config_updates(self.path, {"ai_base": "http://box:8080/v1"}).get("saved"))
         self.assertEqual(json.loads(self.path.read_text())["ai"]["base_url"], "http://box:8080/v1")
 
+    def test_a_dashboard_save_keeps_source_notes_and_untouched_pins(self):
+        from clipforge.webui import _save_config_updates
+        self.path.write_text(json.dumps({"post": {}, "sources": {"whitelist": [
+            {"url": "https://archive.org/details/Dragnet1951",
+             "routes": {"youtube": "dailysync"},
+             "_comment": "public-domain cop show, pin it to the second channel"}]}}))
+        # the editor sends only what it knows about; routes are not in this body
+        ok = _save_config_updates(self.path, {"whitelist": [{
+            "url": "https://archive.org/details/Dragnet1951", "genre": "series"}]})
+        self.assertTrue(ok.get("saved"), ok)
+        saved = json.loads(self.path.read_text())["sources"]["whitelist"][0]
+        self.assertEqual(saved["_comment"],
+                         "public-domain cop show, pin it to the second channel")
+        self.assertEqual(saved["routes"], {"youtube": "dailysync"})
+
     def test_unknown_format_is_rejected(self):
         from clipforge.webui import _save_config_updates
         res = _save_config_updates(self.path, {"whitelist": [

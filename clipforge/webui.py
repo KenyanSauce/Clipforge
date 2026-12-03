@@ -3073,6 +3073,15 @@ def _save_config_updates(path: Path, body: dict) -> dict:
                 else:
                     post[plat]["enabled"] = bool(val)
         if "whitelist" in body:
+            # Match incoming rows to the entries already on disk, so a dashboard
+            # save edits a source instead of rebuilding it: hand-written
+            # `_comment` notes and a pin the editor never showed must survive.
+            previous: dict[str, dict] = {}
+            for prev in (raw.get("sources", {}).get("whitelist") or []):
+                prev = prev if isinstance(prev, dict) else {"url": str(prev)}
+                pkey = str(prev.get("url") or "").strip().lower()
+                if pkey:
+                    previous[pkey] = prev
             entries = []
             for item in body["whitelist"] or []:
                 if isinstance(item, str):
@@ -3082,7 +3091,11 @@ def _save_config_updates(path: Path, body: dict) -> dict:
                     continue
                 if not (url.startswith("http") or url.startswith("ytsearch")):
                     return {"saved": False, "error": f"source must be an http(s) URL or ytsearch — got {url}"}
+                prev = previous.get(url.lower()) or {}
                 e: dict = {"url": url}
+                for k, v in prev.items():
+                    if str(k).startswith("_"):
+                        e[k] = v
                 if item.get("genre") and item["genre"] != "auto":
                     e["genre"] = str(item["genre"]).strip()
                 ctype = str(item.get("content_type") or "").strip().lower()
@@ -3131,6 +3144,10 @@ def _save_config_updates(path: Path, body: dict) -> dict:
                                 "error": f"unknown {site} account {acct}"}
                 if routes:
                     e["routes"] = routes
+                elif ("routes" not in item and not item.get("platform")
+                      and prev.get("routes")):
+                    # this caller never touched destinations: keep the pin
+                    e["routes"] = prev["routes"]
                 try:
                     every = float(item.get("every") or 0)
                 except (TypeError, ValueError):
