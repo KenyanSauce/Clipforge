@@ -30,6 +30,10 @@ INTERMEDIATE_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
                      "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
                      "-ar", "48000", "-ac", "2"]
 
+# Same delivery loudness as the highlight/edit paths (-14 LUFS, limited peaks),
+# so a teaser does not land quieter — or hotter — than the clips next to it.
+LOUD = "loudnorm=I=-14:TP=-2:LRA=11,alimiter=limit=0.70:level=0"
+
 
 def _run(cmd: list[str], timeout: int = 900) -> tuple[bool, str]:
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -98,10 +102,10 @@ def _overlay(src: Path, out: Path, hook: str, cta: str, vo_path: str | None,
         cmd += ["-filter_complex",
                 "[0:v]" + ",".join(filters) + "[v];"
                 "[0:a]volume=0.35[a0];[1:a]adelay=250|250,volume=1.5[a1];"
-                "[a0][a1]amix=inputs=2:duration=first[a]",
+                "[a0][a1]amix=inputs=2:duration=first," + LOUD + "[a]",
                 "-map", "[v]", "-map", "[a]"]
     else:
-        cmd += ["-vf", ",".join(filters)]
+        cmd += ["-vf", ",".join(filters), "-af", LOUD]
     cmd += [*VIDEO_ARGS, *AUDIO_ARGS, "-movflags", "+faststart", str(out)]
     return _run(cmd)
 
