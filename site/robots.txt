@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://clipforge-site-kc-lip.vercel.app/sitemap.xml
