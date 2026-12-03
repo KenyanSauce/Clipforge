@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0B0D10"/>
+      <stop offset="1" stop-color="#161D26"/>
+    </linearGradient>
+    <linearGradient id="lime" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#DBFF7A"/>
+      <stop offset="1" stop-color="#A8E63F"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="630" fill="url(#bg)"/>
+
+  <!-- the phone frame: a 9:16 window, which is the whole product -->
+  <g>
+    <rect x="838" y="86" width="262" height="458" rx="30"
+          fill="none" stroke="#C9F45D" stroke-opacity="0.30" stroke-width="3"/>
+    <rect x="861" y="111" width="216" height="408" rx="18"
+          fill="#C9F45D" fill-opacity="0.05"/>
+    <rect x="861" y="111" width="216" height="150" rx="18"
+          fill="#C9F45D" fill-opacity="0.13"/>
+    <rect x="880" y="452" width="176" height="16" rx="8"
+          fill="#FFFFFF" fill-opacity="0.55"/>
+    <rect x="880" y="480" width="120" height="16" rx="8"
+          fill="#FFFFFF" fill-opacity="0.25"/>
+  </g>
+
+  <!-- wordmark -->
+  <circle cx="94" cy="92" r="13" fill="url(#lime)"/>
+  <text x="120" y="104" font-family="DejaVu Sans, sans-serif" font-size="40"
+        font-weight="bold" fill="#FFFFFF">KClips</text>
+
+  <!-- promise -->
+  <text x="92" y="268" font-family="DejaVu Sans, sans-serif" font-size="66"
+        font-weight="bold" fill="#FFFFFF">Long video in.</text>
+  <text x="92" y="352" font-family="DejaVu Sans, sans-serif" font-size="66"
+        font-weight="bold" fill="#C9F45D">Vertical clips out.</text>
+
+  <text x="94" y="430" font-family="DejaVu Sans, sans-serif" font-size="26"
+        fill="#A7B2C0">Finds the strongest moments, cuts them to 9:16 with</text>
+  <text x="94" y="468" font-family="DejaVu Sans, sans-serif" font-size="26"
+        fill="#A7B2C0">captions and a hook, and publishes them through</text>
+  <text x="94" y="506" font-family="DejaVu Sans, sans-serif" font-size="26"
+        fill="#A7B2C0">each platform&#8217;s official API.</text>
+
+  <rect x="94" y="556" width="96" height="6" rx="3" fill="url(#lime)"/>
+  <text x="210" y="566" font-family="DejaVu Sans, sans-serif" font-size="22"
+        fill="#7C8794">TikTok &#183; YouTube &#183; Instagram &#183; Facebook</text>
+</svg>
