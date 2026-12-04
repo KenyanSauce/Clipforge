@@ -124,6 +124,9 @@ strong { color: var(--ink); }
   margin: 20px 0 8px;
 }
 
+/* two-up on desktop so a set of four cards fills both rows */
+.grid.two { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+
 .card {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -224,14 +227,14 @@ code {
 .crumb a:hover { color: var(--ink); }
 .crumb span.sep { opacity: 0.5; padding: 0 6px; }
 
-article table {
+table {
   width: 100%;
   border-collapse: collapse;
   margin: 18px 0 8px;
   font-size: 0.93rem;
 }
 
-article th, article td {
+th, td {
   text-align: left;
   vertical-align: top;
   padding: 9px 12px;
@@ -239,9 +242,23 @@ article th, article td {
   color: var(--muted);
 }
 
-article th { color: var(--ink); font-weight: 600; }
+th { color: var(--ink); font-weight: 600; }
 
-article td strong { color: var(--ink); }
+/* on a phone a three-column table is unreadable: stack each row as a card */
+@media (max-width: 640px) {
+  table, tbody, tr, td { display: block; width: 100%; }
+  thead { display: none; }
+  tr {
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+  }
+  td { border: 0; padding: 2px 0; }
+  td:first-child { color: var(--ink); font-weight: 600; margin-bottom: 4px; }
+}
+
+td strong { color: var(--ink); }
 
 .next-links {
   display: flex;

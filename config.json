@@ -23,6 +23,30 @@
         "genre": "celebrity",
         "every": 24,
         "_comment": "A trend source: YouTube search, not a licence filter. Reaction uploads are usually standard-licence, so this only belongs in the list if you have the right to that footage — discover.py's Creative Commons check does not apply to whitelist entries. Remove it in the Sources table if you are not sure."
+      },
+      {
+        "url": "https://archive.org/download/TheLittleShopOfHorrors1960/The-Little-Shop-of-Horrors.mp4",
+        "genre": "movie",
+        "content_type": "promo",
+        "series": "",
+        "source_name": "Public domain (archive.org)",
+        "every": 168,
+        "routes": {
+          "tiktok": "trailers-promos"
+        },
+        "_comment": "Feeds the Trailers (promos) page: The Little Shop of Horrors (1960), marked public domain on its archive.org item. The URL points at the full-length file rather than the item page because the item page offers yt-dlp a 416x240 derivative; this copy is the largest one the archive holds. Polled weekly — it is a feature film, so two promo cuts every run are plenty."
+      },
+      {
+        "url": "https://archive.org/download/Night.Of.The.Living.Dead_1080p/NightOfTheLivingDead_1080p.mp4",
+        "genre": "movie",
+        "content_type": "recap",
+        "series": "",
+        "source_name": "Public domain (archive.org)",
+        "every": 168,
+        "routes": {
+          "tiktok": "movie-recaps"
+        },
+        "_comment": "Feeds the Movie recaps page: Night of the Living Dead (1968), public domain on archive.org. The direct file is the 1080p copy; the item page would hand yt-dlp the 320x240 iPhone derivative first. Polled weekly because it is a 96 minute film."
       }
     ],
     "_comment_whitelist": "Any source you have the right to use: a channel that invites clipping, a studio/library playlist, or a single movie/episode. Per source you can set content_type (clip = best moments, promo = 'coming this Monday' teaser with trailer voice + card, recap = montage of the best beats, full = the whole upload, episode = one series episode), genre (movie, series, action, ted, sitcom…), series (label used for routing), source_name (the library you license from — used for caption credit) and every (poll interval in hours).",
@@ -260,7 +284,7 @@
     "_comment_review": "Automatic mode only: how long a freshly rendered clip is held before it publishes itself, so you can look at it and either ✓ it (post now) or delete it (skip). 0 = no review window — clips post as soon as the quality gate passes them.",
     "_comment_accounts": "max_per_day is per ACCOUNT: how many clips this platform may publish on one calendar day (UTC). 1-10 is a healthy range, 0 = no per-account limit. The cap above still applies across all accounts combined.",
     "tiktok": {
-      "enabled": false,
+      "enabled": true,
       "max_per_day": 3,
       "caption_max": 2000
     },
