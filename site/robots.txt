@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://clipforge-site-kc-lip.vercel.app/sitemap.xml
+Sitemap: https://clipforge-site-five.vercel.app/sitemap.xml

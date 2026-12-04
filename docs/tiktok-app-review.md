@@ -3,7 +3,7 @@
 Everything below matches what the code in this repo actually does, so the answers
 survive review rather than describing a product that does not exist.
 
-Live site: <https://clipforge-site-kc-lip.vercel.app/>
+Live site: <https://clipforge-site-five.vercel.app/>
 
 ## 1. App details fields
 
@@ -11,9 +11,9 @@ Live site: <https://clipforge-site-kc-lip.vercel.app/>
 | --- | --- |
 | App name | `KClips` |
 | Category | `Video editing` (fallback: `Utilities`) |
-| Terms of Service URL | `https://clipforge-site-kc-lip.vercel.app/terms/` |
-| Privacy Policy URL | `https://clipforge-site-kc-lip.vercel.app/privacy/` |
-| Web/Desktop URL | `https://clipforge-site-kc-lip.vercel.app/` |
+| Terms of Service URL | `https://clipforge-site-five.vercel.app/terms/` |
+| Privacy Policy URL | `https://clipforge-site-five.vercel.app/privacy/` |
+| Web/Desktop URL | `https://clipforge-site-five.vercel.app/` |
 
 **App description** (limit is 120 characters — this is 94):
 
@@ -90,12 +90,12 @@ Received tokens are written to a local file readable only by that user account,
 and clearing the saved credential in the app's account form deletes that token
 from disk. The user can also revoke access from TikTok under Settings and
 privacy -> Security and permissions -> Manage app permissions. The privacy policy at
-https://clipforge-site-kc-lip.vercel.app/privacy/ states this in full.
+https://clipforge-site-five.vercel.app/privacy/ states this in full.
 
 Distribution and test access: KClips is a Python desktop app. The source, install
 steps and a plain-language walkthrough are public at
 https://github.com/KenyanSauce/Clipforge and the product page is
-https://clipforge-site-kc-lip.vercel.app/. A demo video showing the full flow
+https://clipforge-site-five.vercel.app/. A demo video showing the full flow
 (connect, authorise, publish, clip visible on the profile) is attached to this
 submission.
 
@@ -130,7 +130,7 @@ clip you are happy to have public.
 ## 6. Before pressing Submit for review
 
 - [ ] URL properties verified (currently the blocker — three red warnings, all on
-      the `https://clipforge-site-kc-lip.vercel.app/` prefix, so one successful
+      the `https://clipforge-site-five.vercel.app/` prefix, so one successful
       verification clears all three)
 - [ ] App icon uploaded
 - [ ] Redirect URI `http://127.0.0.1:8790/callback` registered under Login Kit
