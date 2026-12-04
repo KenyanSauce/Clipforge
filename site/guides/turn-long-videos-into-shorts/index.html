@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How to turn a long video into YouTube Shorts (2026 rules) — KClips</title>
+<meta name="description" content="What counts as a YouTube Short, the 1-minute copyright rule, and the reused-content policy that decides whether a clip channel can earn — plus a repeatable way to cut a long video into vertical clips.">
+<link rel="canonical" href="https://clipforge-site-kc-lip.vercel.app/guides/turn-long-videos-into-shorts/">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="KClips">
+<meta property="og:url" content="https://clipforge-site-kc-lip.vercel.app/guides/turn-long-videos-into-shorts/">
+<meta property="og:title" content="How to turn a long video into YouTube Shorts (2026 rules)">
+<meta property="og:description" content="The three-minute definition, the one-minute copyright rule, and the reused-content policy that decides whether a clip channel can earn.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://clipforge-site-kc-lip.vercel.app/og.png">
+<meta property="og:image" content="https://clipforge-site-kc-lip.vercel.app/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="KClips — long video in, vertical clips out">
+<meta property="og:locale" content="en_US">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#0B0D10">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Article",
+      "headline": "How to turn a long video into YouTube Shorts (2026 rules)",
+      "description": "What counts as a YouTube Short, the one-minute copyright rule, and the reused-content policy that decides whether a clip channel can earn.",
+      "datePublished": "2026-12-04",
+      "dateModified": "2026-12-04",
+      "author": {"@type": "Organization", "name": "KClips"},
+      "publisher": {"@type": "Organization", "name": "KClips"},
+      "mainEntityOfPage": "https://clipforge-site-kc-lip.vercel.app/guides/turn-long-videos-into-shorts/",
+      "image": "https://clipforge-site-kc-lip.vercel.app/og.png"
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {"@type": "ListItem", "position": 1, "name": "KClips", "item": "https://clipforge-site-kc-lip.vercel.app/"},
+        {"@type": "ListItem", "position": 2, "name": "Guides", "item": "https://clipforge-site-kc-lip.vercel.app/guides/"},
+        {"@type": "ListItem", "position": 3, "name": "Long video to Shorts", "item": "https://clipforge-site-kc-lip.vercel.app/guides/turn-long-videos-into-shorts/"}
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "How long can a YouTube Short be?",
+          "acceptedAnswer": {"@type": "Answer", "text": "A square or vertical upload of up to three minutes is treated as a Short. Anything longer, or in a wide ratio, is a regular long-form video even if it is short."}
+        },
+        {
+          "@type": "Question",
+          "name": "Can I monetise Shorts made from someone else's video?",
+          "acceptedAnswer": {"@type": "Answer", "text": "Permission to use the footage solves copyright, but not YouTube's reused-content policy. That policy, part of the YouTube Partner Program rules, judges whether the clip adds significant original commentary, modification, or educational or entertainment value. Unedited clips of films or TV can be blocked from earning even with the owner's permission."}
+        },
+        {
+          "@type": "Question",
+          "name": "Why is a Short over one minute blocked?",
+          "acceptedAnswer": {"@type": "Answer", "text": "YouTube blocks a Short worldwide while a Content ID claim is active on it if the Short is longer than one minute. Shorts under a minute are handled differently. This is why a 60-second-plus clipping setup should only use footage and music that will not be claimed."}
+        },
+        {
+          "@type": "Question",
+          "name": "Can I upload Shorts through the YouTube API?",
+          "acceptedAnswer": {"@type": "Answer", "text": "Yes. The YouTube Data API allows an app you authorise to upload to your own channel with OAuth. Each upload costs about 1,600 quota units against the default 10,000 units per day, which works out to roughly six uploads a day per Google Cloud project."}
+        }
+      ]
+    }
+  ]
+}
+</script>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/"><span class="dot"></span> KClips</a>
+    <nav class="main">
+      <a href="/">Overview</a>
+      <a href="/#how">How it works</a>
+      <a href="/guides/">Guides</a>
+      <a href="/privacy/">Privacy Policy</a>
+      <a href="/terms/">Terms of Service</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <nav class="crumb"><a href="/">KClips</a><span class="sep">/</span><a href="/guides/">Guides</a><span class="sep">/</span>Long video to Shorts</nav>
+
+    <h1>How to turn a long video into YouTube Shorts — the rules that actually decide it</h1>
+    <p class="lede">
+      Cutting a long video into vertical clips is the easy part. Deciding whether those clips are
+      Shorts at all, whether they can earn, and whether they survive a copyright claim is what
+      separates a channel that grows from one that quietly gets nothing.
+    </p>
+
+    <h2>1. What YouTube counts as a Short</h2>
+    <p>
+      Shape and length decide it, not the button you upload with. YouTube classifies an upload as
+      a Short when it is <strong>square or vertical</strong> and <strong>up to three minutes</strong>
+      long. A vertical clip of 62 seconds is a Short. The same clip in 16:9 is not. A four-minute
+      vertical cut is not either — it lands in the long-form feed.
+    </p>
+    <p>
+      That three-minute ceiling is the one hard limit a clipping pipeline has to respect, because
+      it changes where the video is shown and which monetisation rules apply. YouTube explains the
+      definition in <a href="https://support.google.com/youtube/answer/10059070" rel="noopener">Understand three-minute YouTube Shorts</a>.
+    </p>
+
+    <h2>2. The one-minute copyright rule</h2>
+    <p>
+      Since three-minute Shorts launched, a Short longer than one minute with an active Content ID
+      claim is <strong>blocked worldwide</strong> — it is not playable while the claim is live. A
+      claim is not a strike and not a takedown; it is a rights holder's automated match, most often
+      on music. It resolves when the claim is released or the audio is replaced.
+    </p>
+    <p>
+      Practical consequence: if your clips run past 60 seconds, the audio has to be something that
+      will not be claimed. That means footage you own or are licensed to use, no commercial music
+      bed, and YouTube's own Audio Library for any track you add. A 45-second clip with a claimed
+      song is inconvenient; a 75-second clip with one is invisible.
+    </p>
+
+    <div class="callout">
+      <p><strong>This is why KClips ships with a 62–95 second clip window.</strong> It clears
+        TikTok's one-minute payout floor and stays inside YouTube's three-minute Shorts limit, but
+        it only works if the audio is clean. The pre-publish quality gate and the review window
+        exist so a claimed or broken clip is caught before it goes live.</p>
+    </div>
+
+    <h2>3. The reused-content policy: the real gate</h2>
+    <p>
+      YouTube's Partner Program only pays channels that follow its monetisation policies, and one
+      of them is the <a href="https://support.google.com/youtube/answer/1311392" rel="noopener">reused
+      content policy</a>: content must be "clearly your own original creation" or add "significant
+      original commentary, substantive modifications, or educational or entertainment value".
+      YouTube's own Shorts monetisation page names <em>unedited clips from films or TV</em> and
+      <em>re-uploads of other creators' content</em> as examples of non-original Shorts whose views
+      do not earn.
+    </p>
+    <p>
+      Two details matter and are easy to miss:
+    </p>
+    <ul>
+      <li><strong>Permission does not settle it.</strong> A licence fixes copyright. The reused-content
+        policy is not a copyright policy, and YouTube says it applies even with the creator's
+        permission.</li>
+      <li><strong>It is judged on the channel, not one video.</strong> Your titles, descriptions and
+        the overall pattern of uploads are part of the review.</li>
+    </ul>
+    <p>
+      So the question for every clip is: what does this add that the source did not? Selection is
+      the weakest answer, because a machine picking the loudest ten seconds is still a copy.
+      Commentary, analysis, framing, a comparison, a reaction with a point — those are the answers
+      that survive review.
+    </p>
+
+    <h2>4. A repeatable way to cut one long video into Shorts</h2>
+    <ol class="steps">
+      <li><strong>Start from footage you may use.</strong> Your own recording, a public-domain or
+        Creative Commons film, or a library you licence. See
+        <a href="/guides/footage-you-can-legally-reuse/">footage you can legally reuse</a>.</li>
+      <li><strong>Find self-contained moments, not fixed intervals.</strong> A Short has to make
+        sense with no context, so the window should start and end where the story does — a
+        question and its answer, a setup and a punchline.</li>
+      <li><strong>Cut vertical on purpose.</strong> Crop to 9:16 and keep the subject inside the
+        frame rather than shrinking a 16:9 picture into a strip with black bars.</li>
+      <li><strong>Add the value in the edit.</strong> Captions, a hook, a title that states the
+        point. This is also the part that decides whether the reused-content policy sees original
+        work.</li>
+      <li><strong>Check the audio for claims before publishing.</strong> No commercial music, no
+        unlicensed stingers, and keep a spare export without the music bed if a claim appears.</li>
+      <li><strong>Publish through the official API, at a human pace.</strong> A few uploads a day,
+        spaced out, reviewed first. Bulk uploading is the fastest way to look automated to both
+        YouTube and the audience.</li>
+    </ol>
+
+    <h2>5. What not to do</h2>
+    <table>
+      <thead>
+        <tr><th>Don't</th><th>Why it fails</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Re-upload someone's video with only a caption on top</td>
+          <td>It is reused content under the Partner Program rules, and it is a copyright risk if
+            you never had a licence.</td>
+        </tr>
+        <tr>
+          <td>Use a trending commercial song in a 75-second clip</td>
+          <td>One active claim blocks the Short worldwide until the claim is resolved.</td>
+        </tr>
+        <tr>
+          <td>Upload a hundred Shorts in a day because the API allows it</td>
+          <td>Volume does not help a channel with no audience, and quota plus review will not
+            keep up. YouTube's inauthentic-content policy also targets mass-produced uploads.</td>
+        </tr>
+        <tr>
+          <td>Automate a logged-in browser session instead of the API</td>
+          <td>It breaks on two-factor prompts and device checks, and it is not a supported way to
+            use the account. See <a href="/guides/official-apis-vs-auto-posting-bots/">official
+            APIs vs posting bots</a>.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>6. Where KClips fits</h2>
+    <p>
+      KClips does the mechanical part: it transcribes a long source, scores the moments that stand
+      on their own, cuts 62–95 second vertical clips at 1080×1920, adds captions and a hook, and
+      uploads through the YouTube Data API to a channel you authorised with OAuth. It does not
+      decide whether you have the right to the footage, and it cannot make a clip original — those
+      are the two things only you can supply, and the two the platform actually judges.
+    </p>
+
+    <h2>Questions</h2>
+    <h3>How long can a YouTube Short be?</h3>
+    <p>Up to three minutes, as long as the upload is square or vertical.</p>
+    <h3>Can I monetise Shorts made from someone else's video?</h3>
+    <p>
+      Permission solves copyright but not the reused-content policy. Unedited clips of films or TV
+      can be ruled ineligible even with the owner's blessing; commentary, analysis or another
+      substantive addition is what changes the answer.
+    </p>
+    <h3>Why is a Short over one minute blocked?</h3>
+    <p>
+      While a Content ID claim is active, YouTube blocks a Short longer than one minute worldwide.
+      Keep the audio claim-free: licensed footage and Audio Library music.
+    </p>
+    <h3>Can I upload Shorts through the YouTube API?</h3>
+    <p>
+      Yes — with OAuth to your own channel. Each upload costs about 1,600 of the default 10,000
+      daily quota units, so roughly six uploads a day per Google Cloud project.
+    </p>
+
+    <div class="next-links">
+      <a class="button primary" href="/guides/how-long-should-a-clip-be/">How long should a clip be?</a>
+      <a class="button" href="/guides/footage-you-can-legally-reuse/">Footage you can reuse</a>
+    </div>
+  </div>
+</main>
+
+<footer class="bottom">
+  <div class="wrap">
+    <div class="links">
+      <a href="/">Overview</a>
+      <a href="/guides/">Guides</a>
+      <a href="/privacy/">Privacy Policy</a>
+      <a href="/terms/">Terms of Service</a>
+      <a href="mailto:orayliestorys@gmail.com">orayliestorys@gmail.com</a>
+    </div>
+    <p>KClips is an independent desktop tool. It is not affiliated with, endorsed by or
+      sponsored by TikTok, Google, YouTube, Instagram or Meta. Platform rules and limits change;
+      the linked policy pages are the authority, not this site.</p>
+    <p>© 2026 KClips.</p>
+  </div>
+</footer>
+
+</body>
+</html>

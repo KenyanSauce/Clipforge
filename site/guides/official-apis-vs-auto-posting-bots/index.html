@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Official posting APIs vs auto-posting bots — KClips</title>
+<meta name="description" content="What TikTok, YouTube and Meta allow a posting app to do, why browser-automation auto-posters put an account at risk, and how to automate publishing without breaking platform rules.">
+<link rel="canonical" href="https://clipforge-site-kc-lip.vercel.app/guides/official-apis-vs-auto-posting-bots/">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="KClips">
+<meta property="og:url" content="https://clipforge-site-kc-lip.vercel.app/guides/official-apis-vs-auto-posting-bots/">
+<meta property="og:title" content="Official posting APIs vs auto-posting bots">
+<meta property="og:description" content="What TikTok, YouTube and Meta allow a posting app to do, and why browser-automation auto-posters put an account at risk.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://clipforge-site-kc-lip.vercel.app/og.png">
+<meta property="og:image" content="https://clipforge-site-kc-lip.vercel.app/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="KClips — long video in, vertical clips out">
+<meta property="og:locale" content="en_US">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#0B0D10">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Article",
+      "headline": "Official posting APIs vs auto-posting bots",
+      "description": "What TikTok, YouTube and Meta allow a posting app to do, and why browser-automation auto-posters put an account at risk.",
+      "datePublished": "2026-12-04",
+      "dateModified": "2026-12-04",
+      "author": {"@type": "Organization", "name": "KClips"},
+      "publisher": {"@type": "Organization", "name": "KClips"},
+      "mainEntityOfPage": "https://clipforge-site-kc-lip.vercel.app/guides/official-apis-vs-auto-posting-bots/",
+      "image": "https://clipforge-site-kc-lip.vercel.app/og.png"
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {"@type": "ListItem", "position": 1, "name": "KClips", "item": "https://clipforge-site-kc-lip.vercel.app/"},
+        {"@type": "ListItem", "position": 2, "name": "Guides", "item": "https://clipforge-site-kc-lip.vercel.app/guides/"},
+        {"@type": "ListItem", "position": 3, "name": "Official APIs vs posting bots", "item": "https://clipforge-site-kc-lip.vercel.app/guides/official-apis-vs-auto-posting-bots/"}
+      ]
+    }
+  ]
+}
+</script>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/"><span class="dot"></span> KClips</a>
+    <nav class="main">
+      <a href="/">Overview</a>
+      <a href="/#how">How it works</a>
+      <a href="/guides/">Guides</a>
+      <a href="/privacy/">Privacy Policy</a>
+      <a href="/terms/">Terms of Service</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <nav class="crumb"><a href="/">KClips</a><span class="sep">/</span><a href="/guides/">Guides</a><span class="sep">/</span>Official APIs vs bots</nav>
+
+    <h1>Scheduled posting: official APIs vs auto-posting bots</h1>
+    <p class="lede">
+      "Auto-poster" describes two very different things. One is an app you authorise, which posts
+      through a documented API. The other is a script that signs in as you and drives a browser.
+      Both can put a clip on a page on a schedule; only one of them is a supported way to use the
+      account.
+    </p>
+
+    <h2>What each platform actually offers</h2>
+    <table>
+      <thead>
+        <tr><th>Platform</th><th>The supported path</th><th>What it costs you</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>TikTok</strong></td>
+          <td>Login Kit for authorisation, Content Posting API for the upload. Public posting from
+            an app that has not passed TikTok's audit is restricted, so apps usually publish
+            privately until review.</td>
+          <td>A redirect to TikTok's own sign-in page, an app review for public posting, and a
+            24-hour access token that a refresh token renews.</td>
+        </tr>
+        <tr>
+          <td><strong>YouTube</strong></td>
+          <td>YouTube Data API v3 with OAuth to the channel owner. The <code>videos.insert</code>
+            endpoint accepts the file and metadata.</td>
+          <td>About 1,600 quota units per upload against a default 10,000 per day — roughly six
+            uploads a day per Google Cloud project.</td>
+        </tr>
+        <tr>
+          <td><strong>Instagram / Facebook</strong></td>
+          <td>Meta Graph API content publishing, for a professional account linked to a Facebook
+            Page. Instagram takes a publicly reachable video URL, not a file upload.</td>
+          <td>A business or creator account, a long-lived Page token, and a public video URL.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>What an unofficial auto-poster does instead</h2>
+    <p>
+      The pattern is the same across tools: ask for the account password (or copy a session
+      cookie), then automate a login, or run a mobile emulator to make the app think a phone is
+      posting. Some drive the web upload form with a headless browser.
+    </p>
+    <p>
+      It appears to work, which is why the pattern spreads. What it actually does:
+    </p>
+    <ul>
+      <li><strong>Stores a credential that can post, upload and often change settings.</strong> A
+        token can be revoked; a saved password cannot be un-leaked.</li>
+      <li><strong>Breaks on the first two-factor prompt, captcha or device check</strong> — and
+        those checks fire more often on logins that look like they come from a datacentre.</li>
+      <li><strong>Looks like account takeover to the platform's own defences.</strong> Sudden new
+        logins from a server IP, at machine speed, are exactly the signals those systems watch.</li>
+      <li><strong>Violates the terms you agreed to.</strong> TikTok, YouTube and Meta all restrict
+        automated access outside their APIs; YouTube's API Services Terms are explicit that you
+        must not circumvent the API's limits or access the service by other means.</li>
+      <li><strong>Cannot survive a change to the web form.</strong> Every redesign breaks the
+        script, and the failure mode is usually a half-finished post.</li>
+    </ul>
+
+    <div class="callout">
+      <p><strong>Automation is not the problem; impersonation is.</strong> Posting on a schedule
+        through an API is a first-class use case the platforms built for. Signing in as a human and
+        clicking upload on their behalf is not.</p>
+    </div>
+
+    <h2>How to automate publishing and stay inside the rules</h2>
+    <ol class="steps">
+      <li><strong>Authorise, never collect passwords.</strong> The sign-in happens on the
+        platform's page; your app receives a scoped token, not a credential.</li>
+      <li><strong>Ask for the smallest scope that does the job.</strong> Posting and reading the
+        account name is enough. Anything asking for DMs, followers or ad accounts is overreach.</li>
+      <li><strong>Keep tokens on the machine that posts.</strong> Local storage readable only by
+        your user account, never a shared server or a spreadsheet.</li>
+      <li><strong>Respect quotas and pacing.</strong> A handful of posts a day, spaced out. Quotas
+        exist to stop exactly the bulk behaviour that gets channels filtered.</li>
+      <li><strong>Leave a review step.</strong> Automatic posting should still have a window where
+        a human can veto a clip, and a quality gate before it. That is what the platforms expect
+        from a publishing tool, and it is what protects the account.</li>
+      <li><strong>Make revocation easy.</strong> The user should be able to disconnect from the
+        platform's own settings, and the stored token should die with it.</li>
+    </ol>
+
+    <h2>How KClips is built</h2>
+    <p>
+      KClips posts only through the official APIs listed above. It never asks for a platform
+      password, never drives a logged-in browser, and never scrapes a page to publish. Tokens are
+      written to a file on your own machine with owner-only permissions, and deleting the account
+      in the app clears them. It also cannot publish without checks: the quality gate reviews
+      every clip, and automatic mode keeps a review window so a bad render can be stopped.
+    </p>
+    <p>
+      The trade-off is real. An API-only tool cannot post to a platform that offers no posting API,
+      and it cannot get around an app review that restricts public posting. Those are the rules of
+      the house, and working around them is how an account gets lost.
+    </p>
+
+    <div class="next-links">
+      <a class="button primary" href="/">See how KClips works</a>
+      <a class="button" href="/guides/turn-long-videos-into-shorts/">Long video to Shorts</a>
+    </div>
+  </div>
+</main>
+
+<footer class="bottom">
+  <div class="wrap">
+    <div class="links">
+      <a href="/">Overview</a>
+      <a href="/guides/">Guides</a>
+      <a href="/privacy/">Privacy Policy</a>
+      <a href="/terms/">Terms of Service</a>
+      <a href="mailto:orayliestorys@gmail.com">orayliestorys@gmail.com</a>
+    </div>
+    <p>KClips is an independent desktop tool. It is not affiliated with, endorsed by or
+      sponsored by TikTok, Google, YouTube, Instagram or Meta. Platform rules and limits change;
+      the linked policy pages are the authority, not this site.</p>
+    <p>© 2026 KClips.</p>
+  </div>
+</footer>
+
+</body>
+</html>

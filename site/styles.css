@@ -212,3 +212,40 @@ code {
   padding: 2px 6px;
   color: #dbe0ff;
 }
+
+/* ----------------------------------------------------------------- guides */
+.crumb {
+  font-size: 0.86rem;
+  color: var(--muted);
+  margin-bottom: 18px;
+}
+
+.crumb a { color: var(--muted); text-decoration: none; }
+.crumb a:hover { color: var(--ink); }
+.crumb span.sep { opacity: 0.5; padding: 0 6px; }
+
+article table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 18px 0 8px;
+  font-size: 0.93rem;
+}
+
+article th, article td {
+  text-align: left;
+  vertical-align: top;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+}
+
+article th { color: var(--ink); font-weight: 600; }
+
+article td strong { color: var(--ink); }
+
+.next-links {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 34px 0 4px;
+}

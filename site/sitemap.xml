@@ -2,17 +2,42 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
     <loc>https://clipforge-site-kc-lip.vercel.app/</loc>
-    <lastmod>2026-12-03</lastmod>
+    <lastmod>2026-12-04</lastmod>
     <priority>1.0</priority>
   </url>
   <url>
+    <loc>https://clipforge-site-kc-lip.vercel.app/guides/</loc>
+    <lastmod>2026-12-04</lastmod>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://clipforge-site-kc-lip.vercel.app/guides/turn-long-videos-into-shorts/</loc>
+    <lastmod>2026-12-04</lastmod>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://clipforge-site-kc-lip.vercel.app/guides/how-long-should-a-clip-be/</loc>
+    <lastmod>2026-12-04</lastmod>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://clipforge-site-kc-lip.vercel.app/guides/footage-you-can-legally-reuse/</loc>
+    <lastmod>2026-12-04</lastmod>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://clipforge-site-kc-lip.vercel.app/guides/official-apis-vs-auto-posting-bots/</loc>
+    <lastmod>2026-12-04</lastmod>
+    <priority>0.8</priority>
+  </url>
+  <url>
     <loc>https://clipforge-site-kc-lip.vercel.app/privacy/</loc>
-    <lastmod>2026-12-03</lastmod>
+    <lastmod>2026-12-04</lastmod>
     <priority>0.5</priority>
   </url>
   <url>
     <loc>https://clipforge-site-kc-lip.vercel.app/terms/</loc>
-    <lastmod>2026-12-03</lastmod>
+    <lastmod>2026-12-04</lastmod>
     <priority>0.5</priority>
   </url>
 </urlset>
