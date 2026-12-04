@@ -392,8 +392,11 @@ def run_doctor(measure: bool = False, config_path: str | None = None) -> int:
                 print("  pages:         " + " · ".join(routed))
                 for row in [r for p in ("tiktok", "youtube", "instagram", "facebook")
                             for r in _accounts.status(p) if r.get("enabled") and r.get("accepts")]:
-                    for gap in _routing_gaps(row, entries):
-                        print(f"  ⚠ {row['label']} can never post: {gap}")
+                    gaps = _routing_gaps(row, entries)
+                    if gaps:
+                        print(f"  ⚠ {row['label']} can never post: {'; '.join(gaps)}")
+                        print("                (add a source that produces it, or loosen this "
+                              "page's filters in Setup & accounts)")
                         warn += 1
         enabled = [p for p, pc in post.items() if isinstance(pc, dict) and pc.get("enabled")]
         if not enabled:

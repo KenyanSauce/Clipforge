@@ -83,6 +83,24 @@ class ComplianceTests(unittest.TestCase):
         rows = find(compliance.checks(base()), "clip length")
         self.assertEqual(rows[0]["level"], "ok")
 
+    def test_a_ceiling_past_three_minutes_is_flagged(self):
+        rows = find(compliance.checks(base(long_video_highlights={
+            "min_clip_seconds": 62, "max_clip_seconds": 240})), "clip length")
+        self.assertTrue(any(r["level"] == "warn" and "Shorts" in r["message"]
+                            for r in rows))
+
+    def test_one_minute_plus_clips_get_the_youtube_claim_warning(self):
+        cfg = base()
+        cfg["post"]["youtube"] = {"enabled": True, "max_per_day": 2, "privacy": "public"}
+        rows = find(compliance.checks(cfg), "youtube")
+        self.assertTrue(any("Content ID" in r["message"] for r in rows))
+        short = base(long_video_highlights={"min_clip_seconds": 30,
+                                            "max_clip_seconds": 55})
+        short["post"]["youtube"] = {"enabled": True, "max_per_day": 2,
+                                     "privacy": "public"}
+        self.assertFalse(any("Content ID" in r["message"]
+                             for r in find(compliance.checks(short), "youtube")))
+
     def test_gate_off_is_a_risk(self):
         cfg = base(quality={"enabled": False})
         cfg["post"]["mode"] = "manual"

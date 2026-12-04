@@ -19,6 +19,8 @@ from .highlight import length_from_config
 
 # TikTok's Creator Rewards Program only pays for videos of at least 1 minute.
 TIKTOK_PAYOUT_SECONDS = 60
+# YouTube treats square/vertical uploads of up to 3 minutes as Shorts.
+YOUTUBE_SHORTS_SECONDS = 180
 # A YouTube upload costs 1600 quota units of 10,000/day, per Google Cloud project.
 YOUTUBE_UPLOAD_QUOTA = 1600
 YOUTUBE_DAILY_QUOTA = 10_000
@@ -64,7 +66,7 @@ def checks(cfg: dict) -> list[dict]:
             "you cannot catch a bad one before it is live")
 
     # --- 2. TikTok's 1-minute payout floor ----------------------------------
-    lo, _hi = length_from_config(cfg.get("long_video_highlights"))
+    lo, hi = length_from_config(cfg.get("long_video_highlights"))
     if lo < TIKTOK_PAYOUT_SECONDS:
         add("warn", "clip length",
             f"highlight clips start at {lo:g}s — TikTok Creator Rewards only pays for "
@@ -73,6 +75,11 @@ def checks(cfg: dict) -> list[dict]:
         add("ok", "clip length",
             f"highlight clips are {lo:g}s+ — over TikTok's {TIKTOK_PAYOUT_SECONDS}s "
             "Creator Rewards floor")
+    if hi > YOUTUBE_SHORTS_SECONDS:
+        add("warn", "clip length",
+            f"highlight clips may run to {hi:g}s — YouTube only treats vertical uploads "
+            f"of up to {YOUTUBE_SHORTS_SECONDS}s as Shorts, so longer cuts drop into the "
+            "long-form feed instead")
 
     # --- 3. volume and spacing ---------------------------------------------
     for plat in platforms:
@@ -121,6 +128,11 @@ def checks(cfg: dict) -> list[dict]:
                 "uploads are unlisted — viewable by link only, and not monetisable")
         else:
             add("info", "youtube", "uploads are public")
+        if lo > TIKTOK_PAYOUT_SECONDS:
+            add("info", "youtube",
+                "a Short over 1 minute is blocked worldwide while any Content ID claim is "
+                "active — publish footage you own or are licensed to reuse, and use "
+                "Audio Library music, so nothing claims the clip")
         cap = int(yt.get("max_per_day", 0) or 0)
         if cap * YOUTUBE_UPLOAD_QUOTA > YOUTUBE_DAILY_QUOTA:
             add("warn", "youtube",

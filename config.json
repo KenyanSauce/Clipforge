@@ -88,7 +88,7 @@
   "fetch": {
     "max_source_duration_seconds": 90,
     "min_source_duration_seconds": 8,
-    "clips_per_run": 2,
+    "clips_per_run": 3,
     "poll_every_h": 0,
     "_comment_poll": "Per-source polling interval in hours (0 = every run). A whitelist entry can override with its own \"every\": N. Keeps you off a channel's rate-limits when running serve --every frequently."
   },
@@ -96,8 +96,8 @@
     "enabled": true,
     "max_per_video": 2,
     "min_score": 0,
-    "min_clip_seconds": 16,
-    "max_clip_seconds": 28
+    "min_clip_seconds": 62,
+    "max_clip_seconds": 95
   },
   "_comment_highlights": "When a whitelisted video exceeds max_source_duration_seconds, Whisper scores its best moments and queues those for posting instead.",
   "_comment_clip_len": "Clip length in seconds (62-95 by default). TikTok's Creator Rewards Program only pays for videos of at least 1 minute, so the window starts just above it. Lower it (e.g. 30 and 60) if short-form reach matters more to you than TikTok payout — python main.py doctor flags the trade-off.",
@@ -250,11 +250,11 @@
   "post": {
     "mode": "auto",
     "_comment_mode": "Who publishes. 'manual' = nothing posts until you hit ✅ on a clip in the dashboard, then 'Post approved now' — recommended while your accounts are new. 'auto' = the pipeline publishes on its own schedule, but every clip must first pass the pre-publish quality gate (quality.enabled) and anything the gate blocks waits for your override in the queue. Both modes are reviewed: manual by you on every clip, auto by the gate on every clip. 'auto' with quality.enabled false is refused and falls back to manual.",
-    "max_per_day": 2,
+    "max_per_day": 3,
     "_comment_max": "Daily safety cap: at most this many successful platform posts per calendar day (your 5–10/day target lives here). Set 0 to disable the cap.",
     "spacing_minutes": 20.0,
     "_comment_spacing": "Release pacing for automatic runs (auto-pilot / CI): wait at least this many minutes after the last post before releasing more, so a backlog doesn't all drop at once. 0 = no gap. Manual 'Post approved now' ignores it.",
-    "max_per_run": 2,
+    "max_per_run": 3,
     "_comment_max_run": "How many queued clips one automatic run may release (0 = no cap). Both pacing knobs live in the dashboard Pipeline settings too.",
     "review_minutes": 5.0,
     "_comment_review": "Automatic mode only: how long a freshly rendered clip is held before it publishes itself, so you can look at it and either ✓ it (post now) or delete it (skip). 0 = no review window — clips post as soon as the quality gate passes them.",
@@ -303,6 +303,8 @@
     "enabled": true,
     "min_seconds": 5,
     "max_seconds": 180,
+    "min_height": 1080,
+    "min_video_kbps": 1200,
     "min_mean_volume_db": -45.0,
     "max_black_ratio": 0.5,
     "duplicate_distance": 6,
@@ -313,7 +315,7 @@
       "onlyfans",
       "sex tape"
     ],
-    "_comment": "Pre-publish gate. Anything that fails stays queued (never silently dropped) and shows a blocked chip in the dashboard with a 'Post anyway' override. duplicate_distance = how close (hamming bits) a frame hash may be to an ALREADY POSTED clip before it counts as a re-upload; lower = stricter. Set enabled false to publish without checks."
+    "_comment": "Pre-publish gate. Anything that fails stays queued (never silently dropped) and shows a blocked chip in the dashboard with a 'Post anyway' override. duplicate_distance = how close (hamming bits) a frame hash may be to an ALREADY POSTED clip before it counts as a re-upload; lower = stricter. Set enabled false to publish without checks. min_height / min_video_kbps are delivery floors: every render is now 1080x1920 at capped CRF, so 1080 refuses a soft 720p re-render (a clip made before the 1080 upgrade shows up blocked with a 'Post anyway' override)."
   },
   "storage": {
     "keep_hours": 168,
