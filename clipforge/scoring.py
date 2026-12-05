@@ -84,7 +84,7 @@ _AUTO_TTL = 60.0                       # don't re-ask /api/show for every source
 _AUTO_CACHE: dict[str, tuple[float, dict]] = {}
 _ANNOUNCED: set[tuple[str, str, str]] = set()
 
-RANK_PROMPT_VERSION = 1
+RANK_PROMPT_VERSION = 2   # v2: candidates keep their ending, not just their opening
 
 SYSTEM = (
     "You rank moments cut from a long video for a short vertical clip feed. "
@@ -139,6 +139,22 @@ def enabled(cfg: dict | None) -> bool:
     return bool(key_for(c)) or is_local(c)
 
 
+def _preview(text: str, limit: int = MAX_CHARS) -> str:
+    """Fit a moment into `limit` characters keeping both its opening and its end.
+
+    A 60-95 s clip is 900-1400 characters of speech. Cutting at 600 meant the
+    model scored only the first half, so it could never see whether the clip
+    paid off; head + tail costs the same budget and shows the setup *and* the
+    landing.
+    """
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    head = int(limit * 0.55)
+    tail = limit - head - 5
+    return text[:head].rstrip() + " … " + text[-tail:].lstrip()
+
+
 def _prompt(texts: list[str], title: str, genre: str, brief: str = "") -> str:
     listing = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
     about = f"Source: {title}\n" if title else ""
@@ -148,7 +164,8 @@ def _prompt(texts: list[str], title: str, genre: str, brief: str = "") -> str:
         f"{about}{kind}{notes}"
         "Score each numbered moment 0-10 for how likely it is to stop a scroll "
         "in the first two seconds and keep the viewer to the end. 0 = forgettable, "
-        "5 = fine, 10 = a genuine payoff. Never give every item the same score.\n\n"
+        "5 = fine, 10 = a genuine payoff. Long moments are shortened with … in "
+        "the middle. Never give every item the same score.\n\n"
         f"<moments>\n{listing}\n</moments>\n\n"
         'Reply exactly: {"scores":[{"i":1,"score":7},…]} for every item.'
     )
@@ -654,7 +671,7 @@ def rank(texts: list[str], cfg: dict | None, title: str = "",
             why["error"] = "AI ranking is switched off"
         return None
     picked = chosen or resolve_model(c, task)
-    items = [str(t or "").strip()[:MAX_CHARS] for t in texts[:MAX_ITEMS]]
+    items = [_preview(t) for t in texts[:MAX_ITEMS]]
     if not items:
         return None
     _announce(picked)

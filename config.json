@@ -130,6 +130,13 @@
     "base_url": "http://127.0.0.1:11434/v1",
     "model": "phi4-mini:latest",
     "auto_model": true,
+    "judge": {
+      "enabled": true,
+      "min_score": 4.0,
+      "max_reviews": 8,
+      "allow_trim": true,
+      "_comment": "A viewer's check on each finalist: reads the WHOLE clip plus the lines just before and after it and answers 'could a stranger follow this?'. Clips that cannot stand alone are dropped and the next best candidate is tried; a clip whose best part is narrower can be trimmed inward (never below the minimum length). max_reviews bounds model calls per source. Uses the same model as the rank task (set ai.tasks.rank, or judge.model, to a stronger model for better verdicts). If the model is unreachable the check is skipped, never blocks a run."
+    },
     "copy_enabled": true,
     "copy_variants": 2,
     "translate_to": "",
@@ -141,6 +148,7 @@
   },
   "hook": {
     "enabled": true,
+    "only_ai_hooks": true,
     "voice": "en-US-ChristopherNeural",
     "_comment_voices": "Free edge-tts voices rotated per clip so consecutive posts do not sound identical. `voice` is only the fallback.",
     "voices": [
@@ -149,7 +157,7 @@
       "en-US-GuyNeural",
       "en-GB-RyanNeural"
     ],
-    "retention_text": "watch till the end",
+    "retention_text": "",
     "templates": [
       "You won't guess what {about} just did…",
       "This is why nobody talks about {about}…",
@@ -223,14 +231,15 @@
   },
   "edit": {
     "vertical": true,
-    "punch_zoom": true,
+    "punch_zoom": false,
     "grade": "",
     "ai_edit": {
       "enabled": true,
-      "_comment": "Optional local-AI edit pass: one call per clip writes a clearer caption and hook and drops filler sentences (the chosen window never changes). Any invalid answer leaves the deterministic edit untouched. Turn it on in the dashboard AI card; uses ai.base_url/model and the 'edit' task pin."
+      "allow_middle_cuts": false,
+      "_comment": "Optional local-AI edit pass: one call per clip writes a clearer caption and hook and drops filler sentences (the chosen window never changes). By default it may only trim the END of a clip: allow_middle_cuts=true lets it lift lines out of the middle, which splices two parts of a conversation together. Any invalid answer leaves the deterministic edit untouched. Turn it on in the dashboard AI card; uses ai.base_url/model and the 'edit' task pin."
     },
     "_comment_grade": "Color grade preset applied to the edit: '', 'warm', 'cool', 'pop', 'mono', 'cinema'. Manual re-cuts in the dashboard can pick their own per clip.",
-    "watermark": "@YourPage",
+    "watermark": "",
     "subtitles": {
       "enabled": true,
       "_comment": "Requires: pip install -r requirements-subtitles.txt (uses faster-whisper, needs some CPU/RAM)"
@@ -241,7 +250,7 @@
       "_comment": "Optional background bed: set path to any mp3/wav file (loops under the video + voiceover). volume 0.0-1.0; 0.15 keeps it under the speech. Empty path = off."
     },
     "sfx": {
-      "enabled": true,
+      "enabled": false,
       "dir": "assets/sfx",
       "whoosh_volume": 0.16,
       "pop_volume": 0.13,
@@ -250,7 +259,7 @@
     },
     "karaoke": {
       "enabled": true,
-      "style": "pop",
+      "style": "clean",
       "_comment": "Word-by-word highlight captions on highlight clips (Whisper word timestamps, karaoke fill). style 'pop' = big mid-screen lime pop-words (TikTok style); omit or use 'plain' for the classic bottom-bar look. Optional overrides: fontsize, margin_v, primary, secondary (ASS hex colours like &H0000F0FF)."
     },
     "whisper": {
@@ -263,6 +272,23 @@
       "fps": 4,
       "weight": 3,
       "_comment": "Prefer windows where the picture moves, not only where the words land: a transcript cannot tell a chase from two people at a table. The source is sampled at `fps` on a 160 px copy and each window is compared with the source's own median motion, so `weight` is the most points a very busy window can add."
+    },
+    "framing": {
+      "enabled": true,
+      "mode": "auto",
+      "_comment": "Subject-aware vertical framing instead of a blind centre crop. auto: a 9:16 window follows the faces and is re-aimed only on shot cuts (so the move hides behind the cut); if the people do not fit a vertical window, or the picture is too square (4:3 films), the whole frame is shown over a blurred copy of itself. Needs `pip install \"opencv-python-headless<4.11\"` for face tracking; without it the choice falls back to the picture's shape. mode can be forced: crop | blur_fit | center."
+    },
+    "look": {
+      "punch_zoom": false,
+      "hook_seconds": 3.2,
+      "jump_cut_gap": {"default": 0.55, "movie": 99, "series": 99, "sitcom": 99, "comedy": 99, "action": 99},
+      "_comment": "Finish. punch_zoom: false = locked frame (default), \"slow\" = one gentle push-in per clip, true = the old hard zoom every ~2 s (reads as automated). hook_seconds: how long the hook title stays on screen. jump_cut_gap: pauses longer than this many seconds are cut out; 99 = keep the natural rhythm (drama and comedy lose their timing when every pause is trimmed), 0.55 = tight talk-show pacing."
+    },
+    "understanding": {
+      "enabled": true,
+      "start_threshold": 1.0,
+      "max_back_lines": 4,
+      "_comment": "Thought-aware clip windows (no model needed). Clips start where a new thought begins and end where one finishes, instead of being tiled from the start of each speech run. If a clip would open on a connective ('and that is why...'), an unanswered reply or a pronoun with no referent, up to max_back_lines earlier lines are pulled in as setup. start_threshold: lower = more candidate starts. Set enabled=false to return to the old tiling."
     },
     "scene_snap": {
       "enabled": true,

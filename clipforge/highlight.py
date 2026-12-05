@@ -99,7 +99,7 @@ def laughter_peaks(src: str, floor_rise_db: float = 0.0) -> list[dict]:
 
 # Bump when split_sentences changes shape, so old caches are ignored rather
 # than silently feeding the scorer fields it no longer expects.
-ASR_CACHE_VERSION = 1
+ASR_CACHE_VERSION = 2   # v2: sentence times come from word times, not an equal split
 
 
 def _transcript_key(src: str, size: str, compute: str, opts: dict) -> str:
@@ -180,32 +180,77 @@ def _record_impact(path, rec: dict) -> None:
         print(f"[ai] could not record impact: {e}")
 
 
+def _assign_words(pieces: list[str], words: list) -> list[list]:
+    """Hand each sentence the words it was actually spoken with.
+
+    Whisper gives one word list per *segment*, and a segment can hold several
+    sentences. The old code dealt the words out in equal-sized piles, so a
+    two-word "Yes." next to a long sentence took the long sentence's first
+    words, and every later boundary drifted by seconds. Counting the words each
+    sentence's text really contains puts the boundaries where the speech is.
+    """
+    if not words:
+        return [[] for _ in pieces]
+    counts = [max(1, len(p.split())) for p in pieces]
+    total, n = sum(counts), len(words)
+    out, pos, cum = [], 0, 0
+    for c in counts:
+        cum += c
+        # exact when token counts agree; proportional when they do not
+        # (numerals, hyphenation) so the last sentence still gets its words
+        end = pos + c if n == total else round(n * cum / total)
+        out.append(words[pos:end])
+        pos = end
+    return out
+
+
+LEAD_PAD, TAIL_PAD = 0.12, 0.20   # Whisper word times run a touch tight
+
+
 def split_sentences(segments) -> list[dict]:
-    """Flatten whisper segments into sentence records with timing (and optional word timings)."""
+    """Flatten whisper segments into sentence records with timing (and optional word timings).
+
+    With word timestamps a sentence starts at its own first word and ends at its
+    own last word. Without them the segment's span is shared out in proportion
+    to how many words each sentence has (not equally), which is the best a
+    transcript without word times can do.
+    """
     sents = []
     for seg in segments:
         words = [w for w in (getattr(seg, "words", None) or [])]
-        # equal-share the segment window across its sentences (pieces share seg.start/end)
         pieces = [p.strip() for p in re.split(r"(?<=[.!?])\s+", seg.text.strip()) if p.strip()]
         if not pieces:
             continue
-        seg_n = len(pieces)
+        piece_words = _assign_words(pieces, words)
+        counts = [max(1, len(p.split())) for p in pieces]
+        total = sum(counts)
         span = max(0.3, seg.end - seg.start)
-        piece_dur = span / seg_n
-        stride = (len(words) / seg_n) if words else 0.0
+        done = 0
         for k, piece in enumerate(pieces):
-            pw = words[int(k * stride):int((k + 1) * stride)] if words else []
+            pw = piece_words[k]
+            if pw:
+                floor = sents[-1]["end"] if sents and k else 0.0
+                start = max(floor, pw[0].start - LEAD_PAD, 0.0)
+                end = pw[-1].end + TAIL_PAD
+                if k + 1 < len(pieces) and piece_words[k + 1]:
+                    end = min(end, piece_words[k + 1][0].start)   # never into the next line
+                end = max(start + 0.3, end)
+            else:
+                start = seg.start + span * done / total
+                end = seg.start + span * (done + counts[k]) / total
+                end = seg.end if k == len(pieces) - 1 else min(seg.end, end)
+            done += counts[k]
             sents.append({
                 "text": piece,
-                "start": seg.start + k * piece_dur,
-                "end": seg.end if seg_n == 1 else min(seg.end, seg.start + (k + 1) * piece_dur),
+                "start": start,
+                "end": end,
                 "words": len(piece.split()),
                 "wts": [(w.word.strip(), w.start, w.end) for w in pw],
             })
     # spread segment duration across its sentences for pace estimation
     for i, s in enumerate(sents):
         next_start = sents[i + 1]["start"] if i + 1 < len(sents) else s["end"]
-        s["dur"] = max(0.6, next_start - s["start"] if next_start > s["start"] else s["dur"] if "dur" in s else 1.0)
+        s["dur"] = max(0.6, next_start - s["start"] if next_start > s["start"] else s["end"] - s["start"])
     return sents
 
 
@@ -416,9 +461,12 @@ def _karaoke_ass(sents: list[dict], path: Path, style: dict | None = None) -> bo
     """
     style = style or {}
     pop = style.get("style") == "pop"
-    fontsize = int(style.get("fontsize", 76 if pop else 64))
-    margin_v = int(style.get("margin_v", 560 if pop else 180))
-    primary = style.get("primary", "&H0000F0FF" if pop else "&H0005F5FF")  # lime pop
+    clean = style.get("style") == "clean"
+    fontsize = int(style.get("fontsize", 76 if pop else 58 if clean else 64))
+    # 'clean' sits in the lower third but above the platform buttons/caption zone
+    margin_v = int(style.get("margin_v", 560 if pop else 400 if clean else 180))
+    primary = style.get("primary", "&H0000F0FF" if pop else
+                        "&H00FFFFFF" if clean else "&H0005F5FF")  # lime pop
     secondary = style.get("secondary", "&H01FFFFFF")
     header = ("".join(_KASS_HEADER.splitlines(True)[:4]) +
               f"\n[V4+ Styles]\n"
@@ -430,6 +478,11 @@ def _karaoke_ass(sents: list[dict], path: Path, style: dict | None = None) -> bo
     for s in sents:
         wts = s.get("wts") or []
         if not wts:
+            continue
+        if clean:
+            for chunk in clean_chunks(wts):
+                rows.append(f"Dialogue: 0,{_ass_t(chunk[0][1])},{_ass_t(chunk[-1][2])},K,,0,0,0,,"
+                            f"{{\\fad(60,60)}}{' '.join(w.strip() for w, _a, _b in chunk)}")
             continue
         if pop:
             # 1-3 words at a time, each chunk popping in: reads at thumb speed
@@ -461,6 +514,45 @@ def _karaoke_ass(sents: list[dict], path: Path, style: dict | None = None) -> bo
         return False
     path.write_text(header + "\n" + "\n".join(rows) + "\n", encoding="utf-8")
     return True
+
+
+HANGERS = frozenset({"a", "an", "the", "of", "to", "in", "on", "at", "for", "with", "and",
+                     "but", "or", "was", "is", "are", "were", "that", "his", "her", "their",
+                     "my", "your", "our", "its", "by", "from", "as", "if", "so", "than"})
+
+
+def clean_chunks(wts: list, max_words: int = 5, max_seconds: float = 2.2,
+                 gap: float = 0.35, max_chars: int = 30) -> list[list]:
+    """Break timed words into subtitle-sized phrases the way an editor would.
+
+    A phrase ends after sentence punctuation, after a comma once it is long
+    enough to read, at a pause, or when it would grow too wide for the screen.
+    It never ends on a word that needs the next one ("the", "was", "and"), which
+    is carried over instead: a caption that splits "was / fired" is one of the
+    quickest tells of auto-generated subtitles.
+    """
+    chunks, cur = [], []
+    for k, w in enumerate(wts):
+        cur.append(w)
+        word = w[0].strip()
+        nxt = wts[k + 1] if k + 1 < len(wts) else None
+        hard = (nxt is None or word.endswith((".", "!", "?", "…"))
+                or (word.endswith((",", ";", ":")) and len(cur) >= 2)
+                or nxt[1] - w[2] >= gap)
+        soft = (len(cur) >= max_words or w[2] - cur[0][1] >= max_seconds
+                or len(" ".join(x[0].strip() for x in cur + [nxt])) > max_chars if nxt else False)
+        if hard or soft:
+            if (not hard and len(cur) > 1
+                    and word.lower().strip(",.;:!?") in HANGERS):
+                carry = cur.pop()
+                chunks.append(cur)
+                cur = [carry]
+                continue
+            chunks.append(cur)
+            cur = []
+    if cur:
+        chunks.append(cur)
+    return chunks
 
 
 def _ass_t(t: float) -> str:
@@ -538,14 +630,21 @@ def _span_expr(keep: list[tuple[float, float]], offset: float) -> str:
 
 
 def ai_keep_sentences(sents: list[dict], keep: list[int],
-                      min_span: float = 0.0) -> list[dict]:
+                      min_span: float = 0.0, contiguous: bool = False) -> list[dict]:
     """The AI's kept lines, unless that would cut the clip below its minimum.
 
     The model may drop filler, but a 60s+ clip must not turn into a 17s one:
     when the kept lines span less than `min_span` (usually 90% of the
     configured minimum), the deterministic window is kept intact instead.
+
+    `contiguous` lets the model trim the ends of the clip but not lift lines out
+    of the middle. A dropped middle line splices two parts of a conversation
+    together, which is how a clip ends up answering a question nobody asked.
     """
     chosen = [sents[i] for i in keep if 0 <= i < len(sents)]
+    if contiguous and chosen:
+        lo, hi = min(keep), max(keep)
+        chosen = [s for k, s in enumerate(sents) if lo <= k <= hi]
     if len(chosen) < 2:
         return sents
     if min_span and chosen[-1]["end"] - chosen[0]["start"] < min_span:
@@ -558,7 +657,9 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
              retention: str | None = None, music: dict | None = None,
              ass_karaoke: dict | None = None, effects: dict | None = None,
              kinetic: dict | None = None, sfx: dict | None = None,
-             protect: list[tuple[float, float]] | None = None) -> tuple[bool, str]:
+             protect: list[tuple[float, float]] | None = None,
+             framing: dict | None = None,
+             look: dict | None = None) -> tuple[bool, str]:
     if which("ffmpeg") is None:
         return False, "ffmpeg not installed"
     capfile = Path(out).with_suffix(".txt")
@@ -567,7 +668,9 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
     # --- kinetic pass: jump-cut the dead air, punch in on every kept line -----
     kin = kinetic or {}
     speech = [(float(a), float(b)) for a, b in (kin.get("speech") or [])]
-    keep = keep_intervals(speech, start, start + dur, protect=protect) if speech else []
+    lk = look or {}
+    keep = keep_intervals(speech, start, start + dur, gap=float(kin.get("gap", HARD_GAP)),
+                          protect=protect) if speech else []
     if keep and sum(b - a for a, b in keep) > dur - 0.35:
         keep = []            # nothing actually dropped -> leave the clip intact
     sel = _span_expr(keep, start) if len(keep) > 1 else ""
@@ -589,16 +692,27 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
         if shifted:
             use_karaoke = _karaoke_ass(shifted, ass_file,
                                        style=ass_karaoke.get("style") or {})
-    vf = [
-        "crop=ih*9/16:ih", "scale=1080:1920",
-    ]
+    if framing:
+        from . import framing as _frm
+        vf = _frm.filters(framing)
+    else:
+        vf = ["crop=ih*9/16:ih", "scale=1080:1920"]
     if sel:
         vf.append("select='" + sel + "'")
         vf.append("setpts=N/FRAME_RATE/TB")
     # Punch-ins: a hard 9% step in, held ~0.4 s, every ~2 s. zoompan only sees
     # frame counters (`on`), not `t`, so the cadence is counted, not timed.
     # Around two visual changes a second is the pace short-form retention wants.
-    if kin.get("punch_zoom", True):
+    #   False   no zoom (default): a locked frame is what most professional
+    #           short-form edits are, and a constant jolt reads as automated
+    #   "slow"  one gentle push-in across the clip
+    #   True    the old hard step every ~2 s
+    pz = kin.get("punch_zoom", lk.get("punch_zoom", False))
+    if pz == "slow":
+        z = f"min(1+0.05*on/{max(1, int(out_dur * 30))},1.05)"
+        vf.append(f"zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                  f"d=1:s=1080x1920:fps=30")
+    elif pz:
         z = r"1.04+0.09*gt(mod(on\,60)\,48)"
         vf.append(f"zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
                   f"d=1:s=1080x1920:fps=30")
@@ -614,9 +728,11 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
     if hook_text:
         hookfile = Path(out).with_suffix(".hooktxt")
         hookfile.write_text("\n".join(textwrap.wrap(hook_text, width=26)[:3]), encoding="utf-8")
+        # a title card, not a permanent banner: it leaves once it has been read
+        hold = float(lk.get("hook_seconds", 3.2))
         vf.append("drawtext=textfile='" + hookfile.as_posix() + "':fontcolor=white:fontsize=40:"
                   "expansion=none:line_spacing=12:box=1:boxcolor=black@0.55:boxborderw=14:"
-                  "x=(w-text_w)/2:y=96")
+                  f"x=(w-text_w)/2:y=96:enable=lt(t\\,{hold:.2f})")
     if retention:
         retfile = Path(out).with_suffix(".rettxt")
         retfile.write_text(retention, encoding="utf-8")
@@ -633,7 +749,7 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
         g = grade_filter(fx.get("grade") or "")
         if g:
             plain.append(g)
-        if fx.get("zoom") and not kin.get("punch_zoom", True):
+        if fx.get("zoom") and not pz:
             plain.append("zoompan=z='min(1+0.08*on/450,1.08)':"
                          "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=30")
     vf = plain + [v.replace(":", "\\:").replace("'", "\\'") for v in esc]
@@ -685,11 +801,24 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
     # the peaks: platforms reject or duck anything hotter than about -1 dBTP.
     loud = ("acompressor=threshold=-26dB:ratio=4:attack=8:release=180:makeup=6dB,"
             "loudnorm=I=-14:TP=-2:LRA=11,alimiter=limit=0.70:level=0")
+    # a hard start and stop clicks and gives the cut away; a few frames of fade
+    # is what an editor's export has
+    fade_out = min(0.3, max(0.05, out_dur / 4))
+    loud += (f",afade=t=in:st=0:d=0.06,"
+             f"afade=t=out:st={max(0.0, out_dur - fade_out):.3f}:d={fade_out:.3f}")
     if vo_idx >= 0 or music_idx >= 0 or sfx_idx >= 0:
         parts = ["[0:v]" + ",".join(vf) + "[v]"]
         labels = []
         if has_audio:
-            parts.append("[0:a]volume=0.8," + acut + "anull[a0]")
+            # The hook voiceover starts at 0.35 s. Played over the dialogue at
+            # full level the viewer hears two people at once and neither is
+            # understood, so the source dips while the voice is speaking.
+            duck = ""
+            if vo_idx >= 0:
+                from .edit import probe_duration as _pd
+                vo_end = 0.35 + max(0.0, _pd(vo_path))
+                duck = f"volume=0.22:enable='lt(t\\,{vo_end:.2f})',"
+            parts.append("[0:a]volume=0.8," + acut + duck + "anull[a0]")
             labels.append("[a0]")
         if vo_idx >= 0:
             parts.append(f"[{vo_idx}:a]adelay=350|350,volume=1.2[a1]")
@@ -856,13 +985,23 @@ def same_story(a: str, b: str, overlap: float = 0.7) -> bool:
 def _genre_windows(sents: list[dict], genre: str, src: str,
                    min_seconds: float = MIN_CLIP_SECONDS,
                    max_seconds: float = MAX_CLIP_SECONDS,
-                   laughs: list[dict] | None = None) -> tuple[list[list[dict]], str]:
+                   laughs: list[dict] | None = None,
+                   smart: dict | None = None,
+                   cuts: list[float] | None = None) -> tuple[list[list[dict]], str]:
     """Genre-aware window generation + scoring note.
 
     `laughs` lets the caller pass one shared laughter scan instead of every
     genre branch paying for its own (it decodes the whole source).
     """
     general_windows, pace_avg = find_windows(sents, min_seconds, max_seconds)
+    if smart is not None:
+        # thought-aware candidates replace the blind tiling; if they find
+        # nothing (a very short source) the old windows still apply
+        from . import understand
+        better, pace = understand.candidate_windows(sents, min_seconds, max_seconds,
+                                                    smart, cuts=cuts)
+        if better:
+            general_windows, pace_avg = better, pace
     notes: dict = {}
     if genre == "sitcom":
         laughs = laughter_peaks(src) if laughs is None else laughs
@@ -925,6 +1064,9 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
                     ai_brief: str | None = None,
                     ai_cache_path=None,
                     motion_cfg: dict | None = None,
+                    understand_cfg: dict | None = None,
+                    framing_cfg: dict | None = None,
+                    look_cfg: dict | None = None,
                     whisper_cfg: dict | None = None,
                     cache_dir: str | None = None,
                     min_seconds: float = MIN_CLIP_SECONDS,
@@ -989,22 +1131,33 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
         return []
     n_sents = len(sents)                # the loop below rebinds `sents`
 
+    transcript = sents                  # full transcript, for context around a clip
     laughs = laughter_peaks(src) if genre in ("sitcom", "auto") else None
-    windows, pace_avg = _genre_windows(sents, genre, src, min_seconds, max_seconds,
-                                       laughs=laughs)
+    from . import understand
+    ucfg = understand.settings(understand_cfg)
     # Motion: prefer the window where something is happening on screen. One
-    # decode for the whole source, scored against its own median.
+    # decode for the whole source, scored against its own median. It is read
+    # before the windows are built because its spikes are also the shot cuts
+    # that tell the window builder where a scene begins.
     mot = motion_cfg or {}
-    if windows and mot.get("enabled", True):
-        curve = motion_curve(src, float(mot.get("fps", MOTION_FPS)))
-        if curve:
-            weight = float(mot.get("weight", 3.0))
-            for win in windows:
-                b = motion_bonus(curve, win[0]["start"], win[-1]["end"], weight)
-                if b:
-                    win[0]["_motion"] = b
+    curve = motion_curve(src, float(mot.get("fps", MOTION_FPS))) if mot.get("enabled", True) else []
+    windows, pace_avg = _genre_windows(sents, genre, src, min_seconds, max_seconds,
+                                       laughs=laughs,
+                                       smart=ucfg if ucfg.get("enabled") else None,
+                                       cuts=understand.cuts_from_curve(curve) if curve else None)
+    if windows and curve:
+        weight = float(mot.get("weight", 3.0))
+        for win in windows:
+            b = motion_bonus(curve, win[0]["start"], win[-1]["end"], weight)
+            if b and isinstance(win, understand.Window):
+                win.motion = b          # on the window: overlapping windows share sentences
+            elif b:
+                win[0]["_motion"] = b
     scored = sorted(
-        [{"sents": w, "score": score_window(w, pace_avg)} for w in windows],
+        [{"sents": w, "score": round(score_window(w, pace_avg)
+                                     + float(getattr(w, "shape", 0.0))
+                                     + float(getattr(w, "motion", 0.0)), 2)}
+         for w in windows],
         key=lambda x: -x["score"],
     )
     # An LLM only re-ranks what the heuristics already surfaced, and never more
@@ -1042,6 +1195,12 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
     n = 0
     recent = [h for h in (recent_hooks or []) if h]
     last_voice = None
+    from . import judge
+    jcfg = judge.settings(ai_cfg)
+    judging = judge.active(ai_cfg)
+    pos = {id(s): k for k, s in enumerate(transcript)}
+    reviews, rejected, trimmed = 0, [], 0
+    why_judge: dict = {}
     for item in scored:
         if n >= max_clips or item["score"] < min_score:
             break
@@ -1057,6 +1216,32 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
         window_text = " ".join(s["text"] for s in sents)
         if any(same_story(window_text, t) for t in taken_text):
             continue  # the same narration already carries another clip
+        verdict = None
+        frame = understand.describe(sents)
+        if judging and reviews < int(jcfg.get("max_reviews") or 0):
+            k0, k1 = pos.get(id(sents[0]), 0), pos.get(id(sents[-1]), len(transcript) - 1)
+            reviews += 1
+            verdict = judge.review(
+                ai_cfg, [s["text"] for s in sents],
+                before=[s["text"] for s in transcript[max(0, k0 - 6):k0]],
+                after=[s["text"] for s in transcript[k1 + 1:k1 + 4]],
+                title=source_title, genre=genre, why=why_judge,
+                cache_path=ai_cache_path)
+            keep_it, reason = judge.accept(verdict, float(jcfg.get("min_score") or 0))
+            if not keep_it:
+                rejected.append({"start": round(start, 1), "reason": reason})
+                print(f"[judge] rejected clip at {start:.0f}s — {reason}")
+                continue
+            if verdict and jcfg.get("allow_trim") and (verdict["first"] or verdict["last"] < len(sents) - 1):
+                cut = sents[verdict["first"]:verdict["last"] + 1]
+                if cut and cut[-1]["end"] - cut[0]["start"] >= min_seconds:
+                    sents = cut          # only when the trimmed clip is still long enough
+                    start, end = sents[0]["start"], sents[-1]["end"]
+                    dur = min(max_seconds, end - start)
+                    clip_end = start + dur
+                    window_text = " ".join(s["text"] for s in sents)
+                    frame = {**frame, "trimmed_by_review": True}
+                    trimmed += 1
         taken.append((start, clip_end))
         taken_text.append(window_text)
         # open on the incoming shot and close on the outgoing one, never inward
@@ -1083,7 +1268,9 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
             if ai_plan:
                 caption_text = ai_plan.get("caption") or caption_text
                 keep = [i for i in (ai_plan.get("keep") or []) if 0 <= i < len(sents)]
-                edit_sents = ai_keep_sentences(sents, keep, min_span=min_seconds * 0.9)
+                edit_sents = ai_keep_sentences(
+                    sents, keep, min_span=min_seconds * 0.9,
+                    contiguous=not (ai_edit_cfg or {}).get("allow_middle_cuts", False))
                 edited_by_ai.append(ai_plan)
         ai_copy = None
         ai_copy_variants: list[dict] = []
@@ -1107,19 +1294,39 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
             if ai_plan and ai_plan.get("hook"):
                 hook_text = ai_plan["hook"]
                 picked = {"template": "ai", "text": hook_text}
-            else:
+            elif not hook_cfg.get("only_ai_hooks"):
                 hook_text = H.make_hook(H.templates_for(hook_cfg, genre), title=source_title,
                                         first_text=sents[0]["text"], recent=recent,
                                         genre=genre, weights=hook_weights, record=picked)
-            recent.append(hook_text)
-            last_voice = H.pick_voice(H.voices_for(hook_cfg), last_voice)
-            vo = H.synth(hook_text, str(Path(out).with_suffix(".vo.mp3")),
-                         last_voice)
+            # only_ai_hooks: a hook written for THIS clip, or none. A stock line
+            # ("You won't guess what X just did...") over footage that did nothing
+            # of the kind is what makes a channel read as automated
+            if hook_text:
+                recent.append(hook_text)
+                last_voice = H.pick_voice(H.voices_for(hook_cfg), last_voice)
+                vo = H.synth(hook_text, str(Path(out).with_suffix(".vo.mp3")),
+                             last_voice)
+        # Reframe for THIS stretch: follow the faces, re-aimed only on shot cuts
+        fr_plan = None
+        if (framing_cfg or {}).get("enabled", True):
+            from . import framing as FR
+            try:
+                fr_plan = FR.plan(src, start, dur,
+                                  cuts=scene_cuts(src, 0.35, ss=max(0.0, start - 0.2),
+                                                  t=dur + 0.4),
+                                  cfg=framing_cfg)
+            except Exception as e:      # framing must never stop a render
+                print(f"[frame] skipped: {e}")
+            if fr_plan:
+                print(f"[frame] clip at {start:.0f}s: {FR.describe(fr_plan)}")
+        # Drama keeps its natural pauses; talk and reaction content is tightened
+        jc = (look_cfg or {}).get("jump_cut_gap") or {}
+        gap = float(jc.get(genre, jc.get("default", HARD_GAP)))
         ok, err = cut_clip(src, start, dur, caption_text, out,
                            hook_text=hook_text, vo_path=vo, retention=hook_ret,
-                           music=music,
+                           music=music, framing=fr_plan, look=look_cfg,
                            kinetic={"speech": [(s["start"], s["end"]) for s in edit_sents],
-                                    "offset": start},
+                                    "offset": start, "gap": gap},
                            sfx=sfx_cfg, protect=protect,
                            ass_karaoke=({"sents": edit_sents, "offset": start,
                                          "style": karaoke_cfg} if want_karaoke else None))
@@ -1142,12 +1349,17 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
             "voice": last_voice, "ai_edit": ai_plan, "ai_copy": ai_copy,
             "ai_copy_variants": ai_copy_variants,
             "ai_copy_context": copy_context if ai_copy_variants else "",
+            "framing": {**frame, "reframe": FR.describe(fr_plan) if fr_plan else None}
+            if fr_plan else frame,
+            "review": verdict,
         })
     _record_impact(Path(out_dir).parent / "impact.jsonl", {
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "source": Path(src).name, "genre": genre,
         "asr": {"model": size, "cached": cached, "lines": n_sents},
         "ai": impact_ai, "clips": len(results),
+        "judge": ({"reviewed": reviews, "rejected": rejected, "trimmed": trimmed,
+                   "model": why_judge.get("model")} if judging else None),
         "ai_edit": ({"clips": len(edited_by_ai),
                      "models": sorted({p.get("model") for p in edited_by_ai if p.get("model")})}
                     if edited_by_ai else None),

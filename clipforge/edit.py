@@ -38,16 +38,34 @@ def edit_video(cfg: dict, src: str, out_name: str, srt: str | None = None,
     # fit its output size, so a 16:9 source fed straight in came out squashed
     # instead of centre-cropped.
     if ecfg.get("vertical"):
+        # Frame for the subject, not the middle of the picture: follow faces,
+        # or show a square (4:3) frame whole over a blurred copy of itself.
+        plan = None
+        fcfg = ecfg.get("framing") or {}
+        if fcfg.get("enabled", True):
+            try:
+                from . import framing as FR
+                from .highlight import scene_cuts
+                dur = probe_duration(src)
+                if dur > 0:
+                    plan = FR.plan(src, 0.0, dur, cuts=scene_cuts(src, 0.35), cfg=fcfg)
+                    print(f"[frame] {Path(src).name}: {FR.describe(plan)}")
+            except Exception as e:           # framing must never stop an edit
+                print(f"[frame] skipped: {e}")
+                plan = None
+        if plan:
+            vf.extend(FR.filters(plan, fcfg))
+        else:
+            vf.append("crop=ih*9/16:ih")
+            vf.append(f"scale={W}:{H}:flags=lanczos")
+        vf.append("setsar=1")
+        # A locked frame unless asked for: a gentle push-in ("slow"/true) is the
+        # only move that reads as intentional on a short clip.
         if ecfg.get("punch_zoom"):
             zoom = "min(1+0.08*on/450,1.08)"  # slow punch-in over ~15s
-        else:
-            zoom = "1"
-        vf.append("crop=ih*9/16:ih")
-        vf.append(f"scale={W}:{H}:flags=lanczos")
-        vf.append("setsar=1")
-        vf.append(
-            f"zoompan=z='{zoom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps=30"
-        )
+            vf.append(
+                f"zoompan=z='{zoom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps=30"
+            )
         vf.append("eq=contrast=1.05:saturation=1.08")
         g = grade_filter(ecfg.get("grade") or "")
         if g:
@@ -65,9 +83,10 @@ def edit_video(cfg: dict, src: str, out_name: str, srt: str | None = None,
     # attention/retention overlays: hook line at top, small retention line bottom-left
     if hook_text:
         _textfile(Path(out).with_suffix(".hooktxt"), hook_text)
+        hold = float((ecfg.get("look") or {}).get("hook_seconds", 3.2))
         vf.append("drawtext=textfile='" + Path(out).with_suffix(".hooktxt").as_posix() +
                   "':fontcolor=white:fontsize=42:expansion=none:box=1:boxcolor=black@0.55:"
-                  "boxborderw=14:line_spacing=14:x=(w-text_w)/2:y=96")
+                  f"boxborderw=14:line_spacing=14:x=(w-text_w)/2:y=96:enable=lt(t\\,{hold:.2f})")
     if retention:
         _textfile(Path(out).with_suffix(".rettxt"), retention)
         vf.append("drawtext=textfile='" + Path(out).with_suffix(".rettxt").as_posix() +

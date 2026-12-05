@@ -1,0 +1,5 @@
+# Optional: face-aware vertical framing (python main.py ... uses it automatically when present).
+# Without it ClipForge still reframes by the picture's shape (blurred fit for 4:3, centre crop for 16:9).
+# Pinned below 4.11: OpenCV 5 stopped bundling the face-detector data this relies on.
+opencv-python-headless>=4.8,<4.11
+numpy>=1.24

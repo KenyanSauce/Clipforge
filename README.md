@@ -26,6 +26,12 @@ clipforge/
   locking.py         cross-process posting lock (no double posts)
   fetch.py           yt-dlp whitelist + Pexels/Pixabay stock
   highlight.py       one long video → its best 62–95 s moments (heuristics; optional LLM re-rank)
+  framing.py         subject-aware 9:16 framing: follows faces (re-aimed only on shot cuts), blurred-fit for
+                     frames that will not fit a vertical window (optional: requirements-framing.txt)
+  understand.py      where a thought starts/ends: pauses, finished sentences, shot cuts; pulls in
+                     setup lines when a clip would open on "And that's why…" / "He drove away…"
+  judge.py           optional LLM "viewer": reads the whole clip + surrounding lines, rejects or
+                     trims clips a stranger could not follow (config: ai.judge)
   bench.py           measures this machine's real transcription speed (doctor reads it)
   edit.py            9:16 crop, punch-in zoom, watermark (ffmpeg)
   subtitles.py       optional burned-in captions (faster-whisper)
