@@ -259,7 +259,7 @@ def download_youtube_downloadable(cfg: dict, item: dict) -> str | None:
     import yt_dlp
 
     raw_dir = Path(cfg["_paths"]["raw"])
-    fmt = "bv*[height<=720]+ba/b[height<=720]/mp4[pheight<=720]/mp4"
+    fmt = "bv*[height<=720]+ba/b[height<=720]/mp4[height<=720]/mp4"
     opts = {
         "quiet": True,
         "no_warnings": True,
