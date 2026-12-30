@@ -98,7 +98,15 @@ jobs:
 
       - name: Restore YouTube auth token
         if: env.YOUTUBE_TOKEN_DATA != ''
-        run: mkdir -p secrets && echo "$YOUTUBE_TOKEN_DATA" > secrets/token_youtube.json
+        run: |
+          mkdir -p secrets
+          printf '%s' "$YOUTUBE_TOKEN_DATA" > secrets/token_youtube.json
+          # The whitelisted sources route to the DailySync channel, whose
+          # token lives in its own per-account file.
+          printf '%s' "$YOUTUBE_TOKEN_DATA" > secrets/token_youtube_dailysync.json
+          cat > secrets/accounts.json <<'JSON'
+          {"youtube":[{"id":"default","label":"Primary","enabled":false},{"id":"dailysync","label":"DailySync","enabled":true}]}
+          JSON
 
       - name: Point alerts at the webhook secret
         if: env.CLIPFORGE_ALERTS_WEBHOOK != ''
