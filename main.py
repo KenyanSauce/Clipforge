@@ -1477,6 +1477,29 @@ def main() -> int:
                     default="rank",
                     help="which task to compare (default: ranking)")
     md.add_argument("--config", default=None)
+    te = sub.add_parser("edit-trial", help="trial editing branch: edit one video with local tools; never posts")
+    te.add_argument("source", nargs="?", help="video file: ClipForge clip, Blender render, MiniMax output, or any local video")
+    te.add_argument("--model", default=None,
+                    help="auto (default) or an installed local model name for all trial AI tasks")
+    te.add_argument("--task-model", action="append", default=[], metavar="TASK=MODEL",
+                    help="override one task, e.g. caption=auto or edit_plan=qwen2.5-coder:14b")
+    te.add_argument("--style", choices=["clean", "punchy", "cinematic", "warm"], default="clean",
+                    help="preset look and fallback edit plan (default clean)")
+    te.add_argument("--size", type=int, choices=[720, 1080], default=None,
+                    help="preview height: 720 (default, lighter) or 1080")
+    te.add_argument("--max-seconds", type=float, default=None,
+                    help="cap the trial length (default 25; 0 = whole clip)")
+    te.add_argument("--threads", type=int, default=None,
+                    help="FFmpeg threads (default 2, keeps the PC responsive)")
+    te.add_argument("--hook", default="", help="own short hook text; skips the caption AI call")
+    te.add_argument("--caption", default="", help="own caption text")
+    te.add_argument("--notes", default="", help="short facts for the AI (e.g. what the clip shows)")
+    te.add_argument("--no-ai", action="store_true", help="skip local AI and use the style preset")
+    te.add_argument("--no-text", action="store_true", help="do not draw hook/caption text")
+    te.add_argument("--out-dir", default=None, help="output folder (default data/trial_edit)")
+    te.add_argument("--list-models", action="store_true",
+                    help="show installed local models, routed picks, and edit tools; changes nothing")
+    te.add_argument("--config", default=None)
     ts = sub.add_parser("transcribe", help="re-transcribe one downloaded source with a chosen model")
     ts.add_argument("source", help="downloaded file name (or a local path) to re-hear")
     ts.add_argument("--model", default=None,
@@ -1711,6 +1734,24 @@ def main() -> int:
         print("[models] * = configured · > = auto pick · + = task pin. "
               "Pick one in the dashboard (AI card) or set ai.model in config.json")
         return 0
+    if args.cmd == "edit-trial":
+        from clipforge import trial_edit
+        if args.list_models:
+            return trial_edit.print_inventory(cfg)
+        if not args.source:
+            print("[trial-edit] give a video file, or use --list-models")
+            return 2
+        try:
+            task_models = trial_edit.parse_task_models(args.task_model)
+        except ValueError as e:
+            print(f"[trial-edit] {e}")
+            return 2
+        return trial_edit.run_trial(
+            cfg, args.source, style=args.style, model=args.model,
+            task_models=task_models, size=args.size,
+            max_seconds=args.max_seconds, threads=args.threads,
+            out_dir=args.out_dir, no_ai=args.no_ai, no_text=args.no_text,
+            hook=args.hook, caption=args.caption, notes=args.notes)
     if args.cmd == "transcribe":
         from clipforge import bench
         from clipforge.highlight import retranscribe

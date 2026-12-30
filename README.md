@@ -180,6 +180,50 @@ python main.py once --no-post
 Edits appear in `data/out/`, always 720×1280 with watermark, ready to inspect
 before you ever post one.
 
+## Trial editing branch (local only, no posting)
+
+`edit-trial` is the first trial editing flow. It takes any local video (a
+ClipForge clip, a Blender render, or a MiniMax output), cuts a short preview
+with FFmpeg, and never touches accounts, the post queue, or `data/state.json`.
+It uses only installed tools. It does not install editors or AI models.
+
+```bash
+# Show installed local chat models, which model each task would pick, and tools
+python main.py edit-trial --list-models
+
+# Edit one clip with auto model choice and the lighter 720p preview
+python main.py edit-trial data/out/yt_xxx/clip_01.mp4 --style punchy --max-seconds 25
+
+# Choose a model yourself, or override one task
+python main.py edit-trial clip.mp4 --model qwen2.5-coder:14b
+python main.py edit-trial clip.mp4 --task-model caption=auto --task-model edit_plan=qwen2.5-coder:14b
+
+# No model call at all, or full 1080p render
+python main.py edit-trial clip.mp4 --no-ai --hook "Your own hook"
+python main.py edit-trial clip.mp4 --size 1080 --max-seconds 0
+```
+
+Results go to `data/trial_edit/<clip>-<time>/trial.mp4`, with the chosen models,
+plan, and AI status in `plan.json`. Auto routing sends simple caption/plan work
+to the smallest suitable installed model (with thinking off when supported), and
+heavy coding work to the coder model. A stopped model or bad JSON falls back to
+the style preset, so the preview still renders. Defaults: 720p, 25 seconds,
+2 FFmpeg threads. You can also set defaults in `config.json`:
+
+```json
+"trial_edit": {
+  "size": 720,
+  "max_seconds": 25,
+  "threads": 2,
+  "ai": {"model": "auto", "tasks": {"caption": "auto", "edit_plan": "auto"}}
+}
+```
+
+FFmpeg is the automated trial editor. Blender is detected for manual 3D/sequence
+work. Kdenlive, Shotcut, GIMP, Krita, Natron, and DaVinci Resolve are reported if
+installed, but this trial does not install or drive them. DaVinci Resolve is
+avoided here because its free version is heavy on the GPU.
+
 ## Going fully automatic on GitHub (zero cost)
 
 1. Create a **public** repo, push this folder, push one empty branch
