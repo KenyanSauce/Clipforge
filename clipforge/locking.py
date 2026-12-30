@@ -76,6 +76,16 @@ def posting_lock(cfg: dict) -> FileLock:
     return FileLock(Path(cfg["_paths"]["data"]) / "posting.lock")
 
 
+def run_lock(cfg: dict) -> FileLock:
+    """The lock guarding a whole pipeline run (fetch/edit/post) for this data directory.
+
+    A dry run must not overlap an auto-pilot or review-window post: both hold
+    their own copy of state.json in memory, so the slower writer would erase the
+    other's post record and the same clip could publish twice.
+    """
+    return FileLock(Path(cfg["_paths"]["data"]) / "run.lock")
+
+
 def store_lock(path: str | Path) -> FileLock:
     """Blocking lock beside a JSON store (credentials, accounts, token meta).
 

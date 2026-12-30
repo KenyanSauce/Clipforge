@@ -287,6 +287,19 @@ def cmd_healthcheck(cfg: dict, alert: bool = True) -> int:
 
 def cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
              force: bool = False) -> int:
+    from clipforge.locking import run_lock
+    lock = run_lock(cfg)
+    if not lock.acquire():
+        print(f"[{ts()}] another ClipForge run is active — skipping this run")
+        return 0
+    try:
+        return _cmd_once(cfg, limit, do_post, max_posts=max_posts, force=force)
+    finally:
+        lock.release()
+
+
+def _cmd_once(cfg: dict, limit: int, do_post: bool, max_posts: int = 0,
+              force: bool = False) -> int:
     ensure_dirs(cfg)
     st = State(cfg["_paths"]["state"])
     max_edits = cfg["fetch"]["clips_per_run"]
@@ -739,6 +752,38 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
                   f"{mins} min window — ✓ one to post it now, or delete it to skip")
         pending = waiting
     post_cfg = cfg["post"]
+    # per-account limits: each platform can have several accounts, and a clip
+    # only ever goes to ONE of them (state.posted[platform] is a single flag),
+    # so accounts publish different clips instead of duplicating the same one.
+    default_caps = {p: _default_account_cap(post_cfg, p) for p in targets}
+    acct_rows = {p: accounts.accounts(p) for p in targets}
+    usable = {p: accounts.usable(p, acct_rows[p]) for p in targets}
+    used = _posted_today_by_account(st)
+
+    def _can_publish_now(key: str, item: dict) -> bool:
+        """Has at least one platform/account that could take this clip now?"""
+        for platform, want in routing.routes(cfg, item, targets).items():
+            if st.d[key].get("posted", {}).get(platform):
+                continue
+            if want:
+                acct = next((a for a in usable[platform] if a.get("id") == want), None)
+                if acct is None:
+                    continue
+                cap = accounts.quota(acct, default_caps[platform])
+                if cap > 0 and used.get(platform, {}).get(want, 0) >= cap:
+                    continue
+                return True
+            if any(accounts.accepts(a, item) for a in usable[platform]):
+                return True
+        return False
+
+    # A clip that is only waiting for a platform with no credentials (or one
+    # whose quota is full) must not consume today's budget or a release slot:
+    # otherwise held TikTok clips silently starve the YouTube ones behind them.
+    held_unready = [(k, v) for k, v in pending if not _can_publish_now(k, v)]
+    pending = [(k, v) for k, v in pending if _can_publish_now(k, v)]
+    if held_unready:
+        print(f"[{ts()}] holding {len(held_unready)} clip(s) with no ready destination")
     # release pacing: one slot per spacing window, plus a per-run ceiling
     if pacing:
         spacing = float(post_cfg.get("spacing_minutes", 0) or 0)
@@ -773,13 +818,6 @@ def _post_batch(cfg: dict, st: State, targets: list[str], pacing: bool = True,
     if hard_cap and hard_cap > 0 and len(pending) > hard_cap:
         print(f"[{ts()}] --max-posts {hard_cap}: holding {len(pending) - hard_cap} clip(s)")
         pending = pending[:hard_cap]
-    # per-account limits: each platform can have several accounts, and a clip
-    # only ever goes to ONE of them (state.posted[platform] is a single flag),
-    # so accounts publish different clips instead of duplicating the same one.
-    default_caps = {p: _default_account_cap(post_cfg, p) for p in targets}
-    acct_rows = {p: accounts.accounts(p) for p in targets}
-    usable = {p: accounts.usable(p, acct_rows[p]) for p in targets}
-    used = _posted_today_by_account(st)
     # measured A/B winners per platform, so a proven title stops splitting reach
     copy_perf = learn.copy_variant_report(st)
     # quality gate: hashes of what already went public, so a re-render of an old
@@ -954,6 +992,18 @@ def _post_results(cfg: dict, st: State, targets: list[str]) -> list[dict]:
 
 def cmd_post(cfg: dict) -> int:
     """Post now: everything pending (approved-only in manual publishing mode)."""
+    from clipforge.locking import run_lock
+    lock = run_lock(cfg)
+    if not lock.acquire():
+        print(f"[{ts()}] another ClipForge run is active — skipping this post pass")
+        return 0
+    try:
+        return _cmd_post(cfg)
+    finally:
+        lock.release()
+
+
+def _cmd_post(cfg: dict) -> int:
     ensure_dirs(cfg)
     st = State(cfg["_paths"]["state"])
     targets = [p for p, pc in cfg["post"].items() if isinstance(pc, dict) and pc.get("enabled")]
