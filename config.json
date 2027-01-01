@@ -393,5 +393,8 @@
     "client_secret": "",
     "_comment": "Optional, for `main.py trends`: Reddit blocks its anonymous JSON feed from many hosts (HTTP 403). Create a free 'web app' at reddit.com/prefs/apps, paste the id and secret here, and the trend scan reads the same hot list through the authenticated API instead. Empty = the scan reports Reddit as blocked and uses the other signals."
   },
-  "data_dir": "data"
+  "data_dir": "data",
+  "system": {
+    "enabled": false
+  }
 }

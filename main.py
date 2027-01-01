@@ -1483,8 +1483,11 @@ def main() -> int:
                     help="auto (default) or an installed local model name for all trial AI tasks")
     te.add_argument("--task-model", action="append", default=[], metavar="TASK=MODEL",
                     help="override one task, e.g. caption=auto or edit_plan=qwen2.5-coder:14b")
-    te.add_argument("--style", choices=["clean", "punchy", "cinematic", "warm"], default="clean",
-                    help="preset look and fallback edit plan (default clean)")
+    te.add_argument("--platform", default=None,
+                    choices=["youtube_shorts", "tiktok", "reels", "youtube_wide"],
+                    help="platform template for safe text areas and default style")
+    te.add_argument("--style", choices=["clean", "punchy", "cinematic", "warm"], default=None,
+                    help="preset look and fallback edit plan (default: platform style)")
     te.add_argument("--size", type=int, choices=[720, 1080], default=None,
                     help="preview height: 720 (default, lighter) or 1080")
     te.add_argument("--max-seconds", type=float, default=None,
@@ -1496,10 +1499,15 @@ def main() -> int:
     te.add_argument("--notes", default="", help="short facts for the AI (e.g. what the clip shows)")
     te.add_argument("--no-ai", action="store_true", help="skip local AI and use the style preset")
     te.add_argument("--no-text", action="store_true", help="do not draw hook/caption text")
+    te.add_argument("--no-transcribe", action="store_true",
+                    help="skip local whisper transcription; use cached transcript only")
     te.add_argument("--out-dir", default=None, help="output folder (default data/trial_edit)")
     te.add_argument("--list-models", action="store_true",
                     help="show installed local models, routed picks, and edit tools; changes nothing")
     te.add_argument("--config", default=None)
+    tq = sub.add_parser("edit-trial-queue",
+                        help="render queued trial previews at low CPU priority; never posts")
+    tq.add_argument("--config", default=None)
     ts = sub.add_parser("transcribe", help="re-transcribe one downloaded source with a chosen model")
     ts.add_argument("source", help="downloaded file name (or a local path) to re-hear")
     ts.add_argument("--model", default=None,
@@ -1747,11 +1755,15 @@ def main() -> int:
             print(f"[trial-edit] {e}")
             return 2
         return trial_edit.run_trial(
-            cfg, args.source, style=args.style, model=args.model,
-            task_models=task_models, size=args.size,
+            cfg, args.source, style=args.style, platform=args.platform,
+            model=args.model, task_models=task_models, size=args.size,
             max_seconds=args.max_seconds, threads=args.threads,
             out_dir=args.out_dir, no_ai=args.no_ai, no_text=args.no_text,
-            hook=args.hook, caption=args.caption, notes=args.notes)
+            hook=args.hook, caption=args.caption, notes=args.notes,
+            transcribe=not args.no_transcribe)
+    if args.cmd == "edit-trial-queue":
+        from clipforge import trial_edit
+        return trial_edit.process_queue(cfg)
     if args.cmd == "transcribe":
         from clipforge import bench
         from clipforge.highlight import retranscribe

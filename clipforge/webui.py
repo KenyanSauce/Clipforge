@@ -715,6 +715,14 @@ _GLANG = """<!doctype html>
   }
   dialog::backdrop{background:#000a;backdrop-filter:blur(4px)}
   dialog video{width:100%;border-radius:14px;background:#000}
+  .trial-item{border:1px solid var(--line);border-radius:16px;padding:12px;margin:10px 0;background:rgba(255,255,255,.025)}
+  .trial-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+  .trial-videos{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .trial-videos video,.trial-compare video{width:100%;max-height:360px;border-radius:12px;background:#000;border:1px solid var(--line)}
+  .trial-compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:12px 0}
+  .trial-compare-col{border:1px solid var(--line);border-radius:14px;padding:10px;background:rgba(255,255,255,.025)}
+  .trial-queue-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12.5px;padding:4px 0;color:var(--dim)}
+  @media (max-width:640px){.trial-videos{grid-template-columns:1fr}}
   footer{margin-top:26px;font-size:11.5px;color:#69708f;text-align:center}
   @media (max-width:640px){td:nth-child(4),th:nth-child(4){display:none}}
 </style></head>
@@ -773,6 +781,40 @@ _GLANG = """<!doctype html>
       </div>
       <textarea id="planout" readonly style="display:none;margin-top:10px;min-height:150px"
                 title="preview of the next run — read only"></textarea>
+    </div>
+
+    <div class="card">
+      <h2>Trial editing <span style="float:right;text-transform:none;letter-spacing:0;font-weight:400;color:var(--dim)">local previews · never posts</span></h2>
+      <div class="howto">Use a ClipForge clip, a Blender/MiniMax render, or any local video. Drop extra files into the asset folders shown below, or paste a path. Trial renders stay outside the post queue.</div>
+      <div class="row">
+        <select id="trial-source" style="flex:1;min-width:240px" title="Choose an asset or a ClipForge clip"></select>
+        <input id="trial-source-path" placeholder="or paste a local video path (Blender, MiniMax, any MP4)" style="flex:1;min-width:240px">
+      </div>
+      <div class="row" style="margin-top:8px">
+        <select id="trial-platform" title="Platform template: safe text areas and default style"></select>
+        <select id="trial-style" title="Look preset"></select>
+        <select id="trial-model" title="AI model for the trial"></select>
+        <select id="trial-size" title="Preview size"><option value="720">720p preview</option><option value="1080">1080p</option></select>
+        <input id="trial-max" type="number" min="1" max="180" step="1" style="width:86px" title="Maximum preview length in seconds">
+        <input id="trial-notes" placeholder="Notes for the AI: what happens in the clip" style="flex:1;min-width:220px">
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button class="primary" id="trial-run" onclick="runTrialNow()">Render preview</button>
+        <button id="trial-queue-btn" onclick="queueTrial()">Add to low-priority queue</button>
+        <button id="trial-compare-btn" onclick="compareTrialModels()">Compare installed models</button>
+        <label class="empty"><input type="checkbox" id="trial-noai" style="width:auto"> skip AI</label>
+        <span class="msg" id="trialmsg"></span>
+      </div>
+      <div class="fieldname" id="trial-dirs"></div>
+      <div id="trial-compare"></div>
+      <div style="margin-top:12px">
+        <div class="fieldname" style="margin-bottom:4px">Render queue (low CPU priority, one at a time)</div>
+        <div id="trial-queue"></div>
+      </div>
+      <div style="margin-top:14px">
+        <div class="fieldname" style="margin-bottom:4px">Trial previews (original on the left, trial on the right)</div>
+        <div id="trials-list"><div class="empty">Loading trial previews…</div></div>
+      </div>
     </div>
 
     <div class="card">
@@ -2530,6 +2572,248 @@ async function watchChanges(){
     }
   }
 }
+// --- Trials: local previews, compare, queue, approve/delete -----------------
+let TRIAL_DATA = null;
+let TRIAL_FORM_SIG = '';
+let TRIAL_FORM_INIT = false;
+let TRIAL_LIST_SIG = '';
+let TRIAL_QUEUE_SIG = '';
+let TRIAL_BUSY = false;
+
+function trialMsg(html, cls){
+  const el = document.getElementById('trialmsg');
+  if(el) el.innerHTML = html || '';
+}
+function setTrialBusy(on, msg){
+  TRIAL_BUSY = !!on;
+  ['trial-run','trial-queue-btn','trial-compare-btn'].forEach(id=>{
+    const b = document.getElementById(id);
+    if(b) b.disabled = !!on;
+  });
+  if(msg !== undefined) trialMsg(msg);
+}
+function trialSourceValue(){
+  const typed = (document.getElementById('trial-source-path')?.value || '').trim();
+  return typed || document.getElementById('trial-source')?.value || '';
+}
+function trialBody(){
+  const d = TRIAL_DATA || {};
+  const max = parseFloat(document.getElementById('trial-max')?.value || '');
+  return {
+    source: trialSourceValue(),
+    platform: document.getElementById('trial-platform')?.value || d.default_platform || 'youtube_shorts',
+    style: document.getElementById('trial-style')?.value || '',
+    model: document.getElementById('trial-model')?.value || 'auto',
+    max_seconds: Number.isFinite(max) ? max : null,
+    size: parseInt(document.getElementById('trial-size')?.value || '720', 10),
+    notes: document.getElementById('trial-notes')?.value || '',
+    no_ai: !!document.getElementById('trial-noai')?.checked,
+  };
+}
+function syncTrialForm(d){
+  const srcEl = document.getElementById('trial-source');
+  const platEl = document.getElementById('trial-platform');
+  const styleEl = document.getElementById('trial-style');
+  const modelEl = document.getElementById('trial-model');
+  if(!srcEl || !platEl || !styleEl || !modelEl) return;
+  const srcs = d.sources || [];
+  const sig = JSON.stringify(srcs.map(x=>[x.path,x.label])) + '|' +
+    JSON.stringify((d.models||[]).map(m=>m.id)) + '|' +
+    JSON.stringify((d.platforms||[]).map(p=>p.id));
+  if(sig !== TRIAL_FORM_SIG){
+    const keepSrc = srcEl.value, keepPlat = platEl.value, keepStyle = styleEl.value, keepModel = modelEl.value;
+    srcEl.innerHTML = srcs.length
+      ? srcs.map(x=>`<option value="${esc(x.path)}">${esc(x.label)}</option>`).join('')
+      : '<option value="">No library clips yet — paste a local path below</option>';
+    if(keepSrc && srcs.some(x=>x.path===keepSrc)) srcEl.value = keepSrc;
+    platEl.innerHTML = (d.platforms||[]).map(p=>`<option value="${esc(p.id)}">${esc(p.label)} · ${p.vertical?'vertical':'wide'}</option>`).join('');
+    if(keepPlat && (d.platforms||[]).some(p=>p.id===keepPlat)) platEl.value = keepPlat;
+    else if(d.default_platform) platEl.value = d.default_platform;
+    styleEl.innerHTML = '<option value="">Platform default look</option>' +
+      (d.styles||[]).map(s=>`<option value="${esc(s)}">${esc(s)}</option>`).join('');
+    if(keepStyle) styleEl.value = keepStyle;
+    modelEl.innerHTML = '<option value="auto">auto (smart pick)</option>' +
+      (d.models||[]).map(m=>`<option value="${esc(m.id)}">${esc(m.label||m.id)}</option>`).join('');
+    if(keepModel) modelEl.value = keepModel;
+    TRIAL_FORM_SIG = sig;
+  }
+  if(!TRIAL_FORM_INIT){
+    const maxEl = document.getElementById('trial-max');
+    const sizeEl = document.getElementById('trial-size');
+    if(maxEl) maxEl.value = String(Math.round(d.default_max_seconds || 25));
+    if(sizeEl) sizeEl.value = String(d.default_size || 720);
+    TRIAL_FORM_INIT = true;
+  }
+  const dirsEl = document.getElementById('trial-dirs');
+  if(dirsEl){
+    const dirs = (d.asset_dirs || []).map(p=>`<span class="mono">${esc(p)}</span>`).join(' · ');
+    dirsEl.innerHTML = dirs ? `Asset library folders: ${dirs}` : '';
+  }
+}
+function renderQueue(d){
+  const el = document.getElementById('trial-queue');
+  if(!el) return;
+  const rows = d.queue || [];
+  const html = rows.length ? rows.map(q=>{
+    const chip = q.status === 'done' ? 'return' : (q.status === 'error' ? 'warn' : 'dim');
+    const extra = (q.status === 'running' ? ' · rendering…' : (q.status === 'queued' ? ' · waiting' : '')) +
+      (q.error ? ` · <span class="err">${esc(q.error)}</span>` : '') +
+      (q.seconds ? ` · ${Number(q.seconds).toFixed(1)}s` : '');
+    return `<div class="trial-queue-row"><span class="chip ${chip}">${esc(q.status||'queued')}</span>` +
+      `<span>${esc(String(q.source||'').split('/').pop())}</span>` +
+      `<span>${esc(q.platform||'')}${q.style?' · '+esc(q.style):''}${extra}</span></div>`;
+  }).join('') : '<div class="empty">Queue is empty. Add a clip to render later at lower CPU priority.</div>';
+  if(html !== TRIAL_QUEUE_SIG){ el.innerHTML = html; TRIAL_QUEUE_SIG = html; }
+}
+function renderTrialsList(d){
+  const el = document.getElementById('trials-list');
+  if(!el) return;
+  const rows = d.trials || [];
+  const html = rows.length ? rows.map(t=>{
+    const tx = t.text || {};
+    const ed = t.edit || {};
+    const ai = t.ai_status || {};
+    const aiBad = Object.keys(ai).some(k=>ai[k] && ai[k].ok === false && !ai[k].skipped);
+    const bits = [];
+    if(t.platform) bits.push(`<span class="chip dim">${esc(t.platform)}</span>`);
+    if(t.style) bits.push(`<span class="chip dim">${esc(t.style)}</span>`);
+    if(t.model) bits.push(`<span class="chip dim">model ${esc(t.model)}</span>`);
+    if(t.duration) bits.push(`<span class="chip dim">${Number(t.duration).toFixed(1)}s</span>`);
+    if(t.seconds) bits.push(`<span class="chip dim">took ${Number(t.seconds).toFixed(1)}s</span>`);
+    if(t.transcript_source && t.transcript_source !== 'none') bits.push(`<span class="chip return">transcript ${t.transcript_lines} lines</span>`);
+    else bits.push('<span class="chip dim">no transcript</span>');
+    if(t.approved) bits.push('<span class="chip return">✓ approved (not posted)</span>');
+    if(t.compare_group) bits.push(`<span class="chip warn">compare ${esc(t.compare_group)}</span>`);
+    if(t.ok === false || t.error) bits.push('<span class="chip warn">error</span>');
+    if(aiBad) bits.push('<span class="chip warn">AI fallback</span>');
+    const cutBits = [];
+    if(ed.removed_seconds) cutBits.push(`cut ${Number(ed.removed_seconds).toFixed(1)}s silence/filler`);
+    if(ed.scene_snapped) cutBits.push('scene-snapped trim');
+    if(ed.framing) cutBits.push('framing: ' + ed.framing);
+    if(ed.scene_cuts) cutBits.push(`${ed.scene_cuts} scene cut${ed.scene_cuts===1?'':'s'} seen`);
+    const videos = `<div class="trial-videos">` +
+      `<div><div class="fieldname">Original</div>` +
+      (t.source_exists ? `<video controls preload="metadata" playsinline src="${esc(t.source_url)}"></video>` : '<div class="empty">source file is missing</div>') + `</div>` +
+      `<div><div class="fieldname">Trial preview</div>` +
+      (t.output_exists ? `<video controls preload="metadata" playsinline src="${esc(t.output_url)}"></video>` : '<div class="empty">preview file is missing</div>') + `</div>` +
+      `</div>`;
+    const textLine = [tx.hook ? 'Hook: ' + tx.hook : '', tx.caption ? 'Caption: ' + tx.caption : ''].filter(Boolean).map(esc).join(' · ');
+    return `<div class="trial-item">` +
+      `<div class="trial-head"><b>${esc(t.source_name || t.id)}</b>` +
+      `<span class="chip ${t.approved?'return':'dim'}">${t.approved?'✓ keep':'review'}</span>` +
+      `<span class="fieldname">${esc(t.id)}</span></div>` +
+      `<div class="row" style="margin-bottom:8px">${bits.join('')}</div>` +
+      videos +
+      (cutBits.length ? `<div class="fieldname" style="margin-top:6px">${esc(cutBits.join(' · '))}</div>` : '') +
+      (textLine ? `<div class="msg" style="margin-top:6px">${textLine}</div>` : '') +
+      (t.error ? `<div class="msg"><span class="err">${esc(t.error)}</span></div>` : '') +
+      `<div class="row" style="margin-top:8px">` +
+      `<button class="icon" data-id="${esc(t.id)}" onclick="trialApprove(this.dataset.id, ${t.approved?'false':'true'})">${t.approved?'↩ Unapprove':'✓ Approve'}</button>` +
+      `<button class="icon danger" data-id="${esc(t.id)}" onclick="trialDelete(this.dataset.id)">🗑 Delete preview</button>` +
+      `</div></div>`;
+  }).join('') : '<div class="empty">No trial previews yet. Choose a source above and render one.</div>';
+  if(html !== TRIAL_LIST_SIG){ el.innerHTML = html; TRIAL_LIST_SIG = html; }
+}
+async function loadTrials(){
+  try{
+    const r = await fetch('/api/trials', {cache:'no-store'});
+    const d = await r.json();
+    if(!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+    TRIAL_DATA = d;
+    syncTrialForm(d);
+    renderQueue(d);
+    renderTrialsList(d);
+  }catch(e){
+    const el = document.getElementById('trials-list');
+    if(el && !TRIAL_LIST_SIG) el.innerHTML = `<div class="msg"><span class="err">${esc(String(e))}</span></div>`;
+  }
+}
+async function runTrialNow(){
+  if(TRIAL_BUSY) return;
+  const body = trialBody();
+  if(!body.source){ trialMsg('<span class="err">choose a source video or paste a local path</span>'); return; }
+  setTrialBusy(true, 'rendering trial preview… local transcription, AI, and FFmpeg can take a minute');
+  try{
+    const r = await fetch('/api/trials/run', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const j = await r.json();
+    if(j.ok) trialMsg(`<span class="ok">preview ready — see Trial previews below (${Number((j.trial||{}).seconds||0).toFixed(1)}s)</span>`);
+    else trialMsg(`<span class="err">${esc(j.error || 'render failed')}</span>`);
+  }catch(e){ trialMsg(`<span class="err">${esc(String(e))}</span>`); }
+  finally{ setTrialBusy(false); await loadTrials(); }
+}
+async function queueTrial(){
+  if(TRIAL_BUSY) return;
+  const body = trialBody();
+  if(!body.source){ trialMsg('<span class="err">choose a source video or paste a local path</span>'); return; }
+  setTrialBusy(true, 'adding trial to the low-priority queue…');
+  try{
+    const r = await fetch('/api/trials/queue', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const j = await r.json();
+    if(j.ok) trialMsg('<span class="ok">queued — the low-priority worker will render it one at a time</span>');
+    else trialMsg(`<span class="err">${esc(j.error || 'queue failed')}</span>`);
+  }catch(e){ trialMsg(`<span class="err">${esc(String(e))}</span>`); }
+  finally{ setTrialBusy(false); await loadTrials(); }
+}
+function renderCompare(j){
+  const el = document.getElementById('trial-compare');
+  if(!el) return;
+  if(!j || j.error || !j.results){
+    el.innerHTML = (j && j.error) ? `<div class="msg"><span class="err">${esc(j.error)}</span></div>` : '';
+    return;
+  }
+  el.innerHTML = `<div class="fieldname" style="margin-top:10px">Model comparison · ${esc(j.source_name || 'same clip')} · up to ${Number(j.max_seconds||8).toFixed(0)}s per preview · time includes AI and render</div>` +
+    `<div class="trial-compare">` + j.results.map(r=>{
+      const tx = r.text || {};
+      return `<div class="trial-compare-col">` +
+        `<div class="trial-head"><b>${esc(r.model)}</b><span class="chip ${r.ok?'return':'warn'}">${r.ok?'ok':'error'}</span><span class="chip dim">${Number(r.seconds||0).toFixed(1)}s</span></div>` +
+        (r.output_url ? `<video controls preload="metadata" playsinline src="${esc(r.output_url)}"></video>` : '') +
+        (r.error ? `<div class="msg"><span class="err">${esc(r.error)}</span></div>` : '') +
+        (tx.hook || tx.caption ? `<div class="msg">${esc([tx.hook?'Hook: '+tx.hook:'', tx.caption?'Caption: '+tx.caption:''].filter(Boolean).join(' · '))}</div>` : '') +
+        `</div>`;
+    }).join('') + `</div>`;
+}
+async function compareTrialModels(){
+  if(TRIAL_BUSY) return;
+  const body = trialBody();
+  if(!body.source){ trialMsg('<span class="err">choose a source video or paste a local path</span>'); return; }
+  let secs = Number(body.max_seconds) || 8;
+  body.max_seconds = Math.max(2, Math.min(10, secs));
+  body.transcribe = true;
+  setTrialBusy(true, 'comparing installed models on the same clip… this can take a minute');
+  const cmp = document.getElementById('trial-compare');
+  if(cmp) cmp.innerHTML = '<div class="msg">Running each installed model on the same clip…</div>';
+  try{
+    const r = await fetch('/api/trials/compare', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const j = await r.json();
+    renderCompare(j);
+    if(j.ok) trialMsg('<span class="ok">compare finished — both previews are shown above and below</span>');
+    else trialMsg(`<span class="err">${esc(j.error || 'compare failed')}</span>`);
+  }catch(e){
+    if(cmp) cmp.innerHTML = '';
+    trialMsg(`<span class="err">${esc(String(e))}</span>`);
+  }
+  finally{ setTrialBusy(false); await loadTrials(); }
+}
+async function trialApprove(id, value){
+  try{
+    const r = await fetch('/api/trials/' + encodeURIComponent(id) + '/approve', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({value:!!value})});
+    const j = await r.json();
+    if(j.error) alert(j.error);
+  }catch(e){ alert(String(e)); }
+  await loadTrials();
+}
+async function trialDelete(id){
+  if(!confirm('Delete this trial preview? The original source file is not touched.')) return;
+  try{
+    const r = await fetch('/api/trials/' + encodeURIComponent(id), {method:'DELETE'});
+    const j = await r.json();
+    if(j.error) alert(j.error);
+  }catch(e){ alert(String(e)); }
+  await loadTrials();
+}
+loadTrials();
+setInterval(loadTrials, 5000);
+
 refresh().then(watchChanges);
 setInterval(refresh, 5000);  // fallback if a proxy buffers the long-poll
 </script></body></html>"""
@@ -3478,6 +3762,167 @@ def _state_payload(cfg: dict) -> dict:
 
 
 ALLCLIPS: list = []
+_TRIALS_LOCK = threading.Lock()
+
+
+def _trial_urls(trial: dict) -> dict:
+    from urllib.parse import quote
+    tid = quote(str(trial.get("id") or ""), safe="")
+    trial["output_url"] = f"/api/trial-video/{tid}?kind=output"
+    trial["source_url"] = f"/api/trial-video/{tid}?kind=source"
+    return trial
+
+
+def _trials_payload(cfg: dict) -> dict:
+    from urllib.parse import quote
+    from . import trial_edit as te
+    trials = [_trial_urls(t) for t in te.list_trials(cfg)]
+    queue = sorted(te.load_queue(cfg), key=lambda x: x.get("created") or "", reverse=True)[:60]
+    inv = te.inventory(cfg)
+    models = [{"id": m["id"],
+               "label": f"{m['id']} ({m.get('size', 0) / 1e9:.1f} GB, {m.get('tier')})"
+               if m.get("size") else m["id"],
+               "size": m.get("size") or 0, "tier": m.get("tier") or "",
+               "thinking": bool(m.get("thinking")),
+               "coder": bool(m.get("coder"))}
+              for m in (inv.get("models") or []) if m.get("completion")]
+    assets = te.asset_library(cfg)
+    sources = []
+    seen = set()
+    for row in assets.get("files") or []:
+        if row["path"] in seen:
+            continue
+        seen.add(row["path"])
+        sources.append({"kind": "asset", "path": row["path"],
+                        "label": f"Asset · {row['name']} · {row['mtime']}"})
+    try:
+        from .state import State
+        st = State(cfg["_paths"]["state"])
+        for key, v in st.d.items():
+            if key.startswith("_") or not isinstance(v, dict):
+                continue
+            p = str(v.get("edited") or "")
+            if not p or p in seen or not Path(p).is_file():
+                continue
+            seen.add(p)
+            label = str(v.get("title") or "clip")[:45]
+            sources.append({"kind": "clip", "path": p,
+                            "label": f"Clip · {label} · {Path(p).name}"})
+    except Exception:
+        pass
+    templates = te.platform_templates(cfg)
+    platforms = [{"id": k, "label": v.get("label") or k,
+                  "style": v.get("style") or "clean",
+                  "vertical": bool(v.get("vertical", True)),
+                  "max_seconds": v.get("max_seconds") or 30}
+                 for k, v in templates.items()]
+    tcfg = cfg.get("trial_edit") or {}
+    return {"trials": trials, "queue": queue, "assets": assets,
+            "sources": sources, "models": models, "platforms": platforms,
+            "styles": list(te.STYLES), "default_platform": te.platform_default(cfg),
+            "default_style": "", "default_size": int(tcfg.get("size", 720) or 720),
+            "default_max_seconds": float(tcfg.get("max_seconds", 25) or 25),
+            "active_job": _proc_running("trialqueue"),
+            "trial_root": str(te.trial_root(cfg)),
+            "asset_dirs": assets.get("dirs") or []}
+
+
+def _trial_num(value, default=None):
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _trial_run_api(cfg: dict, body: dict) -> tuple[dict, int]:
+    from urllib.parse import quote
+    from . import trial_edit as te
+    source = str(body.get("source") or "").strip()
+    if not source:
+        return {"ok": False, "error": "choose a source video or paste a local path"}, 400
+    if not _TRIALS_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "a trial render or model compare is already running — wait"}, 409
+    try:
+        size = int(body.get("size")) if str(body.get("size") or "") in ("720", "1080") else None
+        platform = str(body.get("platform") or "").strip() or None
+        style = str(body.get("style") or "").strip() or None
+        model = str(body.get("model") or "").strip() or None
+        if model == "auto":
+            model = None
+        res = te.render_trial(
+            cfg, source, platform=platform, style=style, model=model, size=size,
+            max_seconds=_trial_num(body.get("max_seconds")),
+            notes=str(body.get("notes") or "")[:500],
+            no_ai=bool(body.get("no_ai")), no_text=bool(body.get("no_text")),
+            transcribe=not bool(body.get("no_transcribe")))
+    finally:
+        _TRIALS_LOCK.release()
+    if res.get("id"):
+        tid = quote(str(res["id"]), safe="")
+        res["output_url"] = f"/api/trial-video/{tid}?kind=output"
+        res["source_url"] = f"/api/trial-video/{tid}?kind=source"
+    return {"ok": bool(res.get("ok")), "trial": res,
+            "id": res.get("id") or "", "error": res.get("error") or ""}, (200 if res.get("id") else 400)
+
+
+def _trial_compare_api(cfg: dict, body: dict) -> tuple[dict, int]:
+    from urllib.parse import quote
+    from . import trial_edit as te
+    source = str(body.get("source") or "").strip()
+    if not source:
+        return {"ok": False, "error": "choose a source video or paste a local path"}, 400
+    if not _TRIALS_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "a trial render or model compare is already running — wait"}, 409
+    try:
+        size = int(body.get("size")) if str(body.get("size") or "") in ("720", "1080") else None
+        payload = te.compare_models(
+            cfg, source,
+            platform=str(body.get("platform") or "").strip() or None,
+            style=str(body.get("style") or "").strip() or None,
+            notes=str(body.get("notes") or "")[:500], size=size,
+            max_seconds=_trial_num(body.get("max_seconds"), 8.0))
+    finally:
+        _TRIALS_LOCK.release()
+    for row in payload.get("results") or []:
+        if row.get("trial_id"):
+            tid = quote(str(row["trial_id"]), safe="")
+            row["output_url"] = f"/api/trial-video/{tid}?kind=output"
+            row["source_url"] = f"/api/trial-video/{tid}?kind=source"
+    return payload, (200 if payload.get("ok") else 400)
+
+
+def _trial_queue_api(cfg: dict, body: dict) -> tuple[dict, int]:
+    from . import trial_edit as te
+    source = str(body.get("source") or "").strip()
+    size = int(body.get("size")) if str(body.get("size") or "") in ("720", "1080") else None
+    payload, code = te.enqueue_trial(
+        cfg, source, platform=str(body.get("platform") or "").strip() or None,
+        style=str(body.get("style") or "").strip() or None,
+        model=str(body.get("model") or "").strip() or None,
+        notes=str(body.get("notes") or "")[:500],
+        max_seconds=_trial_num(body.get("max_seconds")), size=size,
+        no_ai=bool(body.get("no_ai")), no_text=bool(body.get("no_text")),
+        transcribe=not bool(body.get("no_transcribe")))
+    if code != 200 or not payload.get("ok"):
+        return payload, code
+    proc = Handler.procs.get("trialqueue")
+    started = False
+    if proc is None or proc.poll() is not None:
+        logf = _open_log(Path(cfg["_paths"]["out"]).parent / "trialqueue.log")
+        logf.write(f"\n===== trial queue {time.strftime('%F %T')} =====\n")
+        logf.flush()
+        cmd = [sys.executable, str(PROJECT / "main.py"), "edit-trial-queue"]
+        if Handler.config_path is not None:
+            cmd += ["--config", str(Handler.config_path)]
+        p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
+                             start_new_session=True, cwd=str(PROJECT), env=_job_env())
+        _track("trialqueue", p)
+        logf.close()
+        started = True
+    payload["worker_started"] = started
+    return payload, 200
 
 
 def _genre_mix(cfg: dict) -> str:
@@ -3559,6 +4004,13 @@ class Handler(BaseHTTPRequestHandler):
             elif got["auto_on"]:
                 got["auto_note"] = "automatic picking applies to a local endpoint only"
             return self._json(got)
+        if self.path == "/api/trials":
+            try:
+                return self._json(_trials_payload(cfg))
+            except Exception as e:
+                return self._json({"error": str(e)}, 500)
+        if self.path.startswith("/api/trial-video/"):
+            return self._stream_trial()
         if self.path == "/api/state":
             try:
                 payload = _state_payload(cfg)
@@ -3666,6 +4118,63 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 left -= len(chunk)
 
+    def _stream_trial(self):
+        from urllib.parse import parse_qs, unquote, urlparse
+        from . import trial_edit as te
+        parsed = urlparse(self.path)
+        tid = unquote(parsed.path[len("/api/trial-video/"):])
+        kind = (parse_qs(parsed.query).get("kind") or ["output"])[0]
+        run_dir = te.trial_run_dir(self._reload_config(), tid)
+        if not run_dir:
+            return self._json({"error": "trial preview not found"}, 404)
+        plan = te._read_run_plan(run_dir)
+        if kind == "source":
+            raw = str(plan.get("source") or "")
+            path = Path(raw) if raw else None
+            if path is None:
+                return self._json({"error": "source file not recorded"}, 404)
+        else:
+            raw = str(plan.get("output") or (run_dir / "trial.mp4"))
+            path = Path(raw)
+            try:
+                path.resolve().relative_to(run_dir.resolve())
+            except ValueError:
+                return self._json({"error": "invalid trial output path"}, 403)
+        if not path or not path.is_file():
+            return self._json({"error": "video file not found"}, 404)
+        size = path.stat().st_size
+        rng = self.headers.get("Range", "")
+        start, end, code = 0, max(0, size - 1), 200
+        if rng.startswith("bytes="):
+            try:
+                s, e = rng[6:].split("-", 1)
+                start = int(s) if s else 0
+                end = int(e) if e else size - 1
+                end = min(end, size - 1)
+                code = 206
+            except ValueError:
+                return self._json({"error": "bad range"}, 400)
+        if start < 0 or start > end or start >= size:
+            return self._json({"error": "bad range"}, 416)
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", "video/mp4" if path.suffix.lower() == ".mp4" else "application/octet-stream")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(length))
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        with path.open("rb") as fh:
+            fh.seek(start)
+            left = length
+            while left > 0:
+                chunk = fh.read(min(65536, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
     config_path: Path | None = None
 
     def _read_json(self) -> dict:
@@ -3676,6 +4185,12 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_DELETE(self):
+        if self.path.startswith("/api/trials/"):
+            from urllib.parse import unquote
+            from . import trial_edit as te
+            tid = unquote(self.path[len("/api/trials/"):])
+            payload, code = te.delete_trial(self._reload_config(), tid)
+            return self._json(payload, code)
         if not self.path.startswith("/api/clip/"):
             return self._json({"error": "not found"}, 404)
         from urllib.parse import unquote
@@ -3700,6 +4215,22 @@ class Handler(BaseHTTPRequestHandler):
         # not just to the next /api/state read (e.g. "send test" after saving
         # the alert webhook in a different process).
         self._reload_config()
+        if self.path == "/api/trials/run":
+            payload, code = _trial_run_api(self.cfg, self._read_json())
+            return self._json(payload, code)
+        if self.path == "/api/trials/compare":
+            payload, code = _trial_compare_api(self.cfg, self._read_json())
+            return self._json(payload, code)
+        if self.path == "/api/trials/queue":
+            payload, code = _trial_queue_api(self.cfg, self._read_json())
+            return self._json(payload, code)
+        if self.path.startswith("/api/trials/") and self.path.endswith("/approve"):
+            from urllib.parse import unquote
+            from . import trial_edit as te
+            tid = unquote(self.path[len("/api/trials/"):-len("/approve")])
+            body = self._read_json()
+            payload, code = te.set_trial_approval(self.cfg, tid, bool(body.get("value", True)))
+            return self._json(payload, code)
         if self.path == "/api/ai/test":
             payload, code = _probe_ai(self.cfg)
             return self._json(payload, code)

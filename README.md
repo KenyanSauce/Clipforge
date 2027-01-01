@@ -215,9 +215,55 @@ the style preset, so the preview still renders. Defaults: 720p, 25 seconds,
   "size": 720,
   "max_seconds": 25,
   "threads": 2,
+  "platform": "youtube_shorts",
+  "asset_dirs": ["assets", "data/trial_edit/assets"],
+  "smart_cuts": true,
+  "scene_snap": true,
   "ai": {"model": "auto", "tasks": {"caption": "auto", "edit_plan": "auto"}}
 }
 ```
+
+### Trial previews in the dashboard
+
+Open the local control room (`http://127.0.0.1:8787`) and use the **Trial
+editing** card. It shows the original and the trial preview side by side, the
+model and time used, transcript status, and cut/framing details. You can:
+
+- **Render preview**: use a library asset, a ClipForge clip, or paste any local
+  video path (Blender or MiniMax output works).
+- **Compare installed models**: run every installed chat model on the same clip
+  and show both previews and times side by side.
+- **Add to low-priority queue**: render one at a time with lower CPU priority
+  (`nice 10`). The dashboard starts the worker; the CLI form is
+  `python main.py edit-trial-queue`.
+- **Approve** or **Delete preview**: approval only marks the preview as kept, and
+  delete removes only the trial folder. Neither action posts or changes state.
+
+Put Blender or MiniMax renders in `assets/` or `data/trial_edit/assets/`. The
+dashboard refreshes the list every few seconds. Asset folders are configurable
+with `trial_edit.asset_dirs`.
+
+### What the trial edit does now
+
+- **Platform templates**: `--platform youtube_shorts|tiktok|reels|youtube_wide`
+  set vertical/wide output, safe text positions, hook timing, and a default
+  style. `--style` still overrides the look. Override template fields in
+  `config.json` under `trial_edit.platforms`.
+- **Transcript-aware AI**: the edit plan and hook/caption use the spoken lines.
+  It first checks ClipForge's ASR cache, then uses an already cached local
+  faster-whisper model on CPU. It never downloads a model. Use
+  `--no-transcribe` to skip local speech transcription.
+- **Smart cuts**: removes silent gaps and short filler-only lines (`um`, `uh`),
+  keeps the speech, and adds short audio fades. `--no-ai` still keeps these cuts.
+- **Scene cuts and framing**: snaps trim edges to nearby shot changes when safe,
+  then uses the existing face/aspect framing logic (subject crop, fill, or blur
+  fit) for vertical output. Wide output uses a 16:9 frame with blurred side bars
+  where needed.
+- **Cleaner captions**: hooks/captions wrap by platform width and sit inside the
+  safe area for Shorts, TikTok, Reels, or wide YouTube.
+
+All of this remains trial-only: `plan.json` always has `"trial": true` and
+`"posted": false`.
 
 FFmpeg is the automated trial editor. Blender is detected for manual 3D/sequence
 work. Kdenlive, Shotcut, GIMP, Krita, Natron, and DaVinci Resolve are reported if
