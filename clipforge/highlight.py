@@ -6,6 +6,7 @@ faster-whisper tiny/int8 keeps RAM well under 2GB.
 """
 import hashlib
 import json
+import os
 import re
 import subprocess
 import textwrap
@@ -451,6 +452,92 @@ def _write_caption(text: str, path: Path) -> None:
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def _emphasise(words: list[str], base: str) -> str:
+    """Join a caption phrase with its longest meaningful word in yellow."""
+    bare = [re.sub(r"\W", "", w) for w in words]
+    best = max(range(len(words)), key=lambda i: len(bare[i]), default=None)
+    if best is not None and len(bare[best]) >= 4:
+        words = list(words)
+        words[best] = "{\\c&H0000E6FF&}" + words[best] + "{\\c" + base + "&}"
+    return " ".join(words)
+
+
+GLOW = ["&H00B43CFF", "&H0028E6FF", "&H00FFF08C", "&H003CA0FF", "&H0050FF96"]  # ASS is BGR
+
+
+def _motion(kind: int, y: int) -> str:
+    """One of five entrances, all settling sharp at the centre."""
+    return [
+        f"\\move(540,{y + 110},540,{y},0,260)",                                   # rise
+        f"\\pos(540,{y})\\fscx40\\fscy40\\t(0,170,\\fscx112\\fscy112)\\t(170,260,\\fscx100\\fscy100)",  # pop
+        f"\\move(-200,{y},540,{y},0,240)",                                        # slide in
+        f"\\pos(540,{y})\\fscx165\\fscy165\\t(0,220,\\fscx100\\fscy100)",        # slam
+        f"\\move(540,{y - 120},540,{y},0,240)\\frz8\\t(0,300,\\frz0)",             # drop and settle
+    ][kind % 5]
+
+
+def _cinema_ass(sents: list[dict], path: Path, headline: tuple[str, str] | None = None,
+                objects: list[tuple[float, str]] | None = None) -> bool:
+    """Two-line centred captions with changing motion and colour, a compact
+    white POV headline, and marker-pen labels for objects."""
+    head = _KASS_HEADER.split("[V4+ Styles]")[0] + (
+        "[V4+ Styles]\n" + _KASS_HEADER.split("[V4+ Styles]\n")[1].split("\n")[0] + "\n"
+        "Style: C,Poppins ExtraBold,66,&H00FFFFFF,&H00FFFFFF,&H00101010,&H80000000,0,0,0,0,100,100,2,0,1,3,2,5,60,60,0,1\n"
+        "Style: H,Poppins ExtraBold,46,&H00000000,&H00000000,&H00FFFFFF,&H00000000,0,-1,0,0,100,100,0,0,1,0,0,5,20,20,0,1\n"
+        "Style: O,Permanent Marker,88,&H0000E6FF,&H0000E6FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,5,3,5,40,40,0,1\n"
+        "\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+    rows, n, end_all = [], 0, 0.0
+    for s in sents:
+        wts = s.get("wts") or []
+        for chunk in clean_chunks(wts, max_words=5, max_chars=28) if wts else []:
+            start, end = chunk[0][1], chunk[-1][2] + 0.15
+            end_all = max(end_all, end)
+            colour = GLOW[n % len(GLOW)]
+            split = max(1, len(chunk) // 2) if len(chunk) > 1 else 0
+            text = ""
+            for i, (w, at, _e) in enumerate(chunk):
+                on = max(0, int((at - start) * 1000))
+                if i == split and split:
+                    text += "\\N{\\fs90\\i1\\c" + colour + "&}"
+                elif i == 0:
+                    text += "{\\fs60}"
+                text += ("{\\alpha&HFF&\\t(" + f"{on},{on + 140}" + ",\\alpha&H00&)}" + w.strip().upper() + " ")
+            rows.append(f"Dialogue: 1,{_ass_t(start)},{_ass_t(end)},C,,0,0,0,,"
+                        f"{{{_motion(n, 1060)}\\fad(60,200)}}{text.strip()}")
+            n += 1
+    if not rows:
+        return False
+    for at, name in objects or []:
+        end_all = max(end_all, at + 1.8)
+        rows.append(f"Dialogue: 4,{_ass_t(at)},{_ass_t(at + 1.8)},O,,0,0,0,,"
+                    "{\\pos(540,760)\\fad(40,200)\\frz-6\\fscx30\\fscy30"
+                    "\\t(0,160,\\fscx115\\fscy115)\\t(160,260,\\fscx100\\fscy100)}" + name)
+    if headline:
+        text, key = headline
+        words = f'POV: "{text.upper()}!"'.split()
+        words = ["{\\c&H001E1EE0&}" + w + "{\\c&H00000000&}"
+                 if key and re.sub(r"\W", "", w).lower() == key.lower() else w for w in words]
+        lines, cur, size, widest = [], [], 0, 0
+        for w in words:
+            length = len(re.sub(r"\{[^}]*\}", "", w))
+            if cur and size + length > 30:
+                lines.append(" ".join(cur))
+                cur, size = [], 0
+            cur.append(w)
+            size += length + 1
+            widest = max(widest, size - 1)
+        lines.append(" ".join(cur))
+        # a snug card: sized to the words, not the screen
+        wide, tall = min(1040, int(widest * 18) + 40), 46 * len(lines) + 22
+        x, top = (1080 - wide) // 2, 312
+        when = f"0:00:00.00,{_ass_t(end_all + 2)}"
+        rows.append(f"Dialogue: 2,{when},H,,0,0,0,,{{\\an7\\pos({x},{top})\\c&H00FFFFFF&\\p1}}"
+                    f"m 0 0 l {wide} 0 {wide} {tall} 0 {tall}{{\\p0}}")
+        rows.append(f"Dialogue: 3,{when},H,,0,0,0,,{{\\pos(540,{top + tall // 2})}}" + "\\N".join(lines))
+    path.write_text(head + "\n".join(rows) + "\n", encoding="utf-8")
+    return True
+
+
 def _karaoke_ass(sents: list[dict], path: Path, style: dict | None = None) -> bool:
     """Write word-by-word karaoke captions (ASS) for the clip window.
     Returns True if there was timed word data to work with.
@@ -462,7 +549,7 @@ def _karaoke_ass(sents: list[dict], path: Path, style: dict | None = None) -> bo
     style = style or {}
     pop = style.get("style") == "pop"
     clean = style.get("style") == "clean"
-    fontsize = int(style.get("fontsize", 76 if pop else 58 if clean else 64))
+    fontsize = int(style.get("fontsize", 76 if pop else 92 if clean else 64))
     # 'clean' sits in the lower third but above the platform buttons/caption zone
     margin_v = int(style.get("margin_v", 560 if pop else 400 if clean else 180))
     primary = style.get("primary", "&H0000F0FF" if pop else
@@ -471,7 +558,7 @@ def _karaoke_ass(sents: list[dict], path: Path, style: dict | None = None) -> bo
     header = ("".join(_KASS_HEADER.splitlines(True)[:4]) +
               f"\n[V4+ Styles]\n"
               f"Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-              f"Style: K,DejaVu Sans,{fontsize},{primary},{secondary},&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,5,3,2,40,40,{margin_v},1\n"
+              f"Style: K,{'Poppins ExtraBold' if clean else 'DejaVu Sans'},{fontsize},{primary},{secondary},&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,5,3,2,40,40,{margin_v},1\n"
               "\n[Events]\n"
               "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
     rows = []
@@ -482,7 +569,7 @@ def _karaoke_ass(sents: list[dict], path: Path, style: dict | None = None) -> bo
         if clean:
             for chunk in clean_chunks(wts):
                 rows.append(f"Dialogue: 0,{_ass_t(chunk[0][1])},{_ass_t(chunk[-1][2])},K,,0,0,0,,"
-                            f"{{\\fad(60,60)}}{' '.join(w.strip() for w, _a, _b in chunk)}")
+                            f"{{\\fad(60,60)}}{_emphasise([w.strip() for w, _a, _b in chunk], primary.rstrip('&'))}")
             continue
         if pop:
             # 1-3 words at a time, each chunk popping in: reads at thumb speed
@@ -690,8 +777,13 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
         } for s in ass_karaoke.get("sents", [])]
         shifted = [s for s in shifted if s["wts"]]
         if shifted:
-            use_karaoke = _karaoke_ass(shifted, ass_file,
-                                       style=ass_karaoke.get("style") or {})
+            st_ = ass_karaoke.get("style") or {}
+            if st_.get("style") == "cinema":
+                use_karaoke = _cinema_ass(
+                    shifted, ass_file, ass_karaoke.get("headline"),
+                    [(_t(off + at), nm) for at, nm in ass_karaoke.get("objects") or []])
+            else:
+                use_karaoke = _karaoke_ass(shifted, ass_file, style=st_)
     if framing:
         from . import framing as _frm
         vf = _frm.filters(framing)
@@ -712,10 +804,16 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
         z = f"min(1+0.05*on/{max(1, int(out_dur * 30))},1.05)"
         vf.append(f"zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
                   f"d=1:s=1080x1920:fps=30")
+    elif pz == "cuts":
+        z = r"1+0.09*gt(mod(on\,150)\,75)"      # reframe every 2.5 s
+        vf.append(f"zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                  f"d=1:s=1080x1920:fps=30")
     elif pz:
         z = r"1.04+0.09*gt(mod(on\,60)\,48)"
         vf.append(f"zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
                   f"d=1:s=1080x1920:fps=30")
+    if use_karaoke and (ass_karaoke.get("style") or {}).get("style") == "cinema":
+        vf.append("crop=1080:1380,pad=1080:1920:0:300:black")   # black bars
     if use_karaoke:
         vf.append("subtitles=" + ass_file.as_posix())
     else:
@@ -727,12 +825,12 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
         )
     if hook_text:
         hookfile = Path(out).with_suffix(".hooktxt")
-        hookfile.write_text("\n".join(textwrap.wrap(hook_text, width=26)[:3]), encoding="utf-8")
+        hookfile.write_text("\n".join(textwrap.wrap(hook_text.upper(), width=22)[:3]), encoding="utf-8")
         # a title card, not a permanent banner: it leaves once it has been read
         hold = float(lk.get("hook_seconds", 3.2))
-        vf.append("drawtext=textfile='" + hookfile.as_posix() + "':fontcolor=white:fontsize=40:"
-                  "expansion=none:line_spacing=12:box=1:boxcolor=black@0.55:boxborderw=14:"
-                  f"x=(w-text_w)/2:y=96:enable=lt(t\\,{hold:.2f})")
+        vf.append("drawtext=textfile='" + hookfile.as_posix() + "':fontcolor=black:fontsize=68:"
+                  "expansion=none:line_spacing=16:box=1:boxcolor=0xFFE600:boxborderw=22:"
+                  f"x=(w-text_w)/2:y=96" + ("" if lk.get("persistent_headline") else f":enable=lt(t\\,{hold:.2f})"))
     if retention:
         retfile = Path(out).with_suffix(".rettxt")
         retfile.write_text(retention, encoding="utf-8")
@@ -752,7 +850,16 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
         if fx.get("zoom") and not pz:
             plain.append("zoompan=z='min(1+0.08*on/450,1.08)':"
                          "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=30")
-    vf = plain + [v.replace(":", "\\:").replace("'", "\\'") for v in esc]
+    esc = [v.replace(":", "\\:").replace("'", "\\'") for v in esc]
+    fonts = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+    try:
+        rel = Path(os.path.relpath(fonts)).as_posix()
+    except ValueError:          # other drive on Windows: system fonts
+        rel = ""
+    if rel and ":" not in rel:
+        esc = [v + ":fontsdir=" + rel if v.startswith("subtitles") else
+               v.replace("drawtext=", f"drawtext=fontfile={rel}/Anton-Regular.ttf:", 1) for v in esc]
+    vf = plain + esc
 
     from .edit import AUDIO_ARGS, VIDEO_ARGS, music_input, src_has_audio
     extra: list[str] = []
@@ -849,6 +956,9 @@ def cut_clip(src: str, start: float, dur: float, caption: str, out: str,
             pass
     if r.returncode != 0:
         return False, r.stderr[-400:]
+    if lk.get("broll"):
+        from . import broll
+        broll.apply(out)
     return True, ""
 
 
@@ -1306,6 +1416,23 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
                 last_voice = H.pick_voice(H.voices_for(hook_cfg), last_voice)
                 vo = H.synth(hook_text, str(Path(out).with_suffix(".vo.mp3")),
                              last_voice)
+        story_head = None
+        if (karaoke_cfg or {}).get("style") == "cinema" and want_karaoke:
+            from . import story
+            story_head = story.headline(ai_cfg, " ".join(s["text"] for s in edit_sents))
+            hook_text = vo = None       # headline replaces the card; original audio only
+            if story_head:
+                title_ = f'POV: {story_head[0]}'[:90]
+                ai_copy = {**(ai_copy or {"hashtags": ["#Shorts", "#story"]}), "title": title_}
+                ai_copy_variants = [ai_copy]
+        seen_objects = []
+        if (karaoke_cfg or {}).get("style") == "cinema" and want_karaoke:
+            from . import objects
+            seen_objects = objects.find(ai_cfg, src, start, dur)
+        if not (music or {}).get("path"):
+            tracks = sorted((Path(__file__).resolve().parent.parent / "assets" / "music").glob("*.mp3"))
+            if tracks:
+                music = {**(music or {}), "path": str(tracks[n % len(tracks)])}
         # Reframe for THIS stretch: follow the faces, re-aimed only on shot cuts
         fr_plan = None
         if (framing_cfg or {}).get("enabled", True):
@@ -1329,7 +1456,7 @@ def make_highlights(src: str, out_dir: str = "output", max_clips: int = 5,
                                     "offset": start, "gap": gap},
                            sfx=sfx_cfg, protect=protect,
                            ass_karaoke=({"sents": edit_sents, "offset": start,
-                                         "style": karaoke_cfg} if want_karaoke else None))
+                                         "style": karaoke_cfg, "headline": story_head, "objects": seen_objects} if want_karaoke else None))
         try:
             if vo:
                 Path(vo).unlink()

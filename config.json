@@ -3,50 +3,14 @@
   "sources": {
     "whitelist": [
       {
-        "url": "https://archive.org/details/Dragnet1951",
-        "series": "Dragnet",
-        "source_name": "Public domain (archive.org)",
-        "pick": "random",
-        "every": 24.0,
-        "routes": {
-          "youtube": "dailysync"
-        }
-      },
-      {
-        "url": "https://archive.org/details/pdcartooncollection",
-        "routes": {
-          "youtube": "dailysync"
-        }
-      },
-      {
-        "url": "ytsearch5:gta 6 reaction",
-        "genre": "celebrity",
+        "url": "https://www.youtube.com/@NASA/videos",
+        "source_name": "NASA",
+        "genre": "news",
         "every": 24,
-        "_comment": "A trend source: YouTube search, not a licence filter. Reaction uploads are usually standard-licence, so this only belongs in the list if you have the right to that footage — discover.py's Creative Commons check does not apply to whitelist entries. Remove it in the Sources table if you are not sure."
-      },
-      {
-        "url": "https://archive.org/download/TheLittleShopOfHorrors1960/The-Little-Shop-of-Horrors.mp4",
-        "genre": "movie",
-        "content_type": "promo",
-        "series": "",
-        "source_name": "Public domain (archive.org)",
-        "every": 168,
+        "_comment": "US government footage, generally not copyrighted. Check each clip for third-party music or footage; do not use the NASA logo as branding or imply endorsement.",
         "routes": {
-          "tiktok": "trailers-promos"
-        },
-        "_comment": "Feeds the Trailers (promos) page: The Little Shop of Horrors (1960), marked public domain on its archive.org item. The URL points at the full-length file rather than the item page because the item page offers yt-dlp a 416x240 derivative; this copy is the largest one the archive holds. Polled weekly — it is a feature film, so two promo cuts every run are plenty."
-      },
-      {
-        "url": "https://archive.org/download/Night.Of.The.Living.Dead_1080p/NightOfTheLivingDead_1080p.mp4",
-        "genre": "movie",
-        "content_type": "recap",
-        "series": "",
-        "source_name": "Public domain (archive.org)",
-        "every": 168,
-        "routes": {
-          "tiktok": "movie-recaps"
-        },
-        "_comment": "Feeds the Movie recaps page: Night of the Living Dead (1968), public domain on archive.org. The direct file is the 1080p copy; the item page would hand yt-dlp the 320x240 iPhone derivative first. Polled weekly because it is a 96 minute film."
+          "youtube": "dailysync"
+        }
       }
     ],
     "_comment_whitelist": "Any source you have the right to use: a channel that invites clipping, a studio/library playlist, or a single movie/episode. Per source you can set content_type (clip = best moments, promo = 'coming this Monday' teaser with trailer voice + card, recap = montage of the best beats, full = the whole upload, episode = one series episode), genre (movie, series, action, ted, sitcom…), series (label used for routing), source_name (the library you license from — used for caption credit) and every (poll interval in hours).",
@@ -68,32 +32,15 @@
       "trend_max_age_h": 12,
       "_comment": "Self-sourcing: with this on, each run searches YouTube for the genres below and adds footage it may actually reuse. Only videos whose own metadata says Creative Commons or public domain are accepted, and the uploader is credited in the caption; anything with an unreadable licence is skipped. Discoveries are per-run (config.json is never rewritten), so they do not quietly become permanent sources. Leave require_cc on. use_trends adds the queries from the latest `main.py trends` / dashboard scan (only while it is younger than trend_max_age_h hours, top trend_topics ideas) so discovery follows what is trending — the licence check still runs on everything it finds. The paste-a-URL box and the whitelist above still work exactly as before.",
       "queries": {
-        "movie": [
-          "public domain full movie"
-        ],
-        "series": [
-          "public domain tv series episode"
-        ],
-        "comedy": [
-          "public domain comedy film"
-        ],
-        "action": [
-          "public domain action film"
-        ],
-        "sitcom": [
-          "public domain sitcom episode"
-        ],
         "ted": [
-          "creative commons talk"
-        ],
-        "news": [
-          "creative commons news report"
+          "creative commons podcast interview",
+          "creative commons podcast debate"
         ],
         "celebrity": [
           "creative commons interview"
         ],
-        "auto": [
-          "public domain film"
+        "news": [
+          "creative commons news report"
         ]
       }
     },
@@ -101,17 +48,17 @@
       "enabled": false,
       "_comment_stock": "Set PEXELS_API_KEY / PIXABAY_API_KEY env vars to enable. Free-license, zero copyright risk.",
       "queries": [
-        "action",
-        "nature",
-        "sports",
         "city night",
-        "animals"
+        "technology",
+        "money",
+        "crowd",
+        "nature"
       ]
     }
   },
   "fetch": {
-    "max_source_duration_seconds": 90,
-    "min_source_duration_seconds": 8,
+    "max_source_duration_seconds": 178,
+    "min_source_duration_seconds": 150,
     "clips_per_run": 3,
     "poll_every_h": 0,
     "_comment_poll": "Per-source polling interval in hours (0 = every run). A whitelist entry can override with its own \"every\": N. Keeps you off a channel's rate-limits when running serve --every frequently."
@@ -120,16 +67,16 @@
     "enabled": true,
     "max_per_video": 2,
     "min_score": 0,
-    "min_clip_seconds": 62,
-    "max_clip_seconds": 95
+    "min_clip_seconds": 150,
+    "max_clip_seconds": 178
   },
   "_comment_highlights": "When a whitelisted video exceeds max_source_duration_seconds, Whisper scores its best moments and queues those for posting instead.",
   "_comment_clip_len": "Clip length in seconds (62-95 by default). TikTok's Creator Rewards Program only pays for videos of at least 1 minute, so the window starts just above it. Lower it (e.g. 30 and 60) if short-form reach matters more to you than TikTok payout — python main.py doctor flags the trade-off.",
   "ai": {
     "enabled": true,
     "base_url": "http://127.0.0.1:11434/v1",
-    "model": "phi4-mini:latest",
-    "auto_model": true,
+    "model": "qwen2.5-coder:14b",
+    "auto_model": false,
     "judge": {
       "enabled": true,
       "min_score": 4.0,
@@ -144,7 +91,8 @@
     "key_env": "AI_API_KEY",
     "weight": 1.5,
     "_comment": "Optional: an LLM re-ranks the candidate moments the heuristics already found (it never invents new ones, and any failure leaves the heuristic order untouched). Any OpenAI-compatible endpoint works — OpenAI, Groq, OpenRouter, Gemini, Together, or a local model such as Ollama at http://127.0.0.1:11434/v1 (a local host needs no API key at all)'s OpenAI shim: set base_url and model. The key lives in the credential store (AI_API_KEY, set in the dashboard under AI, so the web and desktop builds share it). weight is how many points a score of 10 can add on top of the heuristic score.",
-    "_comment_model": "auto_model: true makes a local endpoint choose the best installed model for each task (ranking skips 'thinking' models, which often answer without scores). Turn it off to use \"model\" exactly as written. A pin in \"tasks\" always wins, e.g. {\"rank\": \"llama3.2:1b\"}; \"tasks\": {\"rank\": \"auto\"} auto-picks even when the global toggle is off. copy_enabled adds one AI call per highlight clip (and per short clip when captions are on) for a title/description/hashtags. copy_variants: 2 generates an A/B alternative and assigns variants per platform; translate_to localizes generated copy into that language (e.g. Spanish). timeout is per model call; local ranking on a long source can need up to 7 minutes on a CPU."
+    "_comment_model": "auto_model: true makes a local endpoint choose the best installed model for each task (ranking skips 'thinking' models, which often answer without scores). Turn it off to use \"model\" exactly as written. A pin in \"tasks\" always wins, e.g. {\"rank\": \"llama3.2:1b\"}; \"tasks\": {\"rank\": \"auto\"} auto-picks even when the global toggle is off. copy_enabled adds one AI call per highlight clip (and per short clip when captions are on) for a title/description/hashtags. copy_variants: 2 generates an A/B alternative and assigns variants per platform; translate_to localizes generated copy into that language (e.g. Spanish). timeout is per model call; local ranking on a long source can need up to 7 minutes on a CPU.",
+    "vision_model": "qwen3.5:9b"
   },
   "hook": {
     "enabled": true,
@@ -246,11 +194,11 @@
     },
     "music": {
       "path": "",
-      "volume": 0.15,
+      "volume": 0.12,
       "_comment": "Optional background bed: set path to any mp3/wav file (loops under the video + voiceover). volume 0.0-1.0; 0.15 keeps it under the speech. Empty path = off."
     },
     "sfx": {
-      "enabled": false,
+      "enabled": true,
       "dir": "assets/sfx",
       "whoosh_volume": 0.16,
       "pop_volume": 0.13,
@@ -259,7 +207,7 @@
     },
     "karaoke": {
       "enabled": true,
-      "style": "clean",
+      "style": "cinema",
       "_comment": "Word-by-word highlight captions on highlight clips (Whisper word timestamps, karaoke fill). style 'pop' = big mid-screen lime pop-words (TikTok style); omit or use 'plain' for the classic bottom-bar look. Optional overrides: fontsize, margin_v, primary, secondary (ASS hex colours like &H0000F0FF)."
     },
     "whisper": {
@@ -279,10 +227,14 @@
       "_comment": "Subject-aware vertical framing instead of a blind centre crop. auto: a 9:16 window follows the faces and is re-aimed only on shot cuts (so the move hides behind the cut); if the people do not fit a vertical window, or the picture is too square (4:3 films), the whole frame is shown over a blurred copy of itself. Needs `pip install \"opencv-python-headless<4.11\"` for face tracking; without it the choice falls back to the picture's shape. mode can be forced: crop | blur_fit | center."
     },
     "look": {
-      "punch_zoom": false,
+      "punch_zoom": "cuts",
       "hook_seconds": 3.2,
-      "jump_cut_gap": {"default": 0.55, "movie": 99, "series": 99, "sitcom": 99, "comedy": 99, "action": 99},
-      "_comment": "Finish. punch_zoom: false = locked frame (default), \"slow\" = one gentle push-in per clip, true = the old hard zoom every ~2 s (reads as automated). hook_seconds: how long the hook title stays on screen. jump_cut_gap: pauses longer than this many seconds are cut out; 99 = keep the natural rhythm (drama and comedy lose their timing when every pause is trimmed), 0.55 = tight talk-show pacing."
+      "jump_cut_gap": {
+        "default": 99
+      },
+      "_comment": "Finish. punch_zoom: false = locked frame (default), \"slow\" = one gentle push-in per clip, true = the old hard zoom every ~2 s (reads as automated). hook_seconds: how long the hook title stays on screen. jump_cut_gap: pauses longer than this many seconds are cut out; 99 = keep the natural rhythm (drama and comedy lose their timing when every pause is trimmed), 0.55 = tight talk-show pacing.",
+      "persistent_headline": true,
+      "broll": false
     },
     "understanding": {
       "enabled": true,
@@ -298,7 +250,7 @@
     }
   },
   "post": {
-    "mode": "auto",
+    "mode": "manual",
     "_comment_mode": "Who publishes. 'manual' = nothing posts until you hit ✅ on a clip in the dashboard, then 'Post approved now' — recommended while your accounts are new. 'auto' = the pipeline publishes on its own schedule, but every clip must first pass the pre-publish quality gate (quality.enabled) and anything the gate blocks waits for your override in the queue. Both modes are reviewed: manual by you on every clip, auto by the gate on every clip. 'auto' with quality.enabled false is refused and falls back to manual.",
     "max_per_day": 3,
     "_comment_max": "Daily safety cap: at most this many successful platform posts per calendar day (your 5–10/day target lives here). Set 0 to disable the cap.",
@@ -351,7 +303,7 @@
   },
   "quality": {
     "enabled": true,
-    "min_seconds": 5,
+    "min_seconds": 150,
     "max_seconds": 180,
     "min_height": 1080,
     "min_video_kbps": 1200,

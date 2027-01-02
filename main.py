@@ -1488,6 +1488,8 @@ def main() -> int:
                     help="used only when --model is omitted")
     ts.add_argument("--config", default=None)
     sub.add_parser("config-check")
+    rc_ = sub.add_parser("recaps", help="render original movie/series recaps into the queue")
+    rc_.add_argument("--count", type=int, default=2)
     hi = sub.add_parser("highlight", help="one video -> best 30-60s clips (no LLM, no keys)")
     hi.add_argument("source", help="YouTube URL or local MP4 path")
     hi.add_argument("--max-clips", type=int, default=5)
@@ -1552,6 +1554,12 @@ def main() -> int:
     if args.cmd in runlock.WATCHED:
         runlock.register(cfg, args.cmd)
         runlock.watch_self(cfg, args.cmd)   # the limit holds without a dashboard
+    if args.cmd == "recaps":
+        from clipforge import recap
+        ensure_dirs(cfg)
+        made = recap.queue(State(cfg["_paths"]["state"]), cfg["_paths"]["out"], args.count)
+        print(f"recaps queued: {', '.join(made) or 'none left'} (approve them in the dashboard)")
+        return 0
     if args.cmd == "once":
         return cmd_once(cfg, args.limit, not args.no_post, args.max_posts, args.force)
     if args.cmd == "alert-test":

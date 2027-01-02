@@ -281,6 +281,8 @@ class CaptionStyleTests(unittest.TestCase):
             path = Path(d) / "c.ass"
             self.assertTrue(H._karaoke_ass(self.sents(), path, {"style": "clean"}))
             body = path.read_text()
+        self.assertIn("\\c&H0000E6FF&", body)  # keyword highlight
+        body = re.sub(r"\{\\c[^}]*\}", "", body)
         self.assertIn("The second shot was fired,", body)
         self.assertNotIn("fscx", body)
         self.assertNotIn("THE SECOND", body)

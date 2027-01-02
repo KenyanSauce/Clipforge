@@ -86,7 +86,7 @@ def edit_video(cfg: dict, src: str, out_name: str, srt: str | None = None,
         hold = float((ecfg.get("look") or {}).get("hook_seconds", 3.2))
         vf.append("drawtext=textfile='" + Path(out).with_suffix(".hooktxt").as_posix() +
                   "':fontcolor=white:fontsize=42:expansion=none:box=1:boxcolor=black@0.55:"
-                  f"boxborderw=14:line_spacing=14:x=(w-text_w)/2:y=96:enable=lt(t\\,{hold:.2f})")
+                  f"boxborderw=14:line_spacing=14:x=(w-text_w)/2:y=96" + ("" if (ecfg.get("look") or {}).get("persistent_headline") else f":enable=lt(t\\,{hold:.2f})"))
     if retention:
         _textfile(Path(out).with_suffix(".rettxt"), retention)
         vf.append("drawtext=textfile='" + Path(out).with_suffix(".rettxt").as_posix() +

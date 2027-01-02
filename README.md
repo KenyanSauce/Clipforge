@@ -10,6 +10,11 @@ explicitly invite clipping, or free-license stock (Pexels/Pixabay). The whitelis
 in `config.json` is exactly that safety gate. Reposting films/TV raw will get your
 pages struck.
 
+## New in this version
+- `python main.py recaps` renders original movie and series recaps (`recaps/scripts.json`).
+- Bold captions, yellow headline, quicker reframing and optional B-roll (`assets/broll/`).
+- Setup: [INSTRUCTIONS.md](INSTRUCTIONS.md). Clip sources and flag risk: [SOURCES.md](SOURCES.md).
+
 ## Project layout
 
 ```

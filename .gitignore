@@ -4,3 +4,5 @@ output/
 *.log
 .venv/
 __pycache__/
+tools/
+assets/broll/
