@@ -1,0 +1,621 @@
+{
+ "_discover": {
+  "AeRhZ877zuE": {
+   "at": 1798289178.6389074
+  },
+  "p3_JYA7mta4": {
+   "at": 1798289203.9148767
+  },
+  "r2DbkfRu8w4": {
+   "at": 1798289321.655458
+  },
+  "rU9gsg3V98U": {
+   "at": 1798289348.235755
+  },
+  "YZCfivpA4cs": {
+   "at": 1798638193.059839
+  },
+  "J7pp3jt1mPw": {
+   "at": 1798638214.9409122
+  },
+  "_eESWh5F0ls": {
+   "at": 1798673322.2379966
+  },
+  "s-hA4CcW_EU": {
+   "at": 1798673485.6749659
+  },
+  "vsmqr5CPGXI": {
+   "at": 1798833371.9880164
+  },
+  "VAH0e63Cl1M": {
+   "at": 1798869081.9623022
+  }
+ },
+ "_poll:https://archive.org/details/Dragnet1951": {
+  "at": 1798871044.5487816
+ },
+ "_poll:https://archive.org/details/pdcartooncollection": {
+  "at": 1798871045.2287953
+ },
+ "_poll:ytsearch5:gta 6 reaction": {
+  "at": 1798871050.401604
+ },
+ "_poll:https://archive.org/download/TheLittleShopOfHorrors1960/The-Little-Shop-of-Horrors.mp4": {
+  "at": 1798289229.3046718
+ },
+ "_poll:https://archive.org/download/Night.Of.The.Living.Dead_1080p/NightOfTheLivingDead_1080p.mp4": {
+  "at": 1798289236.0128903
+ },
+ "_poll:https://www.youtube.com/watch?v=AeRhZ877zuE": {
+  "at": 1798289239.4550626
+ },
+ "_poll:https://www.youtube.com/watch?v=p3_JYA7mta4": {
+  "at": 1798289242.4006617
+ },
+ "_poll:https://www.youtube.com/watch?v=r2DbkfRu8w4": {
+  "at": 1798289379.6508672
+ },
+ "_poll:https://www.youtube.com/watch?v=rU9gsg3V98U": {
+  "at": 1798289381.9990935
+ },
+ "yt:r2DbkfRu8w4": {
+  "added": "2026-12-26",
+  "path": "/home/kenyansauce/Projects/Clipforge/data/raw/yt_r2DbkfRu8w4.mp4",
+  "posted": {},
+  "source_url": "https://www.youtube.com/watch?v=r2DbkfRu8w4",
+  "title": "Dr. Mabuse the Gambler, Part 1 (1922) | Full Movie | Mystery | Public Domain"
+ },
+ "_hooks_recent": {
+  "texts": [
+   "A queen's authority is challenged by a doctor.",
+   "Detective Ben Wade tackles a tricky case."
+  ],
+  "voice": "en-US-GuyNeural"
+ },
+ "yt:rU9gsg3V98U": {
+  "added": "2026-12-26",
+  "path": "/home/kenyansauce/Projects/Clipforge/data/raw/yt_rU9gsg3V98U.mp4",
+  "posted": {},
+  "source_url": "https://www.youtube.com/watch?v=rU9gsg3V98U",
+  "title": "TOT_The_Invader | Public Domain | Dummy Vault"
+ },
+ "yt:rU9gsg3V98U#hl01": {
+  "added": "2026-12-26",
+  "posted": {
+   "youtube": true
+  },
+  "title": "TOT_The_Invader | Public Domain | Dummy Vault",
+  "source_url": "https://www.youtube.com/watch?v=rU9gsg3V98U",
+  "score": 80.01,
+  "hook": null,
+  "hook_template": null,
+  "hook_voice": null,
+  "ai_copy": {
+   "title": "The Invader: Zigzag Alert!",
+   "description": "In this thrilling clip from The Invader series, the narrator spots a zigzag pattern with intense concern, hinting at an impending crash.",
+   "hashtags": [
+    "#TheInvader",
+    "#Zigzag",
+    "#Thriller",
+    "#SeriesClip",
+    "#PublicDomain",
+    "#DummyVault",
+    "#Nostalgia",
+    "#Classic"
+   ],
+   "model": "qwen2.5-coder:14b",
+   "auto": true,
+   "task": "copy",
+   "variant": 0
+  },
+  "ai_copy_variants": [
+   {
+    "title": "The Invader: Zigzag Alert!",
+    "description": "In this thrilling clip from The Invader series, the narrator spots a zigzag pattern with intense concern, hinting at an impending crash.",
+    "hashtags": [
+     "#TheInvader",
+     "#Zigzag",
+     "#Thriller",
+     "#SeriesClip",
+     "#PublicDomain",
+     "#DummyVault",
+     "#Nostalgia",
+     "#Classic"
+    ],
+    "model": "qwen2.5-coder:14b",
+    "auto": true,
+    "task": "copy",
+    "variant": 0
+   },
+   {
+    "title": "The Zigzag Menace Reappears",
+    "description": "In this tense clip, the ominous zigzag pattern makes a terrifying return, causing panic and fear. Will it crash this time?",
+    "hashtags": [
+     "#ZigzagMenace",
+     "#PanicAttack",
+     "#TerrorizingPattern"
+    ],
+    "model": "qwen2.5-coder:14b",
+    "auto": true,
+    "task": "copy",
+    "variant": 1
+   }
+  ],
+  "ai_copy_context": "Look, look, there it is again. Oh, dear Jesus, this is it. It's zigzag. It's zigzag. Look, there it is again. Well, if that's a fantastic... It's going to crash.",
+  "content_type": "clip",
+  "genre": "series",
+  "series": "",
+  "trend_angle": "",
+  "source_name": "CC \u00b7 Dummy Vault",
+  "routes": {},
+  "edited": "/home/kenyansauce/Projects/Clipforge/data/out/yt_rU9gsg3V98U/clip_01.mp4",
+  "edited_at": 1798290524,
+  "thumb": "/home/kenyansauce/Projects/Clipforge/data/out/yt_rU9gsg3V98U/clip_01.thumb.jpg",
+  "gate": {
+   "ok": true,
+   "reasons": [],
+   "at": "2026-12-30T14:15:42Z"
+  },
+  "posted_account": {
+   "youtube": "dailysync"
+  },
+  "post_errors": {},
+  "links": {
+   "youtube": "https://youtu.be/VR1s_85PORs"
+  },
+  "posted_at": {
+   "youtube": "2026-12-26T13:14:09Z"
+  },
+  "copy_variant": {
+   "youtube": 1
+  },
+  "copy_variant_title": {
+   "youtube": "The Zigzag Menace Reappears"
+  },
+  "metrics": {
+   "youtube": {
+    "views": 1211,
+    "likes": 5,
+    "comments": 0
+   }
+  },
+  "metrics_at": "2026-12-30T17:39:02Z"
+ },
+ "yt:rU9gsg3V98U#hl02": {
+  "added": "2026-12-26",
+  "posted": {
+   "youtube": true
+  },
+  "title": "TOT_The_Invader | Public Domain | Dummy Vault",
+  "source_url": "https://www.youtube.com/watch?v=rU9gsg3V98U",
+  "score": 71.5,
+  "hook": "A queen's authority is challenged by a doctor.",
+  "hook_template": "ai",
+  "hook_voice": "en-US-GuyNeural",
+  "ai_copy": {
+   "title": "Queen's Command: A Royal Encounter",
+   "description": "In this clip, a regal figure demands respect from a doctor, asserting her authority with a commanding tone.",
+   "hashtags": [
+    "#Queen",
+    "#RoyalCommand",
+    "#HistoricalDrama",
+    "#TheInvader",
+    "#DummyVault"
+   ],
+   "model": "qwen2.5-coder:14b",
+   "auto": true,
+   "task": "copy",
+   "variant": 0
+  },
+  "ai_copy_variants": [
+   {
+    "title": "Queen's Command: A Royal Encounter",
+    "description": "In this clip, a regal figure demands respect from a doctor, asserting her authority with a commanding tone.",
+    "hashtags": [
+     "#Queen",
+     "#RoyalCommand",
+     "#HistoricalDrama",
+     "#TheInvader",
+     "#DummyVault"
+    ],
+    "model": "qwen2.5-coder:14b",
+    "auto": true,
+    "task": "copy",
+    "variant": 0
+   }
+  ],
+  "ai_copy_context": "Please! I'm a queen. Sit down, doctor. But you don't know. I said. Sit down.",
+  "content_type": "clip",
+  "genre": "series",
+  "series": "",
+  "trend_angle": "",
+  "source_name": "CC \u00b7 Dummy Vault",
+  "routes": {},
+  "edited": "/home/kenyansauce/Projects/Clipforge/data/out/yt_rU9gsg3V98U/clip_02.mp4",
+  "edited_at": 1798290525,
+  "thumb": "/home/kenyansauce/Projects/Clipforge/data/out/yt_rU9gsg3V98U/clip_02.thumb.jpg",
+  "gate": {
+   "ok": true,
+   "reasons": [],
+   "at": "2026-12-30T14:15:43Z"
+  },
+  "posted_account": {
+   "youtube": "dailysync"
+  },
+  "post_errors": {},
+  "links": {
+   "youtube": "https://youtu.be/dc56s58UNPI"
+  },
+  "posted_at": {
+   "youtube": "2026-12-26T13:14:19Z"
+  },
+  "metrics": {
+   "youtube": {
+    "views": 504,
+    "likes": 4,
+    "comments": 0
+   }
+  },
+  "metrics_at": "2026-12-30T17:39:02Z"
+ },
+ "_followers": {
+  "youtube": {
+   "dailysync": {
+    "count": 35,
+    "at": 1798641543,
+    "samples": [
+     [
+      1798290862,
+      35
+     ],
+     [
+      1798638082,
+      35
+     ]
+    ]
+   }
+  }
+ },
+ "_poll:https://www.youtube.com/watch?v=YZCfivpA4cs": {
+  "at": 1798638233.297484
+ },
+ "_poll:https://www.youtube.com/watch?v=J7pp3jt1mPw": {
+  "at": 1798638237.4750075
+ },
+ "yt:Dragnet1951/Dragnet/Season 5/Dragnet (1951) - S05E04 - The Big Lift.mp4": {
+  "added": "2026-12-30",
+  "path": "/home/kenyansauce/Projects/Clipforge/data/raw/yt_Dragnet1951/Dragnet/Season 5/Dragnet (1951) - S05E04 - The Big Lift.mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/Dragnet1951/Dragnet/Season%205/Dragnet%20%281951%29%20-%20S05E04%20-%20The%20Big%20Lift.mp4",
+  "title": "Dragnet/Season 5/Dragnet (1951) - S05E04 - The Big Lift.mp4"
+ },
+ "yt:Dragnet1951/Dragnet/Season 5/Dragnet (1951) - S05E04 - The Big Lift.mp4#hl01": {
+  "added": "2026-12-30",
+  "posted": {
+   "youtube": true
+  },
+  "title": "Dragnet/Season 5/Dragnet (1951) - S05E04 - The Big Lift.mp4",
+  "source_url": "https://archive.org/download/Dragnet1951/Dragnet/Season%205/Dragnet%20%281951%29%20-%20S05E04%20-%20The%20Big%20Lift.mp4",
+  "score": 15.84,
+  "hook": null,
+  "hook_template": null,
+  "hook_voice": null,
+  "ai_copy": {
+   "title": "Dragnet: The Big Lift - A Criminal's Plan Unfolds",
+   "description": "In this clip from Dragnet, Lawrence Harris discusses his plan to smuggle stolen goods to Mexico. He reveals the location of the stolen items and his intention to sell them once he accumulates enough money.",
+   "hashtags": [
+    "#Dragnet",
+    "#Crime",
+    "#Police",
+    "#1950s",
+    "#TVClassic",
+    "#LawrenceHarris",
+    "#Smuggling",
+    "#Mexico"
+   ],
+   "model": "qwen2.5-coder:14b",
+   "auto": true,
+   "task": "copy",
+   "variant": 0
+  },
+  "ai_copy_variants": [
+   {
+    "title": "Dragnet: The Big Lift - A Criminal's Plan Unfolds",
+    "description": "In this clip from Dragnet, Lawrence Harris discusses his plan to smuggle stolen goods to Mexico. He reveals the location of the stolen items and his intention to sell them once he accumulates enough money.",
+    "hashtags": [
+     "#Dragnet",
+     "#Crime",
+     "#Police",
+     "#1950s",
+     "#TVClassic",
+     "#LawrenceHarris",
+     "#Smuggling",
+     "#Mexico"
+    ],
+    "model": "qwen2.5-coder:14b",
+    "auto": true,
+    "task": "copy",
+    "variant": 0
+   },
+   {
+    "title": "The Big Lift: Lawrence Harris's Desperate Plan",
+    "description": "In this classic Dragnet episode, Lawrence Harris shares his desperate plan to escape with stolen goods. Will he make it out of town with his ill-gotten gains?",
+    "hashtags": [
+     "#Dragnet",
+     "#LawrenceHarris",
+     "#Theft",
+     "#PoliceProcedural",
+     "#1950sTV"
+    ],
+    "model": "qwen2.5-coder:14b",
+    "auto": true,
+    "task": "copy",
+    "variant": 1
+   }
+  ],
+  "ai_copy_context": "What's your real name? Lawrence Harris. Have you ever been arrested? No, first time. I should have let it go. Should have gotten out while I could have. Yeah, since you should have done it. How are you going to know? I figured ten weeks and quit. Another two weeks, that's all I needed. Where's the stuff you took? My hotel room. You shoved any of it? No, it's all there. A wee bit of it. But the money I lived on that. I figured when I got enough, I'd hit for the border, sell the stuff in Mexico. We can stop in the way and pick it up. All right. Place over in six, I'll show you. Okay. I'll figure it out. All the way down the line, every angle.",
+  "content_type": "clip",
+  "genre": "auto",
+  "series": "Dragnet",
+  "trend_angle": "",
+  "source_name": "Public domain (archive.org)",
+  "routes": {
+   "youtube": "dailysync"
+  },
+  "edited": "/home/kenyansauce/Projects/Clipforge/data/out/yt_Dragnet1951/Dragnet/Season 5/Dragnet (1951) - S05E04 - The Big Lift.mp4/clip_01.mp4",
+  "edited_at": 1798638907,
+  "thumb": "/home/kenyansauce/Projects/Clipforge/data/out/yt_Dragnet1951/Dragnet/Season 5/Dragnet (1951) - S05E04 - The Big Lift.mp4/clip_01.thumb.jpg",
+  "gate": {
+   "ok": true,
+   "reasons": [],
+   "at": "2026-12-30T14:04:18Z"
+  },
+  "posted_account": {
+   "youtube": "dailysync"
+  },
+  "post_errors": {},
+  "links": {
+   "youtube": "https://youtu.be/LFsDoatnrHU"
+  },
+  "posted_at": {
+   "youtube": "2026-12-30T14:04:32Z"
+  },
+  "copy_variant": {
+   "youtube": 1
+  },
+  "copy_variant_title": {
+   "youtube": "The Big Lift: Lawrence Harris's Desperate Plan"
+  },
+  "metrics": {
+   "youtube": {
+    "views": 0,
+    "likes": 0,
+    "comments": 0
+   }
+  },
+  "metrics_at": "2026-12-30T17:39:02Z"
+ },
+ "yt:Dragnet1951/Dragnet/Season 5/Dragnet (1951) - S05E04 - The Big Lift.mp4#hl02": {
+  "added": "2026-12-30",
+  "posted": {
+   "youtube": true
+  },
+  "title": "Dragnet/Season 5/Dragnet (1951) - S05E04 - The Big Lift.mp4",
+  "source_url": "https://archive.org/download/Dragnet1951/Dragnet/Season%205/Dragnet%20%281951%29%20-%20S05E04%20-%20The%20Big%20Lift.mp4",
+  "score": 15.72,
+  "hook": "Detective Ben Wade tackles a tricky case.",
+  "hook_template": "ai",
+  "hook_voice": "en-US-GuyNeural",
+  "ai_copy": {
+   "title": "Dragnet: The Big Lift - A Classic Burglary Case",
+   "description": "Detective Joe Friday and his team investigate a series of burglaries in the forest, where a single suspect is causing chaos. They use all their skills to catch the elusive thief.",
+   "hashtags": [
+    "#Dragnet",
+    "#Burglary",
+    "#PoliceProcedural",
+    "#ClassicTV",
+    "#DetectiveJoeFriday",
+    "#CrimeDrama",
+    "#1950sTV",
+    "#ForensicInvestigation"
+   ],
+   "model": "qwen2.5-coder:14b",
+   "auto": true,
+   "task": "copy",
+   "variant": 0
+  },
+  "ai_copy_variants": [
+   {
+    "title": "Dragnet: The Big Lift - A Classic Burglary Case",
+    "description": "Detective Joe Friday and his team investigate a series of burglaries in the forest, where a single suspect is causing chaos. They use all their skills to catch the elusive thief.",
+    "hashtags": [
+     "#Dragnet",
+     "#Burglary",
+     "#PoliceProcedural",
+     "#ClassicTV",
+     "#DetectiveJoeFriday",
+     "#CrimeDrama",
+     "#1950sTV",
+     "#ForensicInvestigation"
+    ],
+    "model": "qwen2.5-coder:14b",
+    "auto": true,
+    "task": "copy",
+    "variant": 0
+   },
+   {
+    "title": "Dragnet Unveils the Jewelry Heist: A Nighttime Mystery",
+    "description": "In this episode of Dragnet, detectives tackle a daring jewelry heist. A single suspect is suspected of breaking into homes and making off with valuable goods. The case takes an unexpected turn when a refrigerant salesman becomes a key",
+    "hashtags": [
+     "#Dragnet",
+     "#JewelryHeist",
+     "#Detectives",
+     "#PoliceProcedural",
+     "#1950sTV",
+     "#MysterySolved",
+     "#RefrigerantMan",
+     "#Hobart"
+    ],
+    "model": "qwen2.5-coder:14b",
+    "auto": true,
+    "task": "copy",
+    "variant": 1
+   }
+  ],
+  "ai_copy_context": "Trying to come up with something to tell them who the burglar is. Sure, run on them ragged. You guys haven't read about it, are you? Yeah, I think we've seen something in the paper, isn't it? It's pretty funny. Just get the spectre, now get it. A guy, they figure it's one fellow. He walks up to the back of a house. First off, he sure there's nobody home. Then he goes up to one of the windows and punches a hole in the screen. Jimmy's the window, walks right in, lifts the jewelry in the house and takes off, just as cool as can be. They must have half the cops in the forest looking for the guy. Run a rings around him. You're gonna like our cakes. Yeah? Yeah, they're good. We got a kind of secret recipe here, my wife made it up. Anyway, I was talking to one of the people who had it. You know, one of the victims, a guy over in Hobart. He sells those new refrigerant things. You know, the plastic bags with the goop inside, you know what I mean? Yeah, I think I've seen them. Oh, well, he sells them. Anyways, he got knocked off. Him and the wife were at the show and the guy broke in. He really went through the place. Took about 300 bucks worth of stuff. I think he jacked it up for the insurance, you know? Yeah. Well, the guy broke in right in the schedule. They figure he's sitting in the places between six and nine. I'll get that. Between six and nine p.m.",
+  "content_type": "clip",
+  "genre": "auto",
+  "series": "Dragnet",
+  "trend_angle": "",
+  "source_name": "Public domain (archive.org)",
+  "routes": {
+   "youtube": "dailysync"
+  },
+  "edited": "/home/kenyansauce/Projects/Clipforge/data/out/yt_Dragnet1951/Dragnet/Season 5/Dragnet (1951) - S05E04 - The Big Lift.mp4/clip_02.mp4",
+  "edited_at": 1798638907,
+  "thumb": "/home/kenyansauce/Projects/Clipforge/data/out/yt_Dragnet1951/Dragnet/Season 5/Dragnet (1951) - S05E04 - The Big Lift.mp4/clip_02.thumb.jpg",
+  "gate": {
+   "ok": true,
+   "reasons": [],
+   "at": "2026-12-30T14:27:01Z"
+  },
+  "posted_account": {
+   "youtube": "dailysync"
+  },
+  "post_errors": {},
+  "links": {
+   "youtube": "https://youtu.be/8gBDBeN8EOc"
+  },
+  "posted_at": {
+   "youtube": "2026-12-30T14:27:20Z"
+  },
+  "copy_variant": {
+   "youtube": 1
+  },
+  "copy_variant_title": {
+   "youtube": "Dragnet Unveils the Jewelry Heist: A Nighttime Mystery"
+  },
+  "metrics": {
+   "youtube": {
+    "views": 0,
+    "likes": 0,
+    "comments": 0
+   }
+  },
+  "metrics_at": "2026-12-30T17:39:02Z"
+ },
+ "yt:pdcartooncollection/Brementown Musicians UB Iwerks ComiColor.mp4": {
+  "added": "2026-12-30",
+  "path": "/home/kenyansauce/Projects/Clipforge/data/raw/yt_pdcartooncollection/Brementown Musicians UB Iwerks ComiColor.mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/pdcartooncollection/Brementown%20Musicians%20UB%20Iwerks%20ComiColor.mp4"
+ },
+ "_alerts": {
+  "dashboard-down": {
+   "at": 1798640021.3745818,
+   "title": "ClipForge: dashboard is down"
+  },
+  "stalled": {
+   "at": 1798871273.367309,
+   "title": "ClipForge: nothing has posted"
+  }
+ },
+ "yt:pdcartooncollection/COMICOLOR - 1935 - _Old Mother Hubbard_.mp4": {
+  "added": "2026-12-30",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_pdcartooncollection/COMICOLOR - 1935 - _Old Mother Hubbard_.mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/pdcartooncollection/COMICOLOR%20-%201935%20-%20_Old%20Mother%20Hubbard_.mp4",
+  "title": "COMICOLOR - 1935 - _Old Mother Hubbard_.mp4"
+ },
+ "yt:pdcartooncollection/ComiColor_ Simple Simon.mp4": {
+  "added": "2026-12-30",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_pdcartooncollection/ComiColor_ Simple Simon.mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/pdcartooncollection/ComiColor_%20Simple%20Simon.mp4",
+  "title": "ComiColor_ Simple Simon.mp4"
+ },
+ "yt:pdcartooncollection/Dick Whittington's Cat UB Iwerks ComicColor.mp4": {
+  "added": "2026-12-30",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_pdcartooncollection/Dick Whittington's Cat UB Iwerks ComicColor.mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/pdcartooncollection/Dick%20Whittington%27s%20Cat%20UB%20Iwerks%20ComicColor.mp4",
+  "title": "Dick Whittington's Cat UB Iwerks ComicColor.mp4"
+ },
+ "yt:pdcartooncollection/Fleischer Color Classic Little Lambkins 1940 (old free cartoon public domain).mp4": {
+  "added": "2026-12-30",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_pdcartooncollection/Fleischer Color Classic Little Lambkins 1940 (old free cartoon public domain).mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/pdcartooncollection/Fleischer%20Color%20Classic%20Little%20Lambkins%201940%20%28old%20free%20cartoon%20public%20domain%29.mp4",
+  "title": "Fleischer Color Classic Little Lambkins 1940 (old free cartoon public domain).mp4"
+ },
+ "yt:pdcartooncollection/Fleischer Color Classic Somewhere in Dreamland 1936) (old cartoon vintage public domain).mp4": {
+  "added": "2026-12-30",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_pdcartooncollection/Fleischer Color Classic Somewhere in Dreamland 1936) (old cartoon vintage public domain).mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/pdcartooncollection/Fleischer%20Color%20Classic%20Somewhere%20in%20Dreamland%201936%29%20%28old%20cartoon%20vintage%20public%20domain%29.mp4",
+  "title": "Fleischer Color Classic Somewhere in Dreamland 1936) (old cartoon vintage public domain).mp4"
+ },
+ "yt:pdcartooncollection/Fleischer cartoon Color Classic Greedy Humpty Dumpty 1936 (old cartoon vintage public domain).mp4": {
+  "added": "2026-12-30",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_pdcartooncollection/Fleischer cartoon Color Classic Greedy Humpty Dumpty 1936 (old cartoon vintage public domain).mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/pdcartooncollection/Fleischer%20cartoon%20Color%20Classic%20Greedy%20Humpty%20Dumpty%201936%20%28old%20cartoon%20vintage%20public%20domain%29.mp4",
+  "title": "Fleischer cartoon Color Classic Greedy Humpty Dumpty 1936 (old cartoon vintage public domain).mp4"
+ },
+ "yt:pdcartooncollection/Fleischer cartoon Color Classic Hawaiian Birds 1936(old cartoons vintage public domain).mp4": {
+  "added": "2026-12-30",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_pdcartooncollection/Fleischer cartoon Color Classic Hawaiian Birds 1936(old cartoons vintage public domain).mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/pdcartooncollection/Fleischer%20cartoon%20Color%20Classic%20Hawaiian%20Birds%201936%28old%20cartoons%20vintage%20public%20domain%29.mp4",
+  "title": "Fleischer cartoon Color Classic Hawaiian Birds 1936(old cartoons vintage public domain).mp4"
+ },
+ "yt:pdcartooncollection/Fleischer cartoon Color Classic The Little Stranger 1936 (old free cartoons public domain).mp4": {
+  "added": "2026-12-30",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_pdcartooncollection/Fleischer cartoon Color Classic The Little Stranger 1936 (old free cartoons public domain).mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/pdcartooncollection/Fleischer%20cartoon%20Color%20Classic%20The%20Little%20Stranger%201936%20%28old%20free%20cartoons%20public%20domain%29.mp4",
+  "title": "Fleischer cartoon Color Classic The Little Stranger 1936 (old free cartoons public domain).mp4"
+ },
+ "yt:pdcartooncollection/Fleischer cartoon Gabby King for a Day 1940(old free cartoon funny public domain).mp4": {
+  "added": "2026-12-30",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_pdcartooncollection/Fleischer cartoon Gabby King for a Day 1940(old free cartoon funny public domain).mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/pdcartooncollection/Fleischer%20cartoon%20Gabby%20King%20for%20a%20Day%201940%28old%20free%20cartoon%20funny%20public%20domain%29.mp4",
+  "title": "Fleischer cartoon Gabby King for a Day 1940(old free cartoon funny public domain).mp4"
+ },
+ "yt:Dragnet1951/Dragnet/Season 6/Dragnet (1951) - S06E12 - The Big Doting Mother.mp4": {
+  "added": "2027-01-02",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_Dragnet1951/Dragnet/Season 6/Dragnet (1951) - S06E12 - The Big Doting Mother.mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/Dragnet1951/Dragnet/Season%206/Dragnet%20%281951%29%20-%20S06E12%20-%20The%20Big%20Doting%20Mother.mp4",
+  "title": "Dragnet/Season 6/Dragnet (1951) - S06E12 - The Big Doting Mother.mp4"
+ },
+ "yt:Dragnet1951/Dragnet/Season 4/Dragnet (1951) - S04E03 - The Big Crime.mp4": {
+  "added": "2027-01-02",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_Dragnet1951/Dragnet/Season 4/Dragnet (1951) - S04E03 - The Big Crime.mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/Dragnet1951/Dragnet/Season%204/Dragnet%20%281951%29%20-%20S04E03%20-%20The%20Big%20Crime.mp4",
+  "title": "Dragnet/Season 4/Dragnet (1951) - S04E03 - The Big Crime.mp4"
+ },
+ "yt:Dragnet1951/Dragnet/Season 5/Dragnet (1951) - S05E34 - The Big Deal.mp4": {
+  "added": "2027-01-02",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_Dragnet1951/Dragnet/Season 5/Dragnet (1951) - S05E34 - The Big Deal.mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/Dragnet1951/Dragnet/Season%205/Dragnet%20%281951%29%20-%20S05E34%20-%20The%20Big%20Deal.mp4",
+  "title": "Dragnet/Season 5/Dragnet (1951) - S05E34 - The Big Deal.mp4"
+ },
+ "yt:Dragnet1951/Dragnet/Season 2/Dragnet (1951) - S02E28 - The Big Hands.mp4": {
+  "added": "2027-01-02",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_Dragnet1951/Dragnet/Season 2/Dragnet (1951) - S02E28 - The Big Hands.mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/Dragnet1951/Dragnet/Season%202/Dragnet%20%281951%29%20-%20S02E28%20-%20The%20Big%20Hands.mp4",
+  "title": "Dragnet/Season 2/Dragnet (1951) - S02E28 - The Big Hands.mp4"
+ },
+ "yt:Dragnet1951/Dragnet/Season 7/Dragnet (1951) - S07E28 - The Big War.mp4": {
+  "added": "2027-01-02",
+  "path": "/home/runner/work/Clipforge/Clipforge/data/raw/yt_Dragnet1951/Dragnet/Season 7/Dragnet (1951) - S07E28 - The Big War.mp4.mp4",
+  "posted": {},
+  "source_url": "https://archive.org/download/Dragnet1951/Dragnet/Season%207/Dragnet%20%281951%29%20-%20S07E28%20-%20The%20Big%20War.mp4",
+  "title": "Dragnet/Season 7/Dragnet (1951) - S07E28 - The Big War.mp4"
+ }
+}
